@@ -13146,15 +13146,16 @@ pub(super) fn op_open_write(
         .cursor_ref
         .get(*cursor_id)
         .expect("cursor_id should exist in cursor_ref");
-    let cursors = &mut state.cursors;
     let maybe_index = match cursor_type {
         CursorType::BTreeIndex(index) => Some(index),
         _ => None,
     };
 
     // Reuse the existing cursor if the root_page matches (same table/index)
-    let can_reuse_cursor =
-        is_btree_cursor_on_root_page(cursors.get(*cursor_id).and_then(Option::as_ref), root_page);
+    let can_reuse_cursor = is_btree_cursor_on_root_page(
+        state.cursors.get(*cursor_id).and_then(Option::as_ref),
+        root_page,
+    );
 
     if !can_reuse_cursor {
         let cursor_work = state.cursor_work.clone();
@@ -13196,18 +13197,17 @@ pub(super) fn op_open_write(
                 }
             };
         if let Some(index) = maybe_index {
-            let num_columns = index.columns.len();
             let btree_cursor = btree_cursor_with_yield_context(
-                BTreeCursor::new_index_boxed(
+                BTreeCursor::new_boxed_with_index_info(
                     pager,
                     maybe_transform_root_page_to_positive(mv_store.as_ref(), root_page),
-                    index.as_ref(),
-                    num_columns,
-                )?,
+                    Some(state.index_info(*cursor_id, index)?),
+                ),
                 connection,
             );
             let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, Some(index.as_ref()))?;
-            cursors
+            state
+                .cursors
                 .get_mut(*cursor_id)
                 .expect("cursor_id should be valid")
                 .replace(cursor.into_cursor());
@@ -13250,7 +13250,8 @@ pub(super) fn op_open_write(
                 ),
             };
             let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, None)?;
-            cursors
+            state
+                .cursors
                 .get_mut(*cursor_id)
                 .expect("cursor_id should be valid")
                 .replace(cursor.into_cursor());
