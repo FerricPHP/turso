@@ -921,7 +921,7 @@ fn build_update_from_select(
             primary_key.try_push((format!("__update_from_key_{idx}"), key.order))?;
             key_collations.push(match key.collation {
                 CollationSeq::Text(collation) => Some(collation),
-                CollationSeq::Type(_) => None,
+                CollationSeq::Dialect(_) => None,
             });
         }
         let exprs = primary_key_exprs(target_table.internal_id, table);

@@ -316,7 +316,7 @@ pub(super) fn emit_columns_to_destination(
                         start_reg: to_u32(start_reg),
                         count: to_u32(num_columns),
                         dest_reg: to_u32(record_reg),
-                        index_name: Some(table.name.key()),
+                        index_name: Some(table.name.compact_key()),
                         affinity_str: None,
                     });
                     program.emit_insn(Insn::Insert {
@@ -326,7 +326,7 @@ pub(super) fn emit_columns_to_destination(
                         flag: InsertFlags::new()
                             .require_seek()
                             .is_ephemeral_table_insert(),
-                        table_name: table.name.key(),
+                        table_name: table.name.compact_key(),
                     });
                     program.preassign_label_to_next_insn(skip_row);
                 }
