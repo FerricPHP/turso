@@ -5,11 +5,12 @@ use rustc_hash::FxHashMap as HashMap;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
-use crate::alloc::TursoIteratorExt;
+use crate::alloc::{TursoIteratorExt, TursoVecExt};
 use crate::ast::{self, Expr, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, ColDef, Column, Type, EXPR_INDEX_SENTINEL, ROWID_SENTINEL};
 use crate::security::policy::Command;
+use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{
     bind_names_and_subqueries, for_each_outer_read, BindScope, QueryBindContext,
@@ -32,7 +33,7 @@ use super::emitter::update::update_firing_statement;
 use super::expand::{parse_from, CteScope};
 use super::insert::column_default_expr;
 use super::optimizer::optimize_plan;
-use super::optimizer::write_set_plan;
+use super::optimizer::{key_result_column, primary_key_exprs, write_set_plan};
 use super::plan::{
     Aggregate, ColumnUsedMask, DmlSafety, JoinInfo, JoinType, JoinedTable, NameSource,
     NonFromClauseSubquery, Plan, ResultSetColumn, SubqueryOrigin, TableReferences, UpdatePlan,
@@ -323,9 +324,6 @@ pub(super) fn bind_update(
     }
     if let Some(btree) = table.btree().filter(|btree| !btree.has_rowid) {
         check_without_rowid_write(resolver, connection, namespace, &btree)?;
-        if body.from.is_some() {
-            bail_parse_error!("UPDATE ... FROM on WITHOUT ROWID tables is not supported");
-        }
     }
     validate_update(
         resolver,
@@ -895,6 +893,11 @@ fn apply_update_policies(
 /// the target. It reads the FROM tables joined with the target, and it writes
 /// each row to a scratch table. Each SET value then reads its column of the
 /// scratch table.
+///
+/// The scratch table of a WITHOUT ROWID target is WITHOUT ROWID too: its first
+/// columns are the PRIMARY KEY of the target. So it keeps one row for each row
+/// of the target, the last one that the join gives, in the order of the key, as
+/// the rowid does it for the other tables.
 #[expect(clippy::too_many_arguments)]
 fn build_update_from_select(
     program: &mut ProgramBuilder,
@@ -907,28 +910,48 @@ fn build_update_from_select(
     subqueries: Vec<NonFromClauseSubquery>,
 ) -> crate::Result<WriteSetPlan> {
     let scratch_table_id = program.table_reference_counter.next();
+    let mut target_table = target_table.clone();
+    let without_rowid = target_table.btree().filter(|table| !table.has_rowid);
+    let mut primary_key = crate::alloc::vec![];
+    let mut key_collations = Vec::new();
+    let mut result_columns = Vec::with_capacity(set_clauses.len() + 1);
+    if let Some(table) = &without_rowid {
+        for (idx, key) in table.stored_key_columns().enumerate() {
+            target_table.mark_column_used(key.position);
+            primary_key.try_push((format!("__update_from_key_{idx}"), key.order))?;
+            key_collations.push(match key.collation {
+                CollationSeq::Text(collation) => Some(collation),
+                CollationSeq::Type(_) => None,
+            });
+        }
+        let exprs = primary_key_exprs(target_table.internal_id, table);
+        result_columns.extend(exprs.into_iter().map(key_result_column));
+    }
+    let key_len = primary_key.len();
     // The scratch columns have BLOB affinity, so that writing a SET value to
     // the scratch table does not convert it before the affinity of its target
     // column applies.
-    let columns = (0..set_clauses.len())
-        .map(|idx| {
+    let key_names = primary_key.iter().map(|(name, _)| name.clone());
+    let columns = key_names
+        .zip(key_collations)
+        .chain((0..set_clauses.len()).map(|idx| (format!("__update_from_{idx}"), None)))
+        .map(|(name, collation)| {
             Column::new(
-                format!("__update_from_{idx}"),
+                name,
                 "BLOB".to_string(),
                 None,
                 None,
                 Type::Blob,
-                None,
+                collation,
                 ColDef::default(),
             )
         })
         .try_collect()?;
-    let mut result_columns = Vec::with_capacity(set_clauses.len() + 1);
     for (idx, set_clause) in set_clauses.iter_mut().enumerate() {
         let scratch_column = Box::new(Expr::Column {
             database: None,
             table: scratch_table_id,
-            column: idx,
+            column: key_len + idx,
             is_rowid_alias: false,
         });
         let expr = *std::mem::replace(&mut set_clause.expr, scratch_column);
@@ -944,7 +967,6 @@ fn build_update_from_select(
     }
 
     let mut table_references = from_tables.clone();
-    let mut target_table = target_table.clone();
     target_table.join_info = Some(JoinInfo {
         join_type: JoinType::Inner,
         using: vec![],
@@ -956,6 +978,7 @@ fn build_update_from_select(
     let mut write_set_plan = write_set_plan(
         program,
         scratch_table_id,
+        primary_key,
         columns,
         table_references,
         result_columns,

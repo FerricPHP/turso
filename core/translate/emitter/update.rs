@@ -542,7 +542,7 @@ fn prepare_update_write_phase(
         let scratch_table_internal_id = write_set_plan.scratch_table_id;
         program.emit_insn(Insn::OpenEphemeral {
             cursor_id: temp_cursor_id.unwrap(),
-            is_table: true,
+            is_table: scratch_table.has_rowid,
         });
         program
             .nested(|program| emit_program_for_select(program, resolver, write_set_plan.select))?;

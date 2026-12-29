@@ -2250,6 +2250,7 @@ fn build_update_write_set_plan(program: &mut ProgramBuilder, plan: &mut UpdatePl
     let mut write_set = write_set_plan(
         program,
         scratch_table_id,
+        crate::alloc::vec![],
         std::iter::repeat_n((*ROWID_COLUMN).clone(), num_columns).try_collect()?,
         TableReferences::for_update_target(plan.target_table.clone(), &plan.from_tables),
         vec![],
@@ -2320,10 +2321,13 @@ pub(crate) fn key_result_column(expr: Expr) -> ResultSetColumn {
 /// writes a row with `result_columns` to a new scratch table with
 /// `columns` for each row that `where_clause` keeps, with the rowid of
 /// `target` as the key. `skip_null_key` skips a row whose key is NULL.
+/// With a `primary_key`, the scratch table is WITHOUT ROWID instead, and the
+/// first `result_columns` are its key.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn write_set_plan(
     program: &mut ProgramBuilder,
     scratch_table_id: TableInternalId,
+    primary_key: crate::alloc::Vec<(String, SortOrder)>,
     columns: crate::alloc::Vec<Column>,
     table_references: TableReferences,
     mut result_columns: Vec<ResultSetColumn>,
@@ -2333,13 +2337,18 @@ pub(super) fn write_set_plan(
     non_from_clause_subqueries: Vec<NonFromClauseSubquery>,
     skip_null_key: bool,
 ) -> WriteSetPlan {
+    let has_rowid = primary_key.is_empty();
     let scratch_table = Arc::new(BTreeTable::new(
         program.ident_rules(),
         0, // root_page, not relevant for ephemeral table definition
         "ephemeral_scratch".to_string(),
-        crate::alloc::vec![],
+        primary_key,
         columns,
-        BTreeCharacteristics::HAS_ROWID,
+        if has_rowid {
+            BTreeCharacteristics::HAS_ROWID
+        } else {
+            BTreeCharacteristics::empty()
+        },
         crate::alloc::vec![],
         crate::alloc::vec![],
         crate::alloc::vec![],
@@ -2349,10 +2358,15 @@ pub(super) fn write_set_plan(
         CursorKey::table(scratch_table_id),
         CursorType::BTreeTable(scratch_table.clone()),
     );
-    result_columns.push(key_result_column(Expr::RowId {
-        database: None,
-        table: target,
-    }));
+    let rowid_mode = if has_rowid {
+        result_columns.push(key_result_column(Expr::RowId {
+            database: None,
+            table: target,
+        }));
+        EphemeralRowidMode::FromResultColumns { skip_null_key }
+    } else {
+        EphemeralRowidMode::WithoutRowid
+    };
     let select = SelectPlan {
         join_order: default_join_order(&table_references),
         table_references,
@@ -2365,7 +2379,7 @@ pub(super) fn write_set_plan(
         query_destination: QueryDestination::EphemeralTable {
             cursor_id,
             table: scratch_table,
-            rowid_mode: EphemeralRowidMode::FromResultColumns { skip_null_key },
+            rowid_mode,
         },
         offset: None,
         contains_constant_false_condition: false,

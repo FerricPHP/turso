@@ -15818,15 +15818,20 @@ pub(super) fn op_open_ephemeral(
                 _ => unreachable!("This should not have happened"),
             };
 
-            let cursor = if let CursorType::BTreeIndex(index) = cursor_type {
-                BTreeCursor::new_index_boxed(pager.clone(), root_page, index, num_columns)
-            } else {
-                Ok(BTreeCursor::new_table_boxed(
-                    pager.clone(),
-                    root_page,
-                    num_columns,
-                ))
-            }?;
+            let cursor = match cursor_type {
+                CursorType::BTreeIndex(index) => {
+                    BTreeCursor::new_index_boxed(pager.clone(), root_page, index, num_columns)?
+                }
+                CursorType::BTreeTable(table) if !table.has_rowid => {
+                    BTreeCursor::new_without_rowid_table_boxed(
+                        pager.clone(),
+                        root_page,
+                        table,
+                        num_columns,
+                    )
+                }
+                _ => BTreeCursor::new_table_boxed(pager.clone(), root_page, num_columns),
+            };
             *state.active_op_state.open_ephemeral() = OpOpenEphemeralState::Rewind {
                 cursor,
                 temp_file: temp_file.take(),

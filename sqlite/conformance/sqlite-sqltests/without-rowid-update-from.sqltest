@@ -1,0 +1,130 @@
+@database :memory:
+
+# UPDATE ... FROM of a WITHOUT ROWID table finds its rows by the PRIMARY KEY.
+
+@cross-check-integrity
+test without-rowid-update-from {
+    CREATE TABLE t(a TEXT PRIMARY KEY, b, c) WITHOUT ROWID;
+    CREATE TABLE s(a, b);
+    INSERT INTO t VALUES ('k', 1, 'x'), ('m', 2, 'y'), ('n', 3, 'z');
+    INSERT INTO s VALUES ('n', 30), ('k', 10), ('q', 40);
+    UPDATE t SET b = s.b + t.b, c = c || s.a FROM s WHERE s.a = t.a;
+    SELECT changes();
+    SELECT * FROM t;
+}
+expect {
+    2
+    k|11|xk
+    m|2|y
+    n|33|zn
+}
+
+# The key has two columns, is not at the start of the table and has its own
+# order and collation. The indexes follow.
+@cross-check-integrity
+test without-rowid-update-from-key-order {
+    CREATE TABLE t(v, j INTEGER, k TEXT COLLATE NOCASE, PRIMARY KEY(k DESC, j)) WITHOUT ROWID;
+    CREATE INDEX tv ON t(v);
+    CREATE TABLE s(k, j, v);
+    INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'A'), (3, 1, 'B'), (4, 1, 'c');
+    INSERT INTO s VALUES ('b', 1, 'sb'), ('A', 2, 'sA'), ('C', 9, 'none');
+    UPDATE t SET v = s.v FROM s WHERE t.k = s.k AND t.j = s.j;
+    SELECT * FROM t ORDER BY k DESC, j;
+    SELECT v FROM t INDEXED BY tv WHERE v > 'a' ORDER BY v;
+}
+expect {
+    4|1|c
+    sb|1|B
+    1|1|a
+    sA|2|A
+    sA
+    sb
+}
+
+# More than one row of the join has the same target row: it is changed once,
+# with the last of them, and the rows are changed in the order of the key.
+@cross-check-integrity
+test without-rowid-update-from-many-matches {
+    CREATE TABLE t(a PRIMARY KEY, b) WITHOUT ROWID;
+    CREATE TABLE s(n INTEGER PRIMARY KEY, a, b);
+    CREATE TABLE log(x);
+    CREATE TRIGGER u AFTER UPDATE ON t BEGIN INSERT INTO log VALUES (new.a || new.b); END;
+    INSERT INTO t VALUES ('k', 0), ('m', 0);
+    INSERT INTO s VALUES (1, 'm', 1), (2, 'k', 2), (3, 'm', 3), (4, 'k', 4);
+    UPDATE t SET b = s.b FROM s WHERE +s.a = +t.a;
+    SELECT changes();
+    SELECT * FROM t;
+    SELECT x FROM log ORDER BY rowid;
+}
+expect {
+    2
+    k|4
+    m|3
+    k4
+    m3
+}
+
+# The PRIMARY KEY itself changes.
+@cross-check-integrity
+test without-rowid-update-from-changes-key {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE) WITHOUT ROWID;
+    CREATE TABLE s(a, new);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'z');
+    INSERT INTO s VALUES (1, 11), (3, 13);
+    UPDATE t SET a = s.new FROM s WHERE s.a = t.a;
+    SELECT * FROM t ORDER BY a;
+    UPDATE OR REPLACE t SET a = 2 FROM s WHERE t.a = 11 AND s.a = 1;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    2|y
+    11|x
+    13|z
+    2|x
+    13|z
+}
+
+@cross-check-integrity
+test without-rowid-update-from-returning {
+    CREATE TABLE t(a TEXT PRIMARY KEY, b) WITHOUT ROWID;
+    INSERT INTO t VALUES ('k', 1), ('m', 2);
+    WITH s(a, b) AS (VALUES ('m', 20), ('k', 10))
+      UPDATE t AS x SET b = x.b + s.b FROM s WHERE s.a = x.a RETURNING a, b;
+}
+expect {
+    k|11
+    m|22
+}
+
+# An aggregate over no rows gives a row without a key: nothing is changed.
+@cross-check-integrity
+test without-rowid-update-from-aggregate {
+    CREATE TABLE t(a TEXT PRIMARY KEY, b) WITHOUT ROWID;
+    CREATE TABLE s(a, b);
+    INSERT INTO t VALUES ('k', 1);
+    UPDATE t SET b = q.n FROM (SELECT count(*) AS n FROM s) AS q WHERE q.n > 0;
+    SELECT * FROM t;
+    INSERT INTO s VALUES ('k', 1), ('k', 5);
+    UPDATE t SET b = q.n FROM (SELECT a, sum(b) AS n FROM s GROUP BY a) AS q WHERE q.a = t.a;
+    SELECT * FROM t;
+}
+expect {
+    k|1
+    k|6
+}
+
+# A LEFT JOIN between the FROM tables, and the target once more under a name.
+@cross-check-integrity
+test without-rowid-update-from-self-join {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b) WITHOUT ROWID;
+    CREATE TABLE s(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+    INSERT INTO s VALUES (2, 'two');
+    UPDATE t SET b = o.b || ifnull(s.b, '-') FROM t AS o LEFT JOIN s ON s.a = o.a WHERE o.a = t.a + 1;
+    SELECT * FROM t;
+}
+expect {
+    1|20two
+    2|30-
+    3|30
+}

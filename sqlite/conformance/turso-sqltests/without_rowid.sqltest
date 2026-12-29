@@ -64,15 +64,6 @@ expect {
     k
 }
 
-test without-rowid-update-from-rejected {
-    CREATE TABLE t(a TEXT PRIMARY KEY, b INTEGER) WITHOUT ROWID;
-    CREATE TABLE s(a, b);
-    UPDATE t SET b = s.b FROM s WHERE s.a = t.a;
-}
-expect error {
-    UPDATE ... FROM on WITHOUT ROWID tables is not supported
-}
-
 test without-rowid-insert-or-ignore {
     CREATE TABLE t(a TEXT PRIMARY KEY, b INTEGER) WITHOUT ROWID;
     INSERT INTO t VALUES ('k', 1);
