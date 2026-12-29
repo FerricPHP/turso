@@ -30,7 +30,7 @@ use crate::{
     io::CompletionGroup, return_if_io, types::WalFrameInfo, Completion, Connection, IOResult,
     LimboError, Result, TransactionState,
 };
-use crate::{io_yield_one, Buffer, CompletionError, IOContext, OpenFlags, PageCodec, SyncMode, IO};
+use crate::{io_yield_one, Buffer, CompletionError, IOContext, PageCodec, SyncMode};
 #[allow(unused_imports)]
 use crate::{
     turso_assert, turso_assert_eq, turso_assert_greater_than, turso_assert_greater_than_or_equal,
@@ -2202,103 +2202,47 @@ impl Pager {
     }
 
     /// Open the subjournal if not yet open.
-    /// The subjournal is a file that is used to store the "before images" of pages for the
-    /// current savepoint. If the savepoint is rolled back, the pages can be restored from the subjournal.
+    /// The subjournal stores the "before images" of pages for the current savepoint.
+    /// If the savepoint is rolled back, the pages can be restored from the subjournal.
     ///
-    /// Currently uses MemoryIO, but should eventually be backed by temporary on-disk files.
+    /// Currently lives in memory, but should eventually be backed by temporary on-disk files.
     pub fn open_subjournal(&self) -> Result<()> {
-        if self.subjournal.read().is_some() {
-            return Ok(());
+        if self.subjournal.read().is_none() {
+            *self.subjournal.write() = Some(Subjournal::new());
         }
-        use crate::MemoryIO;
-
-        let db_file_io = Arc::new(MemoryIO::new());
-        let file = db_file_io.open_file("subjournal", OpenFlags::Create, false)?;
-        let db_file = Subjournal::new(file);
-        *self.subjournal.write() = Some(db_file);
         Ok(())
     }
 
     /// Write page to subjournal if the current savepoint does not currently
     /// contain an an entry for it. In case of a statement-level rollback,
     /// the page image can be restored from the subjournal.
-    ///
-    /// A buffer of length page_size + 4 bytes is allocated and the page id
-    /// is written to the beginning of the buffer. The rest of the buffer is filled with the page contents.
     pub fn subjournal_page_if_required(&self, page: &Page) -> Result<()> {
-        if self.subjournal.read().is_none() {
+        let savepoints = self.savepoints.read();
+        let Some(cur_savepoint) = savepoints.last() else {
+            return Ok(());
+        };
+        let subjournal = self.subjournal.read();
+        let Some(subjournal) = subjournal.as_ref() else {
+            return Ok(());
+        };
+        // Skip subjournaling for pages that didn't exist when the savepoint was opened.
+        // New pages (allocated during this statement) can be "rolled back" by simply
+        // truncating back to the original db_size. This matches SQLite's subjRequiresPage()
+        // which checks: p->nOrig >= pgno.
+        let page_id = page.get().id() as u32;
+        if page_id > cur_savepoint.db_size.load(Ordering::Acquire)
+            || cur_savepoint.has_dirty_page(page_id)
+        {
             return Ok(());
         }
-        let write_offset = {
-            let savepoints = self.savepoints.read();
-            let Some(cur_savepoint) = savepoints.last() else {
-                return Ok(());
-            };
-            // Skip subjournaling for pages that didn't exist when the savepoint was opened.
-            // New pages (allocated during this statement) can be "rolled back" by simply
-            // truncating back to the original db_size. This matches SQLite's subjRequiresPage()
-            // which checks: p->nOrig >= pgno.
-            let page_id_u32 = page.get().id() as u32;
-            if page_id_u32 > cur_savepoint.db_size.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            if cur_savepoint.has_dirty_page(page_id_u32) {
-                return Ok(());
-            }
-            cur_savepoint.write_offset.load(Ordering::SeqCst)
-        };
-        let page_id = page.get().id();
-        let page_size = self.shared.page_size.load(Ordering::SeqCst) as usize;
-        let buffer = {
-            let page_id = page.get().id() as u32;
-            let contents = page.get_contents();
-            let contents_buffer = contents.as_ptr();
-            turso_assert!(
-                contents_buffer.len() == page_size,
-                "contents buffer length should be equal to page size"
-            );
-
-            // The record is larger than a slot of the buffer pool, so
-            // `BufferPool::allocate` gave a heap buffer of zeros, and the two
-            // copies then wrote over all of it. The record is built from the
-            // copies instead.
-            let mut record = Vec::with_capacity(page_size + 4);
-            record.extend_from_slice(&page_id.to_be_bytes());
-            record.extend_from_slice(contents_buffer);
-            Arc::new(Buffer::new(record))
-        };
-
-        let savepoints = self.savepoints.clone();
-
-        let write_complete = {
-            let buf_copy = buffer.clone();
-            Box::new(move |res: Result<i32, CompletionError>| {
-                let Ok(bytes_written) = res else {
-                    return;
-                };
-                let buf_copy = buf_copy.clone();
-                let buf_len = buf_copy.len();
-
-                turso_assert!(
-                    bytes_written == buf_len as i32,
-                    "wrote({bytes_written}) != expected({buf_len})"
-                );
-
-                let savepoints = savepoints.read();
-                let cur_savepoint = savepoints.last().unwrap();
-                cur_savepoint.add_dirty_page(page_id as u32);
-                cur_savepoint
-                    .write_offset
-                    .fetch_add(page_size as u64 + 4, Ordering::SeqCst);
-            })
-        };
-        let c = Completion::new_write_boxed(write_complete);
-
-        let subjournal = self.subjournal.read();
-        let subjournal = subjournal.as_ref().unwrap();
-
-        let c = subjournal.write_page(write_offset, page_size, buffer, c)?;
-        turso_assert!(c.succeeded(), "memory IO should complete immediately");
+        let contents = page.get_contents().as_ptr();
+        turso_assert!(
+            contents.len() == self.shared.page_size.load(Ordering::SeqCst) as usize,
+            "contents buffer length should be equal to page size"
+        );
+        let end = subjournal.write_page(cur_savepoint.write_offset(), page_id, contents)?;
+        cur_savepoint.add_dirty_page(page_id);
+        cur_savepoint.set_write_offset(end);
         Ok(())
     }
 
@@ -2348,8 +2292,7 @@ impl Pager {
             let Some(subjournal) = subjournal.as_ref() else {
                 return Ok(());
             };
-            let c = subjournal.truncate(0)?;
-            turso_assert!(c.succeeded(), "memory IO should complete immediately");
+            subjournal.truncate(0);
         }
         Ok(())
     }
@@ -2421,8 +2364,7 @@ impl Pager {
             let Some(subjournal) = subjournal.as_ref() else {
                 return Ok(result);
             };
-            let c = subjournal.truncate(0)?;
-            assert!(c.succeeded(), "memory IO should complete immediately");
+            subjournal.truncate(0);
         }
 
         Ok(result)
@@ -2434,8 +2376,7 @@ impl Pager {
         let Some(subjournal) = subjournal.as_ref() else {
             return Ok(());
         };
-        let c = subjournal.truncate(0)?;
-        turso_assert!(c.succeeded(), "memory IO should complete immediately");
+        subjournal.truncate(0);
         Ok(())
     }
 
@@ -2585,51 +2526,33 @@ impl Pager {
         let db_size = savepoint.db_size;
 
         let mut rollback_bitset = RoaringBitmap::new();
-        let mut current_offset = journal_start_offset;
-        let page_size = self.shared.page_size.load(Ordering::SeqCst) as u64;
+        let page_size = self.shared.page_size.load(Ordering::SeqCst) as usize;
         let mut dirty_pages = self.dirty_pages.write();
 
-        while current_offset < journal_end_offset {
-            let page_id_buffer = Arc::new(self.buffer_pool.allocate(4));
-            let c = subjournal.read_page_number(current_offset, page_id_buffer.clone())?;
-            turso_assert!(c.succeeded(), "memory IO should complete immediately");
-            let page_id = u32::from_be_bytes(page_id_buffer.as_slice()[0..4].try_into().unwrap());
-            current_offset += 4;
+        subjournal.for_each_page(
+            journal_start_offset,
+            journal_end_offset,
+            page_size,
+            |page_id, image| {
+                // The first image of a page is the one from the savepoint.
+                if page_id > db_size || !rollback_bitset.insert(page_id) {
+                    return Ok(());
+                }
+                let page_buffer = Arc::new(self.buffer_pool.allocate(page_size));
+                page_buffer.as_mut_slice().copy_from_slice(image);
+                let page = Arc::new(Page::new(page_id as i64));
+                sqlite3_ondisk::finish_read_page(page_id as usize, page_buffer, page.clone());
+                // The restored image is the transaction-visible state at the
+                // savepoint, not necessarily durable state. Keep it dirty so cache
+                // eviction cannot drop uncommitted changes that predate the
+                // rolled-back savepoint/statement.
+                page.set_dirty();
+                dirty_pages.insert(page_id);
+                self.force_upsert_page_in_cache(page_id as usize, page)
+            },
+        )?;
 
-            if rollback_bitset.contains(page_id) {
-                current_offset += page_size;
-                continue;
-            }
-            if page_id > db_size {
-                current_offset += page_size;
-                continue;
-            }
-
-            let page_buffer = Arc::new(self.buffer_pool.allocate(page_size as usize));
-            let page = Arc::new(Page::new(page_id as i64));
-            let c = subjournal.read_page(
-                current_offset,
-                page_buffer,
-                page.clone(),
-                page_size as usize,
-            )?;
-            turso_assert!(c.succeeded(), "memory IO should complete immediately");
-            current_offset += page_size;
-            rollback_bitset.insert(page_id);
-            // The restored image is the transaction-visible state at the
-            // savepoint, not necessarily durable state. Keep it dirty so cache
-            // eviction cannot drop uncommitted changes that predate the
-            // rolled-back savepoint/statement.
-            page.set_dirty();
-            dirty_pages.insert(page_id);
-            self.force_upsert_page_in_cache(page_id as usize, page)?;
-        }
-
-        let truncate_completion = subjournal.truncate(journal_start_offset)?;
-        turso_assert!(
-            truncate_completion.succeeded(),
-            "memory IO should complete immediately"
-        );
+        subjournal.truncate(journal_start_offset);
 
         // saveAllCursors at sqlite3BtreeSavepoint (btree.c:4580).
         self.cursors.invalidate_all();

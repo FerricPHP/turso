@@ -1,23 +1,27 @@
 use crate::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
-use crate::{turso_assert, turso_assert_eq};
+use crate::turso_assert;
 
-use crate::{
-    storage::sqlite3_ondisk::finish_read_page, Buffer, Completion, CompletionError, PageRef, Result,
-};
+use crate::{LimboError, Result};
 
+/// How many bytes the journal keeps allocated when it becomes empty. The next
+/// statement writes its pages there without an allocation.
+const KEPT_CAPACITY: usize = 64 * 1024;
+
+/// The before-images of the pages that savepoints changed. It lives in memory:
+/// each entry is the page number (4 bytes, big-endian) and the page.
 #[derive(Clone)]
 pub struct Subjournal {
-    file: Arc<dyn crate::io::File>,
+    entries: Arc<Mutex<Vec<u8>>>,
     in_use: Arc<AtomicBool>,
 }
 
 impl Subjournal {
-    pub fn new(file: Arc<dyn crate::io::File>) -> Self {
+    pub fn new() -> Self {
         Self {
-            file,
+            entries: Arc::new(Mutex::new(Vec::new())),
             in_use: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -27,7 +31,7 @@ impl Subjournal {
             .in_use
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst);
         if result.is_err() {
-            return Err(crate::LimboError::Busy);
+            return Err(LimboError::Busy);
         }
         Ok(())
     }
@@ -46,90 +50,75 @@ impl Subjournal {
         self.in_use.load(Ordering::SeqCst)
     }
 
-    pub fn write_page(
+    /// Writes an entry at `offset` and returns the offset after it. What was
+    /// there and after it is dropped: it belongs to savepoints that have ended.
+    pub fn write_page(&self, offset: u64, page_id: u32, page: &[u8]) -> Result<u64> {
+        let mut entries = self.entries.lock();
+        let offset = offset as usize;
+        turso_assert!(
+            offset <= entries.len(),
+            "subjournal entry must follow the ones before it"
+        );
+        entries.truncate(offset);
+        entries.try_reserve(4 + page.len())?;
+        entries.extend_from_slice(&page_id.to_be_bytes());
+        entries.extend_from_slice(page);
+        Ok(entries.len() as u64)
+    }
+
+    /// Calls `f` with the page number and the page of each entry from `start`
+    /// to `end`, in the order they were written.
+    pub fn for_each_page(
         &self,
-        offset: u64,
+        start: u64,
+        end: u64,
         page_size: usize,
-        buffer: Arc<Buffer>,
-        c: Completion,
-    ) -> Result<Completion> {
-        turso_assert_eq!(
-            buffer.len(),
-            page_size + 4,
-            "buffer length should be page_size + 4 bytes for page id"
-        );
-        self.file.pwrite(offset, buffer, c)
+        mut f: impl FnMut(u32, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let entries = self.entries.lock();
+        for entry in entries[start as usize..end as usize].chunks_exact(4 + page_size) {
+            if let Some((page_id, page)) = entry.split_first_chunk() {
+                f(u32::from_be_bytes(*page_id), page)?;
+            }
+        }
+        Ok(())
     }
 
-    pub fn read_page_number(&self, offset: u64, page_id_buffer: Arc<Buffer>) -> Result<Completion> {
-        turso_assert_eq!(
-            page_id_buffer.len(),
-            4,
-            "page_id_buffer length should be 4 bytes"
-        );
-        let c = Completion::new_read(
-            page_id_buffer,
-            move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
-                let Ok((buf, bytes_read)) = res else {
-                    return None;
-                };
-                let expected = buf.len();
-                if bytes_read != expected as i32 {
-                    tracing::error!(
-                        "subjournal short read: expected {expected} bytes, got {bytes_read}"
-                    );
-                    return Some(CompletionError::ShortRead {
-                        page_idx: 0, // reading page number header, not a page
-                        expected,
-                        actual: bytes_read as usize,
-                    });
-                }
-                None
-            },
-        );
-        let c = self.file.pread(offset, c)?;
-        Ok(c)
+    pub fn truncate(&self, offset: u64) {
+        let mut entries = self.entries.lock();
+        entries.truncate(offset as usize);
+        if entries.is_empty() && entries.capacity() > KEPT_CAPACITY {
+            *entries = Vec::new();
+        }
     }
+}
 
-    pub fn read_page(
-        &self,
-        offset: u64,
-        buffer: Arc<Buffer>,
-        page: PageRef,
-        page_size: usize,
-    ) -> Result<Completion> {
-        turso_assert_eq!(buffer.len(), page_size, "buffer length should be page_size");
-        let c = Completion::new_read(
-            buffer,
-            move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
-                let Ok((buf, bytes_read)) = res else {
-                    return None;
-                };
-                let page_idx = page.get().id();
-                if bytes_read != page_size as i32 {
-                    tracing::error!(
-                        "subjournal short read on page {page_idx}: expected {page_size} bytes, got {bytes_read}"
-                    );
-                    return Some(CompletionError::ShortRead {
-                        page_idx,
-                        expected: page_size,
-                        actual: bytes_read as usize,
-                    });
-                }
-                finish_read_page(page_idx, buf, page.clone());
-                None
-            },
-        );
-        let c = self.file.pread(offset, c)?;
-        Ok(c)
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    pub fn truncate(&self, offset: u64) -> Result<Completion> {
-        let c = Completion::new_trunc(move |res: Result<i32, CompletionError>| {
-            let Ok(_) = res else {
-                return;
-            };
-        });
-        self.file.truncate(offset, c)
+    #[test]
+    fn entries_of_a_savepoint_are_read_in_order() -> Result<()> {
+        let journal = Subjournal::new();
+        let first = journal.write_page(0, 7, &[1; 512])?;
+        let second = journal.write_page(first, 9, &[2; 512])?;
+        let read = |start, end| -> Result<Vec<(u32, u8)>> {
+            let mut pages = Vec::new();
+            journal.for_each_page(start, end, 512, |id, page| {
+                assert_eq!(page.len(), 512);
+                pages.push((id, page[0]));
+                Ok(())
+            })?;
+            Ok(pages)
+        };
+        assert_eq!(read(0, second)?, [(7, 1), (9, 2)]);
+        assert_eq!(read(first, second)?, [(9, 2)]);
+        // The inner savepoint has ended: its entry makes room for the next.
+        let third = journal.write_page(first, 11, &[3; 512])?;
+        assert_eq!(third, second);
+        assert_eq!(read(0, third)?, [(7, 1), (11, 3)]);
+        journal.truncate(0);
+        assert_eq!(journal.write_page(0, 5, &[4; 512])?, first);
+        Ok(())
     }
 }
