@@ -7261,6 +7261,47 @@ impl BTreeTable {
         })
     }
 
+    /// The index that a WITHOUT ROWID table is: its stored columns, sorted by
+    /// the PRIMARY KEY. As in sqlite_stat1, it has the name of the table.
+    pub fn as_index(&self) -> Result<Index> {
+        let mut columns = Vec::try_with_capacity_ext(self.columns.len())?;
+        for key in self.stored_key_columns() {
+            columns.push(IndexColumn::stored(
+                key.position,
+                key.column,
+                key.order,
+                key.collation,
+            ));
+        }
+        for (position, column) in self.columns.iter().enumerate() {
+            let is_key = columns.iter().any(|key| key.pos_in_table == position);
+            if !is_key && !column.is_virtual_generated() {
+                let collation = column.collation();
+                columns.push(IndexColumn::stored(
+                    position,
+                    column,
+                    SortOrder::Asc,
+                    collation,
+                ));
+            }
+        }
+        Ok(Index {
+            name: self.name.clone(),
+            table_name: self.name.key(),
+            root_page: self.root_page,
+            columns,
+            unique: true,
+            ephemeral: false,
+            has_rowid: false,
+            where_clause: None,
+            prefilter: None,
+            index_method: None,
+            on_conflict: None,
+            constraint_name: None,
+            bound: None,
+        })
+    }
+
     fn primary_key_constraint_collation(&self, column_name: &str) -> Option<TextCollation> {
         self.unique_sets
             .iter()
@@ -9679,6 +9720,22 @@ pub struct IndexColumn {
     /// expression as written here, but it is still a column: see
     /// [IndexColumn::expression]. [Index::bound] has the bound expressions.
     pub expr: Option<Box<Expr>>,
+}
+
+impl IndexColumn {
+    /// The entry of the column at `position` in [BTreeTable::as_index].
+    fn stored(position: usize, column: &Column, order: SortOrder, collation: CollationSeq) -> Self {
+        Self {
+            name: column.name.clone().unwrap_or_default(),
+            order,
+            nulls_order: None,
+            pos_in_table: position,
+            collation,
+            explicit_collation: None,
+            default: column.default.clone(),
+            expr: None,
+        }
+    }
 }
 
 macro_rules! impl_effective_nulls_order {

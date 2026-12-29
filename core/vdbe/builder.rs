@@ -93,6 +93,15 @@ impl CursorKey {
         }
     }
 
+    /// "index" or "table", for EXPLAIN. The index that a WITHOUT ROWID table is
+    /// has the name of the table.
+    pub fn explain_kind(&self) -> &'static str {
+        match &self.index {
+            Some(index) if index.name.key() != index.table_name => "index",
+            _ => "table",
+        }
+    }
+
     pub fn equals(&self, other: &CursorKey) -> bool {
         if self.table_reference_id != other.table_reference_id {
             return false;

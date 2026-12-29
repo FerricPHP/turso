@@ -1050,7 +1050,7 @@ impl AccessMethodSearch<'_, '_> {
 
         // Skip alternative access methods (in-seek, multi-index) when INDEXED BY or NOT INDEXED
         // is specified — the user explicitly requested a specific index or no index.
-        if rhs_table.indexed.is_none() && rhs_table.btree().is_some_and(|b| b.has_rowid) {
+        if rhs_table.indexed.is_none() && rhs_table.btree().is_some() {
             if let Some(in_seek_method) =
                 self.consider_in_seek_access_method(best_cost_with_filters)?
             {
@@ -1078,8 +1078,12 @@ impl AccessMethodSearch<'_, '_> {
             // Multi-index scans do not record matched rowids for a RIGHT or FULL JOIN,
             // so the unmatched-row pass would emit matched right rows again.
             // They also check each branch's conditions on rows before the loop
-            // checks their row-level security filter.
-            if keeps_right_rows || rhs_table.row_filter.is_some() {
+            // checks their row-level security filter. They collect rowids, which
+            // a WITHOUT ROWID table does not have.
+            if keeps_right_rows
+                || rhs_table.row_filter.is_some()
+                || rhs_table.btree().is_some_and(|btree| !btree.has_rowid)
+            {
                 return Ok(Some(best_access_method));
             }
 

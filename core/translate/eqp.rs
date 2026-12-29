@@ -52,6 +52,8 @@ impl EqpTable {
 pub struct EqpIndex {
     pub name: String,
     pub covering: bool,
+    /// The index is the table itself, which is WITHOUT ROWID.
+    pub is_table: bool,
     pub ephemeral: bool,
 }
 
@@ -324,7 +326,7 @@ impl Display for EqpDetail {
                 table, index, join, ..
             } => {
                 write!(f, "SCAN {}", table.name_with_alias())?;
-                if let Some(index) = index {
+                if let Some(index) = index.as_ref().filter(|index| !index.is_table) {
                     if index.covering {
                         write!(f, " USING COVERING INDEX {}", index.name)?;
                     } else {
@@ -345,6 +347,7 @@ impl Display for EqpDetail {
             } => {
                 write!(f, "SEARCH {}", table.identifier())?;
                 match index {
+                    Some(index) if index.is_table => write!(f, " USING PRIMARY KEY")?,
                     Some(index) if index.covering => {
                         write!(f, " USING COVERING INDEX {}", index.name)?
                     }
@@ -478,10 +481,14 @@ pub(crate) fn seek_constraint_parts(index: Option<&Index>, seek_def: &SeekDef) -
     parts
 }
 
-fn eqp_index(index: &Index, covering: bool) -> EqpIndex {
+fn eqp_index(index: &Index, table: &JoinedTable) -> EqpIndex {
     EqpIndex {
         name: index.name.as_str().to_string(),
-        covering,
+        covering: table.utilizes_covering_index(),
+        is_table: !index.ephemeral
+            && table
+                .btree()
+                .is_some_and(|btree| !btree.has_rowid && btree.root_page == index.root_page),
         ephemeral: index.ephemeral,
     }
 }
@@ -497,9 +504,7 @@ pub(crate) fn eqp_detail_for_table_op(
         Operation::Scan(scan) => {
             let (index, source, backwards) = match scan {
                 Scan::BTreeTable { iter_dir, index } => (
-                    index
-                        .as_ref()
-                        .map(|index| eqp_index(index, table.utilizes_covering_index())),
+                    index.as_ref().map(|index| eqp_index(index, table)),
                     EqpRowSource::BTreeTable,
                     *iter_dir == IterationDirection::Backwards,
                 ),
@@ -528,17 +533,13 @@ pub(crate) fn eqp_detail_for_table_op(
                 }
                 Search::Seek { index, seek_def } => (
                     EqpSearchKind::Seek,
-                    index
-                        .as_ref()
-                        .map(|index| eqp_index(index, table.utilizes_covering_index())),
+                    index.as_ref().map(|index| eqp_index(index, table)),
                     seek_constraint_parts(index.as_deref(), seek_def),
                     seek_def.iter_dir == IterationDirection::Backwards,
                 ),
                 Search::InSeek { index, .. } => (
                     EqpSearchKind::InSeek,
-                    index
-                        .as_ref()
-                        .map(|index| eqp_index(index, table.utilizes_covering_index())),
+                    index.as_ref().map(|index| eqp_index(index, table)),
                     match index {
                         Some(index) => index
                             .columns

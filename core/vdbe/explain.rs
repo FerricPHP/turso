@@ -458,13 +458,7 @@ pub fn insn_to_row(
                         program.cursor_ref[*cursor_id]
                             .0
                             .as_ref()
-                            .map_or("", |cursor_key| {
-                                if cursor_key.index.is_some() {
-                                    "index"
-                                } else {
-                                    "table"
-                                }
-                            });
+                            .map_or("", |cursor_key| cursor_key.explain_kind());
                     format!(
                         "{}={}, root={}, iDb={}",
                         cursor_type,
@@ -486,13 +480,7 @@ pub fn insn_to_row(
                         program.cursor_ref[*cursor_id]
                             .0
                             .as_ref()
-                            .map_or("", |cursor_key| {
-                                if cursor_key.index.is_some() {
-                                    "index"
-                                } else {
-                                    "table"
-                                }
-                            });
+                            .map_or("", |cursor_key| cursor_key.explain_kind());
                     format!("{} {}", cursor_type, get_table_or_index_name(*cursor_id),)
                 },
             ),
@@ -617,13 +605,7 @@ pub fn insn_to_row(
                         program.cursor_ref[*cursor_id]
                             .0
                             .as_ref()
-                            .map_or("", |cursor_key| {
-                                if cursor_key.index.is_some() {
-                                    "index"
-                                } else {
-                                    "table"
-                                }
-                            });
+                            .map_or("", |cursor_key| cursor_key.explain_kind());
                     format!(
                         "Rewind {} {}",
                         cursor_type,
