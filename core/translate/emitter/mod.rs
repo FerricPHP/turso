@@ -67,6 +67,7 @@ use turso_macros::turso_assert;
 pub(super) mod delete;
 pub(super) mod gencol;
 pub(super) mod new_values;
+pub(super) mod row_key;
 pub(super) mod select;
 pub(super) mod update;
 

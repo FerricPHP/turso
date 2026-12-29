@@ -2232,6 +2232,33 @@ fn build_update_write_set_plan(program: &mut ProgramBuilder, plan: &mut UpdatePl
     Ok(())
 }
 
+/// The columns of the PRIMARY KEY of a WITHOUT ROWID table, in the order of
+/// [BTreeTable::stored_key_columns].
+pub(crate) fn primary_key_exprs(table_id: TableInternalId, table: &BTreeTable) -> Vec<Expr> {
+    table
+        .stored_key_columns()
+        .map(|key| Expr::Column {
+            database: None,
+            table: table_id,
+            column: key.position,
+            is_rowid_alias: false,
+        })
+        .collect()
+}
+
+/// A result column of the SELECT that collects the keys of the rows to write.
+pub(crate) fn key_result_column(expr: Expr) -> ResultSetColumn {
+    ResultSetColumn {
+        expr,
+        alias: None,
+        implicit_column_name: None,
+        written_name: None,
+        contains_aggregates: false,
+        value_type: None,
+        name_source: NameSource::Expression,
+    }
+}
+
 /// Builds the write-set SELECT of an UPDATE. It reads `table_references` and
 /// writes a row with `result_columns` to a new scratch table with
 /// `columns` for each row that `where_clause` keeps, with the rowid of
@@ -2265,18 +2292,10 @@ pub(super) fn write_set_plan(
         CursorKey::table(scratch_table_id),
         CursorType::BTreeTable(scratch_table.clone()),
     );
-    result_columns.push(ResultSetColumn {
-        expr: Expr::RowId {
-            database: None,
-            table: target,
-        },
-        alias: None,
-        implicit_column_name: None,
-        written_name: None,
-        contains_aggregates: false,
-        value_type: None,
-        name_source: NameSource::Expression,
-    });
+    result_columns.push(key_result_column(Expr::RowId {
+        database: None,
+        table: target,
+    }));
     let select = SelectPlan {
         join_order: default_join_order(&table_references),
         table_references,

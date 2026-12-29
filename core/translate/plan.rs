@@ -1434,6 +1434,9 @@ pub(super) enum DmlSafetyReason {
     Returning,
     /// WHERE has a subquery, so we lock in target rows before writing.
     SubqueryInWhere,
+    /// The target is a WITHOUT ROWID table. The scan stands on the entries of
+    /// the index that the statement writes, so it collects the keys first.
+    WithoutRowid,
     /// The plan reads rowids from multiple index branches (multi-index scan).
     MultiIndexScan,
     /// REPLACE may delete conflicting rows while we are scanning.
