@@ -7329,7 +7329,6 @@ pub fn create_table(
         primary_key_columns,
         primary_key_placement,
         has_autoincrement,
-        columns: cols,
         is_strict,
         foreign_keys,
         unique_sets: {
@@ -7343,7 +7342,7 @@ pub fn create_table(
             while i < unique_sets.len() {
                 let mut j = i + 1;
                 while j < unique_sets.len() {
-                    if unique_sets[i].has_same_columns(&unique_sets[j], rules) {
+                    if unique_sets[i].has_same_columns(&unique_sets[j], &cols, rules) {
                         // SQLite rejects duplicate constraints on the same columns when both
                         // specify ON CONFLICT with different resolve types.
                         if let (Some(a), Some(b)) = (
@@ -7365,6 +7364,7 @@ pub fn create_table(
             }
             unique_sets
         },
+        columns: cols,
         check_constraints,
         rowid_alias_conflict_clause,
         primary_key_constraint_name,
@@ -7512,16 +7512,33 @@ impl UniqueSet {
             .any(|earlier| ident::same(rules, &earlier.name, name))
     }
 
-    /// Whether `other` has the same columns as this set, in the same order.
-    /// `rules` compare the column names. This function does not compare the
-    /// sort orders. A table keeps only the first of two such sets.
-    pub(crate) fn has_same_columns(&self, other: &UniqueSet, rules: &dyn IdentRules) -> bool {
+    /// Whether `other` has the same columns as this set, in the same order and
+    /// with the same collations. `columns` are those of the table, and `rules`
+    /// compare their names. This function does not compare the sort orders. A
+    /// table keeps only the first of two such sets.
+    pub(crate) fn has_same_columns(
+        &self,
+        other: &UniqueSet,
+        columns: &[Column],
+        rules: &dyn IdentRules,
+    ) -> bool {
+        let collation = |key: &UniqueSetColumn| {
+            let is_key = |name: &String| ident::same(rules, name, &key.name);
+            let column = || {
+                columns
+                    .iter()
+                    .find(|column| is_key(&column.name))
+            };
+            key.collation
+                .or_else(|| column()?.collation)
+                .unwrap_or(TextCollation::Binary)
+        };
         self.columns.len() == other.columns.len()
             && self
                 .columns
                 .iter()
                 .zip(&other.columns)
-                .all(|(a, b)| ident::same(rules, &a.name, &b.name))
+                .all(|(a, b)| ident::same(rules, &a.name, &b.name) && collation(a) == collation(b))
     }
 }
 
