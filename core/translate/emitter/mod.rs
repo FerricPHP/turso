@@ -1447,6 +1447,8 @@ pub(super) fn emit_cdc_patch_record(
     Some(record_reg)
 }
 
+/// Makes the record of a row. `cols` are its columns in the order of the record
+/// (see [ColumnLayout::record_columns]).
 pub(super) fn emit_make_record<'a>(
     program: &mut ProgramBuilder,
     cols: impl IntoIterator<Item = &'a Column>,

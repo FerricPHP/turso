@@ -71,11 +71,8 @@ pub(super) fn emit_row_affinity(
     start_reg: usize,
     layout: &ColumnLayout,
 ) {
-    let affinities = table
-        .columns()
-        .iter()
-        .filter(|column| !column.is_virtual_generated())
-        .map(|column| column.affinity());
+    let record_columns = layout.record_columns(table.columns());
+    let affinities = record_columns.iter().map(|column| column.affinity());
     // Typed columns have no affinity. The typer already converted their values.
     if affinities
         .clone()
