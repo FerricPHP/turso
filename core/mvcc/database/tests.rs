@@ -2550,6 +2550,7 @@ fn test_checkpoint_index_writer_overwrites_existing_interior_key() {
         table_name: "test".to_string(),
         root_page: 0,
         columns: IndexColumn::new_many(vec!["id"]),
+        primary_key: Default::default(),
         unique: true,
         ephemeral: false,
         has_rowid: true,
