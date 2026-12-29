@@ -1,0 +1,29 @@
+@database :memory:
+
+# Two constraints on the same columns have one index if their collations are the
+# same, and else one each. SQLite takes the root pages of automatic indexes by
+# their numbers, so a file with one index less can't be opened.
+
+@cross-check-integrity
+test unique-with-another-collation-has-its-own-index {
+    CREATE TABLE t(a, b, UNIQUE(a COLLATE NOCASE), PRIMARY KEY(a), UNIQUE(a COLLATE BINARY));
+    CREATE TABLE c(a COLLATE NOCASE UNIQUE, b, UNIQUE(a COLLATE NOCASE), UNIQUE(a COLLATE BINARY));
+    INSERT INTO t VALUES ('x', 1), ('Y', 2);
+    INSERT INTO c VALUES ('x', 1), ('Y', 2);
+    INSERT OR IGNORE INTO t VALUES ('X', 3);
+    INSERT OR IGNORE INTO c VALUES ('y', 3);
+    SELECT a FROM t ORDER BY a;
+    SELECT count(*) FROM c;
+    SELECT name FROM sqlite_schema WHERE type = 'index' ORDER BY name;
+    PRAGMA integrity_check;
+}
+expect {
+    Y
+    x
+    2
+    sqlite_autoindex_c_1
+    sqlite_autoindex_c_2
+    sqlite_autoindex_t_1
+    sqlite_autoindex_t_2
+    ok
+}

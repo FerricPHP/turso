@@ -2221,7 +2221,7 @@ fn emit_unique_index_of_added_set(
     if loaded
         .unique_sets
         .iter()
-        .any(|other| other.has_same_columns(set, table.name.rules()))
+        .any(|other| other.has_same_columns(set, table.columns(), table.name.rules()))
     {
         crate::bail_parse_error!("{REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED}");
     }
