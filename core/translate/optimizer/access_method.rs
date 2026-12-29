@@ -2427,6 +2427,7 @@ fn materialized_subquery_ephemeral_index(
         where_clause: None,
         prefilter: None,
         has_rowid: true,
+        primary_key: Default::default(),
         index_method: None,
         on_conflict: None,
         constraint_name: None,

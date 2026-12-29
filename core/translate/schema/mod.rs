@@ -789,11 +789,6 @@ fn validate(
                 if table.primary_key_columns.is_empty() {
                     bail_parse_error!("PRIMARY KEY missing on table {}", table_name);
                 }
-                if table.unique_sets.iter().any(|us| !us.is_primary_key) {
-                    bail_parse_error!(
-                        "secondary UNIQUE constraints on WITHOUT ROWID tables are not supported"
-                    );
-                }
             } else if table.has_autoincrement {
                 // SQLite allows AUTOINCREMENT only on a key declared exactly as
                 // INTEGER PRIMARY KEY: quotes around INTEGER are allowed, a size
@@ -1896,16 +1891,13 @@ pub fn translate_create_table(
         }
     }
 
-    let automatic_indexes: Vec<AutomaticIndex> = index_regs
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .map(|(idx, root_reg)| AutomaticIndex {
-            name: format!(
-                "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_{}",
-                mangled_tbl_name,
-                idx + 1
-            ),
+    // The PRIMARY KEY of a WITHOUT ROWID table has a number, but no index.
+    let primary_key_number = table.primary_key_index_number();
+    let automatic_indexes: Vec<AutomaticIndex> = (1..)
+        .filter(|number| Some(*number) != primary_key_number)
+        .zip(index_regs.into_iter().flatten())
+        .map(|(number, root_reg)| AutomaticIndex {
+            name: format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{mangled_tbl_name}_{number}"),
             root_reg,
         })
         .collect();

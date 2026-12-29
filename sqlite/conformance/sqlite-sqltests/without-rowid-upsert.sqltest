@@ -122,3 +122,50 @@ test without-rowid-upsert-into-a-large-table {
 expect {
     2688|1039629|4495432|00001|04500
 }
+
+# A target without COLLATE is the first index with its columns, of whatever
+# collation. Of the PRIMARY KEY and an index that was created later, that is the
+# index, so a conflict of the key alone is an error.
+@cross-check-integrity
+test without-rowid-upsert-target-is-the-first-index {
+    CREATE TABLE t(a TEXT COLLATE NOCASE PRIMARY KEY, b) WITHOUT ROWID;
+    CREATE UNIQUE INDEX i ON t(a COLLATE BINARY);
+    INSERT INTO t VALUES ('C', 1);
+    INSERT INTO t VALUES ('C', 2) ON CONFLICT(a) DO UPDATE SET b = 10;
+    INSERT INTO t VALUES ('c', 3) ON CONFLICT(a COLLATE NOCASE) DO UPDATE SET b = b + 1;
+    SELECT * FROM t;
+}
+expect {
+    C|11
+}
+
+test without-rowid-upsert-conflict-of-the-key-is-not-the-target {
+    CREATE TABLE t(a TEXT COLLATE NOCASE PRIMARY KEY, b) WITHOUT ROWID;
+    CREATE UNIQUE INDEX i ON t(a COLLATE BINARY);
+    INSERT INTO t VALUES ('C', 1);
+    INSERT INTO t VALUES ('c', 2) ON CONFLICT(a) DO NOTHING;
+}
+expect error {
+    UNIQUE constraint failed: t.a
+}
+
+# The UPDATE of an UPSERT checks the constraints in SQLite's order: of the
+# indexes, the one that was created last comes first.
+test without-rowid-upsert-reports-the-first-conflict {
+    CREATE TABLE t(a PRIMARY KEY, b) WITHOUT ROWID;
+    CREATE UNIQUE INDEX i ON t(a, a);
+    INSERT INTO t VALUES (1, 1), (2, 2);
+    INSERT INTO t VALUES (2, 5) ON CONFLICT DO UPDATE SET a = 1;
+}
+expect error {
+    UNIQUE constraint failed: t.a, t.a
+}
+
+test without-rowid-upsert-reports-the-primary-key-first {
+    CREATE TABLE t(a, b UNIQUE, PRIMARY KEY(a)) WITHOUT ROWID;
+    INSERT INTO t VALUES (1, 1), (2, 2);
+    INSERT INTO t VALUES (2, 5) ON CONFLICT DO UPDATE SET a = 1, b = 1;
+}
+expect error {
+    UNIQUE constraint failed: t.a
+}

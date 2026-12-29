@@ -2838,6 +2838,7 @@ impl IndexInfo {
         let key_info = index
             .columns
             .iter()
+            .chain(&index.primary_key)
             .map(|c| KeyInfo {
                 sort_order: c.order,
                 collation: c.collation.clone(),
@@ -2851,7 +2852,7 @@ impl IndexInfo {
         Self::new_in(
             key_info,
             has_rowid,
-            index.columns.len() + (has_rowid as usize),
+            index.entry_columns_len() + (has_rowid as usize),
             index.unique,
             alloc,
         )

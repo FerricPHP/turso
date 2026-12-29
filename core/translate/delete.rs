@@ -702,6 +702,7 @@ fn deleted_keys_index(table: &BTreeTable) -> Result<Index> {
         table_name: String::new(),
         ephemeral: true,
         has_rowid: false,
+        primary_key: Default::default(),
         root_page: 0,
         unique: false,
         where_clause: None,

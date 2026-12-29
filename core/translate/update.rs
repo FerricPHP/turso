@@ -982,7 +982,11 @@ fn collect_indexes_to_update(
     let mut columns_to_mark_used = Vec::new();
 
     for idx in indexes {
-        let mut must_update = rowid_alias_used;
+        let mut must_update = rowid_alias_used
+            || affected_cols.as_ref().is_some_and(|affected_cols| {
+                let mut key = idx.primary_key.iter();
+                key.any(|col| affected_cols.get(col.pos_in_table))
+            });
         let mut expression_cols_used = ColumnUsedMask::default();
 
         for (pos, col) in idx.columns.iter().enumerate() {

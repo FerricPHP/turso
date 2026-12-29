@@ -121,6 +121,7 @@ pub fn create_dbsp_state_index(
         unique: true,
         ephemeral: false,
         has_rowid: true,
+        primary_key: Default::default(),
         where_clause: None,
         prefilter: None,
         index_method: None,

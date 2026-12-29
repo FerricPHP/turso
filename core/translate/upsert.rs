@@ -145,7 +145,8 @@ fn upsert_index_is_affected(
     if let Some(expr) = idx.bound_where_clause() {
         referenced_cols.union_with(&expression_index_column_usage(expr))?;
     }
-    for ic in idx.columns.iter().filter(|ic| ic.expr.is_none()) {
+    let key = idx.columns.iter().chain(&idx.primary_key);
+    for ic in key.filter(|ic| ic.expr.is_none()) {
         referenced_cols.set(ic.pos_in_table)?;
     }
     Ok(referenced_cols.iter().any(|c| changed_cols.get(c)))
@@ -260,7 +261,11 @@ pub fn resolve_upsert_target(
     }
 
     // The PRIMARY KEY of a WITHOUT ROWID table, which has no index in the schema.
-    if let Some(btree) = table.btree().filter(|btree| !btree.has_rowid) {
+    // Below it has its place among the indexes, as the first that matches counts.
+    let primary_key = table.btree().filter(|btree| {
+        if btree.has_rowid {
+            return false;
+        }
         let is_target = |key: StoredKeyColumn<'_>| {
             let key_collation = key.collation.to_string();
             targets.iter().any(|(target, collation)| {
@@ -272,12 +277,9 @@ pub fn resolve_upsert_target(
                 )
             })
         };
-        if btree.stored_key_columns().count() == targets.len()
+        btree.stored_key_columns().count() == targets.len()
             && btree.stored_key_columns().all(is_target)
-        {
-            return Ok(ResolvedUpsertTarget::PrimaryKey);
-        }
-    }
+    });
 
     // Otherwise a UNIQUE index, also covering non-rowid PRIMARY KEYs, whose
     // every key is a target. A target with no COLLATE matches a key of any
@@ -286,6 +288,12 @@ pub fn resolve_upsert_target(
         s.get_indices(namespace.id, table.name()).cloned().collect()
     });
     'indexes: for idx in indexes {
+        if primary_key
+            .as_ref()
+            .is_some_and(|table| table.checks_primary_key_before(&idx))
+        {
+            return Ok(ResolvedUpsertTarget::PrimaryKey);
+        }
         if !idx.unique || idx.columns.len() != targets.len() {
             continue;
         }
@@ -315,6 +323,9 @@ pub fn resolve_upsert_target(
             }
         }
         return Ok(ResolvedUpsertTarget::Index(idx));
+    }
+    if primary_key.is_some() {
+        return Ok(ResolvedUpsertTarget::PrimaryKey);
     }
     bail_parse_error!("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint");
 }
@@ -1128,8 +1139,16 @@ pub fn emit_upsert(
         program.preassign_label_to_next_insn(ok);
     }
 
-    // The same for a new PRIMARY KEY of a WITHOUT ROWID table.
-    if let RowKey::PrimaryKey { start_reg, .. } = ctx.conflict_key {
+    // The same for a new PRIMARY KEY of a WITHOUT ROWID table, in its place among
+    // the unique indexes: the first conflict found is the one reported.
+    let mut unchecked_primary_key = match ctx.conflict_key {
+        RowKey::PrimaryKey { start_reg, .. } => Some(start_reg),
+        RowKey::Rowid(_) => None,
+    };
+    let check_primary_key = |program: &mut ProgramBuilder,
+                             resolver: &Resolver,
+                             start_reg: usize|
+     -> crate::Result<()> {
         let no_conflict = program.allocate_label();
         emit_primary_key_probe(
             program,
@@ -1141,7 +1160,8 @@ pub fn emit_upsert(
         );
         emit_primary_key_halt(program, resolver, ctx.table, new_start, constraint_on_error)?;
         program.preassign_label_to_next_insn(no_conflict);
-    }
+        Ok(())
+    };
 
     struct PendingIndexRebuild {
         idx_cid: usize,
@@ -1165,6 +1185,11 @@ pub fn emit_upsert(
                 rowid_changed,
             )? {
                 continue; // skip untouched index completely
+            }
+            if let Some(start_reg) =
+                unchecked_primary_key.take_if(|_| ctx.table.checks_primary_key_before(idx_meta))
+            {
+                check_primary_key(program, resolver, start_reg)?;
             }
             let k = idx_meta.columns.len();
 
@@ -1195,8 +1220,13 @@ pub fn emit_upsert(
             });
 
             // NEW key (use NEW rowid if present)
-            let ins = program.alloc_registers(k + 1);
-            for (i, ic) in idx_meta.columns.iter().enumerate() {
+            let ins = program.alloc_registers(idx_meta.entry_len());
+            for (i, ic) in idx_meta
+                .columns
+                .iter()
+                .chain(&idx_meta.primary_key)
+                .enumerate()
+            {
                 if let Some(expr) = idx_meta.bound_key_expr(i) {
                     emit_upsert_expr_index_value(
                         program,
@@ -1217,16 +1247,18 @@ pub fn emit_upsert(
                     });
                 }
             }
-            program.emit_insn(Insn::Copy {
-                src_reg: new_rowid,
-                dst_reg: ins + k,
-                extra_amount: 0,
-            });
+            if idx_meta.has_rowid {
+                program.emit_insn(Insn::Copy {
+                    src_reg: new_rowid,
+                    dst_reg: ins + k,
+                    extra_amount: 0,
+                });
+            }
 
             let rec = program.alloc_register();
             program.emit_insn(Insn::MakeRecord {
                 start_reg: to_u32(ins),
-                count: to_u32(k + 1),
+                count: to_u32(idx_meta.entry_len()),
                 dest_reg: to_u32(rec),
                 index_name: Some(idx_meta.name.as_str().to_string()),
                 affinity_str: None,
@@ -1262,21 +1294,12 @@ pub fn emit_upsert(
                     record_reg: ins,
                     num_regs: k,
                 });
-                let hit = program.alloc_register();
-                program.emit_insn(Insn::IdxRowId {
-                    cursor_id: *idx_cid,
-                    dest: hit,
-                });
+                let bt = table.require_btree()?;
+                let hit = ctx.conflict_key.alloc_same(program);
+                hit.emit_read_from_index(program, &bt, idx_meta, *idx_cid)?;
                 // A hit on the row being updated is not a conflict: its old
                 // key is deleted before the new one is inserted below.
-                program.emit_insn(Insn::Eq {
-                    lhs: ctx.conflict_rowid_reg,
-                    rhs: hit,
-                    target_pc: ok,
-                    flags: CmpInsFlags::default(),
-                    collation: CollationSeq::for_internal_values(),
-                });
-                let bt = table.require_btree()?;
+                ctx.conflict_key.emit_jump_if_same(program, &bt, hit, ok);
                 let description = format_unique_violation_desc(&bt, idx_meta);
                 let regs: Vec<usize> = (0..k).map(|i| ins + i).collect();
                 let mut constraint_info = ConstraintInfo::unique_index(&bt, idx_meta, regs);
@@ -1306,10 +1329,15 @@ pub fn emit_upsert(
             });
         }
 
+        if let Some(start_reg) = unchecked_primary_key.take() {
+            check_primary_key(program, resolver, start_reg)?;
+        }
+
         // Pass 2: every UNIQUE constraint holds, so the index mutations can
         // no longer be interrupted by a constraint failure.
         for pending in pending_rebuilds {
             let k = pending.idx_meta.columns.len();
+            let entry_len = pending.idx_meta.entry_len();
 
             // Skip delete if BEFORE predicate false/NULL
             let maybe_skip_del = pending.before_pred_reg.map(|r| {
@@ -1323,8 +1351,9 @@ pub fn emit_upsert(
             });
 
             // DELETE old key
-            let del = program.alloc_registers(k + 1);
-            for (i, ic) in pending.idx_meta.columns.iter().enumerate() {
+            let del = program.alloc_registers(entry_len);
+            let entry = pending.idx_meta.columns.iter();
+            for (i, ic) in entry.chain(&pending.idx_meta.primary_key).enumerate() {
                 if let Some(expr) = pending.idx_meta.bound_key_expr(i) {
                     emit_upsert_expr_index_value(
                         program,
@@ -1345,14 +1374,16 @@ pub fn emit_upsert(
                     });
                 }
             }
-            program.emit_insn(Insn::Copy {
-                src_reg: ctx.conflict_rowid_reg,
-                dst_reg: del + k,
-                extra_amount: 0,
-            });
+            if pending.idx_meta.has_rowid {
+                program.emit_insn(Insn::Copy {
+                    src_reg: ctx.conflict_rowid_reg,
+                    dst_reg: del + k,
+                    extra_amount: 0,
+                });
+            }
             program.emit_insn(Insn::IdxDelete {
                 start_reg: del,
-                num_regs: k + 1,
+                num_regs: entry_len,
                 cursor_id: pending.idx_cid,
                 raise_error_if_no_matching_entry: true,
             });
@@ -1375,7 +1406,7 @@ pub fn emit_upsert(
                 cursor_id: pending.idx_cid,
                 record_reg: pending.record_reg,
                 unpacked_start: Some(pending.ins_start),
-                unpacked_count: Some((k + 1) as u32),
+                unpacked_count: Some(to_u32(entry_len)),
                 flags: IdxInsertFlags::new().nchange(true),
             });
 
@@ -1383,6 +1414,9 @@ pub fn emit_upsert(
                 program.preassign_label_to_next_insn(lbl);
             }
         }
+    }
+    if let Some(start_reg) = unchecked_primary_key {
+        check_primary_key(program, resolver, start_reg)?;
     }
 
     // Build NEW table payload. An INTEGER PRIMARY KEY is stored only as the

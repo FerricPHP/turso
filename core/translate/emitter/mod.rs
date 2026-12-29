@@ -2209,7 +2209,7 @@ pub(crate) fn emit_index_column_value_old_image(
     pos: usize,
     dest_reg: usize,
 ) -> Result<()> {
-    let idx_col = &index.columns[pos];
+    let idx_col = index.entry_column(pos);
     if let Some(expr) = index.bound_key_expr(pos) {
         let expr = bound_to_table(expr, table_internal_id);
         let self_table_context = SelfTableContext::ForSelect {
@@ -2316,7 +2316,7 @@ fn emit_index_column_value_new_image(
     layout: &ColumnLayout,
     table: &Arc<BTreeTable>,
 ) -> Result<()> {
-    let idx_col = &index.columns[pos];
+    let idx_col = index.entry_column(pos);
     if let Some(expr) = index.bound_key_expr(pos) {
         crate::translate::expr::emit_dml_expr_index_value(
             program,

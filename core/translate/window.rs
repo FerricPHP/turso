@@ -811,6 +811,7 @@ fn allocate_window_minmax(
             unique: false,
             ephemeral: true,
             has_rowid: false,
+            primary_key: Default::default(),
             where_clause: None,
             prefilter: None,
             index_method: None,

@@ -5748,6 +5748,7 @@ impl TryClone for Index {
             unique: self.unique,
             ephemeral: self.ephemeral,
             has_rowid: self.has_rowid,
+            primary_key: self.primary_key.try_clone()?,
             where_clause: self.where_clause.clone(),
             prefilter: self.prefilter.clone(),
             index_method: self.index_method.clone(),
@@ -7262,21 +7263,84 @@ impl BTreeTable {
         })
     }
 
-    /// Whether the PRIMARY KEY of this WITHOUT ROWID table is one that would be the
-    /// rowid of another table. SQLite makes the index of such a key at the end of
-    /// CREATE TABLE and from the column alone, without the COLLATE of the constraint.
+    /// See [is_integer_primary_key].
     fn has_integer_primary_key(&self) -> bool {
-        let [(name, order)] = &self.primary_key_columns[..] else {
-            return false;
-        };
-        let is_desc_column = *order == SortOrder::Desc
-            && !self.unique_sets.iter().any(|set| {
-                set.is_primary_key && matches!(set.placement, ConstraintPlacement::Table)
+        is_integer_primary_key(
+            &self.primary_key_columns,
+            self.primary_key_placement,
+            &self.columns,
+            self.name.rules(),
+        )
+    }
+
+    /// The number that the index of the PRIMARY KEY has among the automatic
+    /// indexes of a WITHOUT ROWID table. The table itself is that index, so
+    /// sqlite_schema has no row for it, but SQLite counts it.
+    pub fn primary_key_index_number(&self) -> Option<usize> {
+        let key = self.unique_sets.iter().position(|set| set.is_primary_key)?;
+        (!self.has_rowid).then_some(key + 1)
+    }
+
+    /// The WITHOUT ROWID table as the UNIQUE index of its PRIMARY KEY.
+    pub fn primary_key_index(&self) -> Result<Index> {
+        let mut index = self.as_index()?;
+        index.columns.truncate(self.stored_key_columns().count());
+        Ok(index)
+    }
+
+    /// The [Index::primary_key] of an index of this table with the key `columns`.
+    /// Only CREATE INDEX keeps the order of a DESC column. The index of a UNIQUE
+    /// constraint has it in ascending order, which SQLite's file format fixed.
+    pub fn primary_key_of_index(
+        &self,
+        columns: &[IndexColumn],
+        keep_order: bool,
+    ) -> Result<Vec<IndexColumn>> {
+        let mut primary_key = Vec::new();
+        if self.has_rowid {
+            return Ok(primary_key);
+        }
+        for key in self.stored_key_columns() {
+            let in_index = columns.iter().any(|column| {
+                column.pos_in_table == key.position && column.collation == key.collation
             });
-        !is_desc_column
-            && self
-                .get_column(name)
-                .is_some_and(|(_, column)| column.ty_str.eq_ignore_ascii_case("INTEGER"))
+            if !in_index {
+                let order = if keep_order {
+                    key.order
+                } else {
+                    SortOrder::Asc
+                };
+                let column = IndexColumn::stored(key.position, key.column, order, key.collation);
+                primary_key.try_reserve(1)?;
+                primary_key.push(column);
+            }
+        }
+        Ok(primary_key)
+    }
+
+    /// Whether a write checks the PRIMARY KEY of this WITHOUT ROWID table before
+    /// the UNIQUE `index`. As in SQLite, the constraints with ON CONFLICT REPLACE
+    /// come last, and of the others the one that was created last comes first.
+    pub fn checks_primary_key_before(&self, index: &Index) -> bool {
+        let is_replace = |clause| clause == Some(ResolveType::Replace);
+        let index_replaces = is_replace(index.on_conflict);
+        if is_replace(self.rowid_alias_conflict_clause) != index_replaces {
+            return index_replaces;
+        }
+        let set_of_index = self.unique_sets.iter().position(|set| {
+            !set.is_primary_key
+                && index
+                    .name
+                    .as_str()
+                    .starts_with(crate::util::PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
+                && set.columns.len() == index.columns.len()
+                && set.columns.iter().zip(&index.columns).all(|(a, b)| {
+                    self.get_column(&a.name)
+                        .is_some_and(|(pos, _)| pos == b.pos_in_table)
+                })
+        });
+        let primary_key = self.unique_sets.iter().position(|set| set.is_primary_key);
+        set_of_index.is_some_and(|set| primary_key.is_none_or(|key| set < key))
     }
 
     /// The index that a WITHOUT ROWID table is: its stored columns, sorted by
@@ -7311,6 +7375,7 @@ impl BTreeTable {
             unique: true,
             ephemeral: false,
             has_rowid: false,
+            primary_key: Default::default(),
             where_clause: None,
             prefilter: None,
             index_method: None,
@@ -7975,6 +8040,27 @@ fn constraint_column_collation(expr: &Expr) -> Result<(&Expr, Option<TextCollati
     }
 }
 
+/// Whether the PRIMARY KEY of a WITHOUT ROWID table is one that would be the rowid
+/// of another table. SQLite makes the index of such a key at the end of CREATE
+/// TABLE and from the column alone, without the COLLATE of the constraint.
+fn is_integer_primary_key(
+    primary_key_columns: &[(String, SortOrder)],
+    placement: Option<ConstraintPlacement>,
+    columns: &[Column],
+    rules: &dyn IdentRules,
+) -> bool {
+    let [(name, order)] = primary_key_columns else {
+        return false;
+    };
+    let is_desc_column = *order == SortOrder::Desc && placement != Some(ConstraintPlacement::Table);
+    !is_desc_column
+        && columns.iter().any(|column| {
+            let is_key = |column: &String| crate::schema::ident::same(rules, column, name);
+            column.name.as_ref().is_some_and(is_key)
+                && column.ty_str.eq_ignore_ascii_case("INTEGER")
+        })
+}
+
 /// `supports_namespaces` says whether the database supports namespaces, so that
 /// a foreign key may name the mangled name of a table of one.
 /// `fk_column_count_check` says when a foreign key whose column lists differ
@@ -8421,6 +8507,17 @@ pub fn create_table(
     } else {
         None
     };
+
+    if !has_rowid
+        && is_integer_primary_key(&primary_key_columns, primary_key_placement, &cols, rules)
+    {
+        // SQLite makes the index of such a key last, and automatic indexes are
+        // numbered in the order of the sets.
+        if let Some(key) = unique_sets.iter().position(|set| set.is_primary_key) {
+            unique_sets[key].columns[0].collation = None;
+            unique_sets[key..].rotate_left(1);
+        }
+    }
 
     let mut table = BTreeTable {
         root_page,
@@ -9724,6 +9821,10 @@ pub struct Index {
     /// For example, WITHOUT ROWID tables and SELECT DISTINCT ephemeral indexes
     /// will not have a rowid.
     pub has_rowid: bool,
+    /// The columns that an entry has after [Index::columns] to find its row in a
+    /// WITHOUT ROWID table: the PRIMARY KEY without the columns that the index
+    /// has. They are not part of a UNIQUE key.
+    pub primary_key: Vec<IndexColumn>,
     /// The WHERE clause of a partial index, as the schema SQL wrote it. It is
     /// not bound.
     pub where_clause: Option<Box<Expr>>,
@@ -9911,6 +10012,7 @@ impl Index {
             })) => {
                 let index_name = normalize_ident(schema.ident_rules(), idx_name.name.as_str());
                 let index_columns = resolve_sorted_columns(table, &columns, schema, syms, dialect)?;
+                let primary_key = table.primary_key_of_index(&index_columns, true)?;
                 if let Some(using) = using {
                     if where_clause.is_some() {
                         bail_parse_error!("custom index module do not support partial indices");
@@ -9940,6 +10042,7 @@ impl Index {
                         unique: false,
                         ephemeral: false,
                         has_rowid: table.has_rowid,
+                        primary_key: Default::default(),
                         where_clause: None,
                         prefilter: None,
                         index_method: Some(descriptor),
@@ -9959,6 +10062,7 @@ impl Index {
                         unique,
                         ephemeral: false,
                         has_rowid: table.has_rowid,
+                        primary_key,
                         where_clause,
                         prefilter: None,
                         index_method: None,
@@ -9972,6 +10076,30 @@ impl Index {
         }
     }
 
+    /// The number of columns of an entry, without a rowid.
+    pub fn entry_columns_len(&self) -> usize {
+        self.columns.len() + self.primary_key.len()
+    }
+
+    /// The number of values of an entry.
+    pub fn entry_len(&self) -> usize {
+        self.entry_columns_len() + usize::from(self.has_rowid)
+    }
+
+    /// The columns of an entry: [Index::columns] and, after them,
+    /// [Index::primary_key].
+    pub fn entry_columns(&self) -> impl Iterator<Item = &IndexColumn> {
+        self.columns.iter().chain(&self.primary_key)
+    }
+
+    /// The column at `pos` of an entry.
+    pub fn entry_column(&self, pos: usize) -> &IndexColumn {
+        match pos.checked_sub(self.columns.len()) {
+            Some(pos) => &self.primary_key[pos],
+            None => &self.columns[pos],
+        }
+    }
+
     /// Check if this is an expression index.
     pub fn is_expression_index(&self) -> bool {
         self.columns.iter().any(|c| c.expr.is_some())
@@ -9980,7 +10108,7 @@ impl Index {
     /// The bound expression of the key column at `pos`, or None when the
     /// column is not an expression.
     pub fn bound_key_expr(&self, pos: usize) -> Option<&Expr> {
-        self.columns[pos].expression()?;
+        self.columns.get(pos)?.expression()?;
         bound(&self.bound).keys[pos].as_ref()
     }
 
@@ -10070,6 +10198,7 @@ impl Index {
             ),
             table_name: table.name.key(),
             root_page,
+            primary_key: table.primary_key_of_index(&primary_keys, false)?,
             columns: primary_keys,
             unique: true,
             ephemeral: false,
@@ -10129,6 +10258,7 @@ impl Index {
             ),
             table_name: table.name.key(),
             root_page,
+            primary_key: table.primary_key_of_index(&unique_cols, false)?,
             columns: unique_cols,
             unique: true,
             ephemeral: false,
@@ -10147,10 +10277,10 @@ impl Index {
     /// For example, given:
     /// CREATE TABLE t (a, b, c)
     /// CREATE INDEX idx ON t(b)
-    /// then column_table_pos_to_index_pos(1) returns Some(0)
+    /// then column_table_pos_to_index_pos(1) returns Some(0).
+    /// The columns of [Index::primary_key] follow those of the index.
     pub fn column_table_pos_to_index_pos(&self, table_pos: usize) -> Option<usize> {
-        self.columns
-            .iter()
+        self.entry_columns()
             .position(|c| c.pos_in_table == table_pos && c.expr.is_none())
     }
 }

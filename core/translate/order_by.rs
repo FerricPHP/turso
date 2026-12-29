@@ -170,6 +170,7 @@ impl EmitOrderBy {
                 columns: index_columns,
                 unique: false,
                 has_rowid: false,
+                primary_key: Default::default(),
                 where_clause: None,
                 prefilter: None,
                 index_method: None,

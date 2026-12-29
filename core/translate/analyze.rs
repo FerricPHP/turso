@@ -264,10 +264,6 @@ pub fn translate_analyze(
     });
 
     for (target_table, target_index) in analyze_targets {
-        if !target_table.has_rowid {
-            bail_parse_error!("ANALYZE on tables without rowid is not supported");
-        }
-
         // Remove existing stat rows for this target before inserting fresh ones.
         let rewind_done = program.allocate_label();
         program.emit_insn(Insn::Rewind {
@@ -406,12 +402,20 @@ pub fn translate_analyze(
         let is_specific_index_target = target_index.is_some();
         let indexes: Vec<Arc<Index>> = match target_index {
             Some(idx) => vec![idx],
-            None => resolver.with_schema(database_id, |s| {
-                s.get_indices(namespace.id, target_table.name.as_str())
-                    .filter(|idx| idx.index_method.is_none()) // skip custom for now
-                    .cloned()
-                    .collect()
-            }),
+            None => {
+                let mut indexes: Vec<_> = resolver.with_schema(database_id, |s| {
+                    s.get_indices(namespace.id, target_table.name.as_str())
+                        .filter(|idx| idx.index_method.is_none()) // skip custom for now
+                        .cloned()
+                        .collect()
+                });
+                if !target_table.has_rowid {
+                    // The table is the index of its PRIMARY KEY, and its row in
+                    // sqlite_stat1 has the name of the table for the index too.
+                    indexes.push(Arc::new(target_table.primary_key_index()?));
+                }
+                indexes
+            }
         };
         // Match SQLite: emit the table-level sqlite_stat1 row only when ANALYZE
         // targets a table and there are no non-partial indexes contributing stats.
