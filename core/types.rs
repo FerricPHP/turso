@@ -3895,6 +3895,16 @@ impl Cursor {
         }
     }
 
+    /// Closes the cursor. A b-tree cursor leaves its allocations for the next
+    /// one on its pager.
+    pub(crate) fn recycle(self) {
+        match self {
+            Self::BTree(cursor, ..) => crate::storage::btree::CursorTrait::recycle(cursor),
+            Self::Dyn(cursor, ..) => cursor.recycle(),
+            _ => {}
+        }
+    }
+
     pub fn as_btree_mut(&mut self) -> &mut dyn CursorTrait {
         match self {
             Self::BTree(cursor, _) => cursor.as_mut(),

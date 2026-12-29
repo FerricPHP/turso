@@ -1613,12 +1613,8 @@ impl ProgramState {
             {
                 cursor.close(context);
             }
-            match cursor.take() {
-                Some(Cursor::BTree(cursor, ..)) => {
-                    crate::storage::btree::CursorTrait::recycle(cursor)
-                }
-                Some(Cursor::Dyn(cursor, ..)) => cursor.recycle(),
-                _ => {}
+            if let Some(cursor) = cursor.take() {
+                cursor.recycle();
             }
             *context = None;
         }
