@@ -211,8 +211,8 @@ pub(super) fn translate_create_index(
     let Some(tbl) = table.btree() else {
         crate::bail_parse_error!("virtual tables may not be indexed");
     };
-    if !tbl.has_rowid {
-        bail_parse_error!("CREATE INDEX on WITHOUT ROWID tables is not supported");
+    if !tbl.has_rowid && using.is_some() {
+        bail_parse_error!("CREATE INDEX USING on WITHOUT ROWID tables is not supported");
     }
     // As in SQLite's sqlite3CreateIndex, the WHERE clause is checked before the
     // indexed terms. The terms are not checked when a nested statement such as
@@ -338,6 +338,7 @@ pub(super) fn translate_create_index(
         ),
         table_name: tbl.name.key(),
         root_page: 0, //  we dont have access till its created, after we parse the schema table
+        primary_key: tbl.primary_key_of_index(&columns, true)?,
         columns,
         unique,
         ephemeral: false,
@@ -667,23 +668,24 @@ pub(super) fn emit_refill_index(
         });
         program.preassign_label_to_next_insn(loop_end_label);
     } else {
-        // The rowid is the last key of the sort, as in SQLite. Then the records
+        // The rowid, or the PRIMARY KEY of a WITHOUT ROWID table, is the last key of
+        // the sort, as in SQLite. Then the records
         // come out of the sorter in the exact order of the index, and each one
         // goes to the end of the index.
         let order_collations_nulls = idx
             .columns
             .iter()
+            .chain(&idx.primary_key)
             .map(|c| (c.order, c.collation.clone(), c.nulls_order))
-            .chain(std::iter::once((
-                SortOrder::Asc,
-                CollationSeq::for_internal_values(),
-                None,
-            )))
+            .chain(
+                idx.has_rowid
+                    .then(|| (SortOrder::Asc, CollationSeq::for_internal_values(), None)),
+            )
             .try_collect()?;
         program.emit_insn(Insn::SorterOpen {
             data: Box::new(SorterOpenData {
                 cursor_id: sorter_cursor_id,
-                columns: columns.len() + 1,
+                columns: idx.entry_len(),
                 order_collations_nulls,
             }),
         });
@@ -693,7 +695,7 @@ pub(super) fn emit_refill_index(
         program.emit_insn(Insn::OpenPseudo {
             cursor_id: pseudo_cursor_id,
             content_reg,
-            num_fields: columns.len() + 1,
+            num_fields: idx.entry_len(),
         });
 
         program.emit_insn(Insn::OpenRead {
@@ -730,8 +732,8 @@ pub(super) fn emit_refill_index(
             skip_row_label = Some(label);
         }
 
-        let start_reg = program.alloc_registers(columns.len() + 1);
-        for i in 0..columns.len() {
+        let start_reg = program.alloc_registers(idx.entry_len());
+        for i in 0..idx.entry_columns_len() {
             emit_index_column_value_from_cursor(
                 program,
                 resolver,
@@ -743,15 +745,16 @@ pub(super) fn emit_refill_index(
                 start_reg + i,
             )?;
         }
-        let rowid_reg = start_reg + columns.len();
-        program.emit_insn(Insn::RowId {
-            cursor_id: table_cursor_id,
-            dest: rowid_reg,
-        });
+        if idx.has_rowid {
+            program.emit_insn(Insn::RowId {
+                cursor_id: table_cursor_id,
+                dest: start_reg + columns.len(),
+            });
+        }
         let record_reg = program.alloc_register();
         program.emit_insn(Insn::MakeRecord {
             start_reg: to_u32(start_reg),
-            count: to_u32(columns.len() + 1),
+            count: to_u32(idx.entry_len()),
             dest_reg: to_u32(record_reg),
             index_name: Some(idx.name.as_str().into()),
             affinity_str: None,
@@ -913,9 +916,6 @@ pub(super) fn translate_reindex(
             bail_parse_error!(
                 "REINDEX is not supported for custom index methods without a backing btree"
             );
-        }
-        if !table.has_rowid {
-            bail_parse_error!("REINDEX on WITHOUT ROWID tables is not supported");
         }
         let index_cursor_id = program.alloc_cursor_index(None, &index)?;
         emit_refill_index(
@@ -1356,7 +1356,7 @@ fn emit_index_column_value_from_cursor(
         .first()
         .expect("CREATE INDEX reads one table")
         .internal_id;
-    let idx_col = &index.columns[pos];
+    let idx_col = index.entry_column(pos);
     if let Some(expr) = index.bound_key_expr(pos) {
         let expr = bound_to_table(expr, table_ref_id);
         let self_table_context = SelfTableContext::ForSelect {

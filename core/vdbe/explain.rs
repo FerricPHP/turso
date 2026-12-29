@@ -669,7 +669,7 @@ fn insn_to_row(
                         .column_at_physical_offset(*column)
                         .map(|v| &v.name),
                     CursorType::BTreeIndex(index) => {
-                        let name = index.columns.get(*column).map(|c| &c.name);
+                        let name = index.entry_columns().nth(*column).map(|c| &c.name);
                         name
                     }
                     CursorType::MaterializedView(table, _) => {
@@ -716,7 +716,9 @@ fn insn_to_row(
                         CursorType::BTreeTable(table) => table
                             .column_at_physical_offset(column)
                             .map(|v| &v.name),
-                        CursorType::BTreeIndex(index) => index.columns.get(column).map(|c| &c.name),
+                        CursorType::BTreeIndex(index) => {
+                            index.entry_columns().nth(column).map(|c| &c.name)
+                        }
                         _ => {
                             None
                         }

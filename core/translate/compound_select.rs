@@ -710,6 +710,7 @@ fn create_dedupe_index(
             .iter()
             .any(|collation| matches!(collation, CollationSeq::Dialect(_))),
         has_rowid: false,
+        primary_key: Default::default(),
         where_clause: None,
         prefilter: None,
         index_method: None,
@@ -897,6 +898,7 @@ fn create_collection_index(
         table_name: String::new(),
         unique: false,
         has_rowid: true, // Allow duplicates for UNION ALL
+        primary_key: Default::default(),
         where_clause: None,
         prefilter: None,
         index_method: None,

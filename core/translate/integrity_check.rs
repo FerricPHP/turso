@@ -454,7 +454,7 @@ fn translate_integrity_check_for_schema(
                 value: 1,
             });
 
-            let key_start_reg = program.alloc_registers(bound_index.columns.len() + 1);
+            let key_start_reg = program.alloc_registers(bound_index.index.entry_len());
             for (i, col) in bound_index.columns.iter().enumerate() {
                 let target = key_start_reg + i;
                 match col {
@@ -498,11 +498,22 @@ fn translate_integrity_check_for_schema(
                 }
             }
 
-            let rowid_reg = key_start_reg + bound_index.columns.len();
-            program.emit_insn(Insn::RowId {
-                cursor_id: table_cursor_id,
-                dest: rowid_reg,
-            });
+            let row_key_reg = key_start_reg + bound_index.columns.len();
+            if bound_index.index.has_rowid {
+                program.emit_insn(Insn::RowId {
+                    cursor_id: table_cursor_id,
+                    dest: row_key_reg,
+                });
+            }
+            for (i, key) in bound_index.index.primary_key.iter().enumerate() {
+                let position = btree_table.logical_to_physical_column(key.pos_in_table);
+                program.emit_insn(Insn::Column {
+                    cursor_id: table_cursor_id,
+                    column: position,
+                    dest: row_key_reg + i,
+                    default: None,
+                });
+            }
 
             if !quick {
                 let found_label = program.allocate_label();
@@ -511,7 +522,7 @@ fn translate_integrity_check_for_schema(
                     cursor_id: bound_index.cursor_id,
                     target_pc: found_label,
                     record_reg: key_start_reg,
-                    num_regs: bound_index.columns.len() + 1,
+                    num_regs: bound_index.index.entry_len(),
                 });
                 //TODO these 3 registers are always used together, need to package them in a struct
                 emit_row_missing_from_index_error(

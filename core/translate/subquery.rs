@@ -807,6 +807,7 @@ fn finish_in_subquery_plan(
         table_name: String::new(),
         ephemeral: true,
         has_rowid: false,
+        primary_key: Default::default(),
         root_page: 0,
         unique: false,
         where_clause: None,

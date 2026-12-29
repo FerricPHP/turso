@@ -945,9 +945,9 @@ fn emit_delete_row_common(
                 });
                 skip_label
             });
-            let num_regs = index.columns.len() + 1;
+            let num_regs = index.entry_len();
             let start_reg = program.alloc_registers(num_regs);
-            for reg_offset in 0..index.columns.len() {
+            for reg_offset in 0..index.entry_columns_len() {
                 emit_index_column_value_old_image(
                     program,
                     &t_ctx.resolver,
@@ -959,10 +959,12 @@ fn emit_delete_row_common(
                     start_reg + reg_offset,
                 )?;
             }
-            program.emit_insn(Insn::RowId {
-                cursor_id: main_table_cursor_id,
-                dest: start_reg + num_regs - 1,
-            });
+            if index.has_rowid {
+                program.emit_insn(Insn::RowId {
+                    cursor_id: main_table_cursor_id,
+                    dest: start_reg + num_regs - 1,
+                });
+            }
             program.emit_insn(Insn::IdxDelete {
                 start_reg,
                 num_regs,
@@ -1335,9 +1337,9 @@ pub(in crate::translate) fn emit_replace_delete(
             });
             label
         });
-        let num_regs = index.columns.len() + 1;
+        let num_regs = index.entry_len();
         let start_reg = program.alloc_registers(num_regs);
-        for reg_offset in 0..index.columns.len() {
+        for reg_offset in 0..index.entry_columns_len() {
             emit_index_column_value_old_image(
                 program,
                 resolver,
@@ -1349,11 +1351,13 @@ pub(in crate::translate) fn emit_replace_delete(
                 start_reg + reg_offset,
             )?;
         }
-        program.emit_insn(Insn::Copy {
-            src_reg: conflicting_rowid_reg,
-            dst_reg: start_reg + num_regs - 1,
-            extra_amount: 0,
-        });
+        if index.has_rowid {
+            program.emit_insn(Insn::Copy {
+                src_reg: conflicting_rowid_reg,
+                dst_reg: start_reg + num_regs - 1,
+                extra_amount: 0,
+            });
+        }
         program.emit_insn(Insn::IdxDelete {
             start_reg,
             num_regs,

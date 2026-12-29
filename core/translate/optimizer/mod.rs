@@ -5126,6 +5126,7 @@ fn ephemeral_index_build(
             .table
             .btree()
             .is_some_and(|btree| btree.has_rowid),
+        primary_key: Default::default(),
         index_method: None,
         on_conflict: None,
         constraint: None,

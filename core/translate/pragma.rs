@@ -1168,6 +1168,17 @@ fn query_pragma(
                             program.emit_result_row(base_reg, 6);
                         }
 
+                        for (i, col) in index.primary_key.iter().enumerate() {
+                            let desc = matches!(col.order, ast::SortOrder::Desc);
+                            program.emit_int((index.columns.len() + i) as i64, base_reg);
+                            emit_index_column_cid_and_name(program, col, base_reg + 1);
+                            program.emit_int(desc as i64, base_reg + 3);
+                            let coll = col.collation.to_string().to_uppercase();
+                            program.emit_string8(coll, base_reg + 4);
+                            program.emit_int(0, base_reg + 5); // not a key column
+                            program.emit_result_row(base_reg, 6);
+                        }
+
                         // Emit trailing rowid row if the index has one
                         if index.has_rowid {
                             let seqno = index.columns.len();
@@ -1239,11 +1250,16 @@ fn query_pragma(
                             None => None,
                         };
 
-                        let indices = schema
+                        let mut indices: Vec<&Index> = schema
                             .get_indices(table_namespace.id, &table_name)
                             .map(|index| index.as_ref())
-                            .chain(without_rowid_pk_index.as_ref());
-                        for (seq, index) in indices.enumerate() {
+                            .collect();
+                        if let (Some(btree), Some(key)) = (&btree, &without_rowid_pk_index) {
+                            let is_after = |index: &&Index| btree.checks_primary_key_before(index);
+                            let position = indices.iter().position(is_after);
+                            indices.insert(position.unwrap_or(indices.len()), key);
+                        }
+                        for (seq, index) in indices.into_iter().enumerate() {
                             let origin = if btree
                                 .as_ref()
                                 .is_some_and(|bt| bt.is_primary_key_index(index))
@@ -1945,13 +1961,21 @@ fn find_index_by_name(
     if let Some(index) = schema.get_index_by_name(namespace, index_name) {
         return Ok(Some(index.clone()));
     }
-    let Some(table) = index_name
+    let Some((table, number)) = index_name
         .strip_prefix(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
-        .and_then(|rest| rest.strip_suffix("_1"))
-        .and_then(|table_name| schema.get_btree_table(namespace, table_name))
+        .and_then(|rest| rest.rsplit_once('_'))
+        .and_then(|(name, number)| Some((schema.get_btree_table(namespace, name)?, number)))
     else {
         return Ok(None);
     };
+    if table
+        .primary_key_index_number()
+        .map(|n| n.to_string())
+        .as_deref()
+        != Some(number)
+    {
+        return Ok(None);
+    }
     Ok(without_rowid_primary_key_index(&table, typer)?.map(Arc::new))
 }
 
@@ -1959,15 +1983,15 @@ fn without_rowid_primary_key_index(
     table: &BTreeTable,
     typer: Option<&dyn crate::dialect::DialectTyper>,
 ) -> Result<Option<Index>> {
-    if table.has_rowid {
+    let Some(number) = table.primary_key_index_number() else {
         return Ok(None);
-    }
+    };
     let primary_key = table.unique_sets.iter().find(|us| us.is_primary_key);
     let index = Index::automatic_from_primary_key(
         table,
         (
             format!(
-                "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_1",
+                "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_{number}",
                 table.name.key()
             ),
             table.root_page,

@@ -417,11 +417,10 @@ pub(super) fn bind_insert_statement(
         build_constraints_to_check(
             table_name.as_str(),
             &upsert_actions,
-            btree_table.has_rowid,
+            &btree_table,
             rowid.is_supplied(),
             resolver,
             namespace,
-            btree_table.rowid_alias_conflict_clause,
             on_conflict.is_some(),
         )
     } else {
@@ -1671,7 +1670,7 @@ fn emit_index_records(
         let record_reg = program.alloc_register();
         program.emit_insn(Insn::MakeRecord {
             start_reg: to_u32(start_reg),
-            count: to_u32(index.columns.len() + 1),
+            count: to_u32(index.entry_len()),
             dest_reg: to_u32(record_reg),
             index_name: Some(index.name.as_str().into()),
             affinity_str: None,
@@ -1727,7 +1726,7 @@ fn emit_commit_phase(
             cursor_id: *idx_cursor_id,
             record_reg: record.record_reg,
             unpacked_start: Some(record.start_reg),
-            unpacked_count: Some((index.columns.len() + 1) as u32),
+            unpacked_count: Some(to_u32(index.entry_len())),
             flags: IdxInsertFlags::new()
                 .nchange(true)
                 .use_seek(probes_hold && record.is_probed),
@@ -3642,8 +3641,9 @@ fn emit_index_key_for_insert(
     table: &Arc<BTreeTable>,
     index: &Index,
 ) -> Result<usize> {
-    let num_cols = index.columns.len();
-    let start_reg = program.alloc_registers(num_cols + 1);
+    let num_cols = index.entry_columns_len();
+    let start_reg = program.alloc_registers(index.entry_len());
+    // [key cols..., rowid or PRIMARY KEY]
     for i in 0..num_cols {
         emit_index_column_value_for_insert(
             program,
@@ -3655,11 +3655,13 @@ fn emit_index_key_for_insert(
             start_reg + i,
         )?;
     }
-    program.emit_insn(Insn::Copy {
-        src_reg: insertion.key_register(),
-        dst_reg: start_reg + num_cols,
-        extra_amount: 0,
-    });
+    if index.has_rowid {
+        program.emit_insn(Insn::Copy {
+            src_reg: insertion.key_register(),
+            dst_reg: start_reg + num_cols,
+            extra_amount: 0,
+        });
+    }
     Ok(start_reg)
 }
 
@@ -3694,15 +3696,10 @@ fn emit_unique_index_check(
             }
             UpsertDo::Set { .. } => {
                 // Route to DO UPDATE: capture conflicting rowid then jump
-                program.emit_insn(Insn::IdxRowId {
-                    cursor_id: idx_cursor_id,
-                    dest: ctx.conflict_rowid_reg,
-                });
-                program.emit_insn(Insn::SeekRowid {
-                    cursor_id: ctx.cursor_id,
-                    src_reg: ctx.conflict_rowid_reg,
-                    target_pc: ctx.loop_labels.row_done,
-                });
+                ctx.conflict_key
+                    .emit_read_from_index(program, ctx.table, index, idx_cursor_id)?;
+                ctx.conflict_key
+                    .emit_seek_conflict(program, ctx.cursor_id, ctx.loop_labels.row_done);
                 program.emit_insn(Insn::Goto {
                     target_pc: preflight.upsert_actions[position].1,
                 });
@@ -3710,15 +3707,10 @@ fn emit_unique_index_check(
         }
     } else if preflight.on_replace {
         // REPLACE: delete conflicting row immediately, then insert eagerly.
-        program.emit_insn(Insn::IdxRowId {
-            cursor_id: idx_cursor_id,
-            dest: ctx.conflict_rowid_reg,
-        });
-        program.emit_insn(Insn::SeekRowid {
-            cursor_id: ctx.cursor_id,
-            src_reg: ctx.conflict_rowid_reg,
-            target_pc: ctx.halt_label,
-        });
+        ctx.conflict_key
+            .emit_read_from_index(program, ctx.table, index, idx_cursor_id)?;
+        ctx.conflict_key
+            .emit_seek_conflict(program, ctx.cursor_id, ctx.halt_label);
         emit_replace_delete_conflicting_row(program, resolver, ctx, preflight)?;
         program.emit_insn(Insn::Goto { target_pc: ok });
     } else if matches!(preflight.effective_on_conflict, ResolveType::Ignore) {
@@ -4348,7 +4340,7 @@ fn emit_index_column_value_for_insert(
     pos: usize,
     dest_reg: usize,
 ) -> Result<()> {
-    let idx_col = &index.columns[pos];
+    let idx_col = index.entry_column(pos);
     if let Some(expr) = index.bound_key_expr(pos) {
         crate::translate::expr::emit_dml_expr_index_value(
             program,
@@ -4406,32 +4398,37 @@ struct PreflightCtx<'a, 'b> {
 fn build_constraints_to_check(
     table_name: &str,
     upsert_actions: &[(ResolvedUpsertTarget, Box<Upsert>)],
-    has_rowid: bool,
+    table: &BTreeTable,
     has_user_provided_rowid: bool,
     resolver: &Resolver,
     namespace: NamespaceRef,
-    rowid_alias_conflict_clause: Option<ResolveType>,
     has_statement_conflict: bool,
 ) -> ConstraintsToCheck {
-    let checks_rowid = !has_rowid || has_user_provided_rowid;
+    let checks_rowid = !table.has_rowid || has_user_provided_rowid;
     let indices: Vec<_> = resolver.with_schema(namespace.database_id, |s| {
         s.get_indices(namespace.id, table_name).cloned().collect()
     });
     let mut constraints_to_check: smallvec::SmallVec<[_; 1]> =
         smallvec::SmallVec::with_capacity(usize::from(checks_rowid) + indices.len());
-    if checks_rowid {
+    let primary_key = checks_rowid.then(|| {
         // Check uniqueness constraint for rowid if it was provided by user.
         // When the DB allocates it there are no need for separate uniqueness checks.
         let position = upsert_actions
             .iter()
             .position(|(target, ..)| matches!(target, ResolvedUpsertTarget::PrimaryKey));
-        constraints_to_check.push((ResolvedUpsertTarget::PrimaryKey, position));
-    }
+        (ResolvedUpsertTarget::PrimaryKey, position)
+    });
     for index in &indices {
         let position = upsert_actions
             .iter()
             .position(|(target, ..)| matches!(target, ResolvedUpsertTarget::Index(x) if Arc::ptr_eq(x, index)));
         constraints_to_check.push((ResolvedUpsertTarget::Index(index.clone()), position));
+    }
+    if let Some(primary_key) = primary_key {
+        let earlier = indices
+            .iter()
+            .take_while(|index| !table.has_rowid && !table.checks_primary_key_before(index));
+        constraints_to_check.insert(earlier.count(), primary_key);
     }
 
     constraints_to_check.sort_by(|(_, p1), (_, p2)| match (p1, p2) {
@@ -4456,7 +4453,7 @@ fn build_constraints_to_check(
     // the rowid check then keeps its place, as in SQLite's
     // `sqlite3GenerateConstraintChecks` (`ipkTop`).
     let defer_ipk_replace_after_other_checks = !has_statement_conflict
-        && rowid_alias_conflict_clause == Some(ResolveType::Replace)
+        && table.rowid_alias_conflict_clause == Some(ResolveType::Replace)
         && constraints_to_check.len() > 1;
     if defer_ipk_replace_after_other_checks {
         if let Some(pos) = constraints_to_check.iter().position(|(c, position)| {
@@ -4480,9 +4477,9 @@ fn build_constraints_to_check(
                     return !saw_replace;
                 }
                 let mode = match c {
-                    ResolvedUpsertTarget::PrimaryKey => {
-                        rowid_alias_conflict_clause.unwrap_or(ResolveType::Abort)
-                    }
+                    ResolvedUpsertTarget::PrimaryKey => table
+                        .rowid_alias_conflict_clause
+                        .unwrap_or(ResolveType::Abort),
                     ResolvedUpsertTarget::Index(idx) => {
                         idx.on_conflict.unwrap_or(ResolveType::Abort)
                     }

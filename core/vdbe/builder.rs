@@ -687,31 +687,26 @@ impl CursorType {
                         .join(","),
                 ))
             }
-            CursorType::BTreeIndex(index) => {
-                let mut col_count = index.columns.len();
-                if index.has_rowid {
-                    col_count += 1;
-                }
-                Some((
-                    col_count,
-                    index
-                        .columns
-                        .iter()
-                        .map(|col| {
-                            let sign = match col.order {
-                                SortOrder::Asc => "",
-                                SortOrder::Desc => "-",
-                            };
-                            if col.collation == CollationSeq::BINARY {
-                                format!("{sign}B")
-                            } else {
-                                format!("{sign}{}", col.collation)
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(","),
-                ))
-            }
+            CursorType::BTreeIndex(index) => Some((
+                index.entry_len(),
+                index
+                    .columns
+                    .iter()
+                    .chain(&index.primary_key)
+                    .map(|col| {
+                        let sign = match col.order {
+                            SortOrder::Asc => "",
+                            SortOrder::Desc => "-",
+                        };
+                        if col.collation == CollationSeq::BINARY {
+                            format!("{sign}B")
+                        } else {
+                            format!("{sign}{}", col.collation)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )),
             _ => None,
         };
 
@@ -2706,7 +2701,7 @@ impl ProgramBuilder {
                 CursorType::BTreeTable(btree) | CursorType::MaterializedView(btree, _) => {
                     btree.columns()[column].default_of_older_rows()
                 }
-                CursorType::BTreeIndex(index) => index.columns[column].default.as_deref(),
+                CursorType::BTreeIndex(index) => index.entry_column(column).default.as_deref(),
                 _ => break 'value None,
             };
 

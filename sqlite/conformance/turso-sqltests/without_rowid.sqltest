@@ -37,11 +37,13 @@ expect error {
     PRIMARY KEY missing on table t
 }
 
-test without-rowid-secondary-unique-rejected {
+test without-rowid-secondary-unique {
     CREATE TABLE t(a TEXT PRIMARY KEY, b INTEGER UNIQUE, c TEXT) WITHOUT ROWID;
+    INSERT INTO t VALUES ('k', 1, 'x');
+    INSERT INTO t VALUES ('m', 1, 'y');
 }
 expect error {
-    secondary UNIQUE constraints on WITHOUT ROWID tables are not supported
+    UNIQUE constraint failed: t.b
 }
 
 test without-rowid-autoincrement-rejected {
@@ -51,12 +53,15 @@ expect error {
     AUTOINCREMENT is not allowed on WITHOUT ROWID tables
 }
 
-test without-rowid-create-index-rejected {
+test without-rowid-create-index {
     CREATE TABLE t(a TEXT PRIMARY KEY, b INTEGER) WITHOUT ROWID;
+    INSERT INTO t VALUES ('k', 2), ('m', 1);
     CREATE INDEX idx_t_b ON t(b);
+    SELECT a FROM t WHERE b > 0 ORDER BY b;
 }
-expect error {
-    CREATE INDEX on WITHOUT ROWID tables is not supported
+expect {
+    m
+    k
 }
 
 test without-rowid-update-from-rejected {

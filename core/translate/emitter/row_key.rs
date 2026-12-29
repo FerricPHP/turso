@@ -6,8 +6,11 @@ use crate::{
     ast::ResolveType,
     error::{ErrorAction, SQLITE_CONSTRAINT_PRIMARYKEY},
     namespace::{NamespaceId, NamespaceRef},
-    schema::BTreeTable,
-    translate::{expr::emit_typed_constraint_values_output, insert::qualified_column_names},
+    schema::{BTreeTable, Index},
+    translate::{
+        collate::CollationSeq, expr::emit_typed_constraint_values_output,
+        insert::qualified_column_names,
+    },
     vdbe::{
         builder::ProgramBuilder,
         insn::{CmpInsFlags, ConstraintInfo, HaltAction, Insn},
@@ -44,6 +47,80 @@ impl RowKey {
             });
         }
         Self::PrimaryKey { start_reg, count }
+    }
+
+    /// New registers for the key of another row of the same table.
+    pub fn alloc_same(self, program: &mut ProgramBuilder) -> Self {
+        match self {
+            Self::Rowid(_) => Self::Rowid(program.alloc_register()),
+            Self::PrimaryKey { count, .. } => Self::PrimaryKey {
+                start_reg: program.alloc_registers(count),
+                count,
+            },
+        }
+    }
+
+    /// Reads this key from the entry under the cursor of an index of `table`.
+    pub fn emit_read_from_index(
+        self,
+        program: &mut ProgramBuilder,
+        table: &BTreeTable,
+        index: &Index,
+        cursor_id: usize,
+    ) -> Result<()> {
+        let start_reg = match self {
+            Self::Rowid(dest) => {
+                program.emit_insn(Insn::IdxRowId { cursor_id, dest });
+                return Ok(());
+            }
+            Self::PrimaryKey { start_reg, .. } => start_reg,
+        };
+        for (i, key) in table.stored_key_columns().enumerate() {
+            let Some(column) = index.column_table_pos_to_index_pos(key.position) else {
+                crate::bail_corrupt_error!("index {} has no PRIMARY KEY", index.name.as_str());
+            };
+            program.emit_insn(Insn::Column {
+                cursor_id,
+                column,
+                dest: start_reg + i,
+                default: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// Jumps to `same` when `other` is the key of the same row.
+    pub fn emit_jump_if_same(
+        self,
+        program: &mut ProgramBuilder,
+        table: &BTreeTable,
+        other: Self,
+        same: BranchOffset,
+    ) {
+        match (self, other) {
+            (Self::PrimaryKey { start_reg: lhs, .. }, Self::PrimaryKey { start_reg: rhs, .. }) => {
+                let differs = program.allocate_label();
+                for (i, key) in table.stored_key_columns().enumerate() {
+                    program.emit_insn(Insn::Ne {
+                        lhs: lhs + i,
+                        rhs: rhs + i,
+                        target_pc: differs,
+                        flags: CmpInsFlags::default(),
+                        collation: key.collation,
+                    });
+                }
+                program.emit_insn(Insn::Goto { target_pc: same });
+                program.preassign_label_to_next_insn(differs);
+            }
+            (Self::Rowid(lhs), Self::Rowid(rhs)) => program.emit_insn(Insn::Eq {
+                lhs,
+                rhs,
+                target_pc: same,
+                flags: CmpInsFlags::default(),
+                collation: CollationSeq::for_internal_values(),
+            }),
+            _ => unreachable!("both keys are of rows of the same table"),
+        }
     }
 
     /// Moves the table cursor `cursor_id` to the row with this key. Jumps to
@@ -169,13 +246,12 @@ pub(crate) fn check_without_rowid_write(
     table: &BTreeTable,
 ) -> Result<()> {
     let table_name = table.name.as_str();
-    let (has_fks, has_views, has_indexes) = resolver.with_schema(namespace.database_id, |s| {
+    let (has_fks, has_views) = resolver.with_schema(namespace.database_id, |s| {
         (
             s.has_child_fks(namespace.id, table_name)
                 || s.any_resolved_fks_referencing(namespace.id, table_name),
             !s.get_dependent_materialized_views(namespace.id, table_name)
                 .is_empty(),
-            s.get_indices(namespace.id, table_name).next().is_some(),
         )
     });
     if has_fks && connection.foreign_keys_enabled() {
@@ -186,9 +262,6 @@ pub(crate) fn check_without_rowid_write(
     }
     if has_views {
         crate::bail_parse_error!("materialized views on WITHOUT ROWID tables are not supported");
-    }
-    if has_indexes {
-        crate::bail_parse_error!("secondary indexes on WITHOUT ROWID tables are not supported");
     }
     Ok(())
 }

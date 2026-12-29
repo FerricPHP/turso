@@ -27,3 +27,21 @@ expect {
     sqlite_autoindex_t_2
     ok
 }
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-unique-with-another-collation {
+    CREATE TABLE t(a, b, UNIQUE(a COLLATE NOCASE), PRIMARY KEY(a)) WITHOUT ROWID;
+    INSERT INTO t VALUES ('x', 1), ('Y', 2);
+    INSERT OR IGNORE INTO t VALUES ('X', 3);
+    INSERT OR REPLACE INTO t VALUES ('y', 4);
+    SELECT * FROM t;
+    SELECT name FROM sqlite_schema WHERE type = 'index';
+    PRAGMA integrity_check;
+}
+expect {
+    x|1
+    y|4
+    sqlite_autoindex_t_1
+    ok
+}

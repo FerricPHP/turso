@@ -327,9 +327,20 @@ fn open_update_loop<'a>(
     // (INTEGER PRIMARY KEY ON CONFLICT REPLACE), or a unique index DDL
     // (UNIQUE ON CONFLICT REPLACE). Only indexes whose columns are being
     // updated can trigger a conflict, so we only check indexes_to_update.
-    // Only consider PK REPLACE when the UPDATE actually changes the rowid,
-    // since PK REPLACE can only fire on rowid collisions.
-    let rowid_alias_conflict = if rowid_update.updates_rowid {
+    // Only consider PK REPLACE when the UPDATE actually changes the rowid, or the
+    // PRIMARY KEY of a WITHOUT ROWID table, since PK REPLACE can only fire on
+    // collisions of these.
+    let updates_primary_key = target_table.table.btree().is_some_and(|table| {
+        !table.has_rowid
+            && table.stored_key_columns().any(|key| {
+                plan.columns_modified_by_triggers.get(key.position)
+                    || plan
+                        .set_clauses
+                        .iter()
+                        .any(|set_clause| set_clause.column_index == key.position)
+            })
+    });
+    let rowid_alias_conflict = if rowid_update.updates_rowid || updates_primary_key {
         target_table
             .table
             .btree()
@@ -1758,59 +1769,6 @@ fn emit_update_insns<'a>(
         }
     }
 
-    // The PRIMARY KEY of a WITHOUT ROWID table is its first index, which SQLite
-    // checks after the CHECK constraints.
-    if let (
-        RowKey::PrimaryKey {
-            start_reg: old_key, ..
-        },
-        Some(table),
-    ) = (row_key, target_btree.as_deref())
-    {
-        if table
-            .stored_key_columns()
-            .any(|key| affected_columns.get(key.position))
-        {
-            let no_conflict = program.allocate_label();
-            emit_primary_key_probe(
-                program,
-                table,
-                target_table_cursor_id,
-                old_key,
-                start,
-                no_conflict,
-            );
-            match effective_rowid_alias_conflict {
-                ResolveType::Ignore => program.emit_insn(Insn::Goto {
-                    target_pc: skip_row_label,
-                }),
-                ResolveType::Replace => emit_replace_delete(
-                    program,
-                    &mut t_ctx.resolver,
-                    connection,
-                    table_references,
-                    table,
-                    internal_id,
-                    target_table_cursor_id,
-                    update_namespace,
-                    all_index_cursors,
-                    beg,
-                    t_ctx.cdc_cursor_id,
-                    None,
-                )?,
-                on_conflict => emit_primary_key_halt(
-                    program,
-                    &t_ctx.resolver,
-                    update_namespace.id,
-                    table,
-                    start,
-                    on_conflict,
-                )?,
-            }
-            program.preassign_label_to_next_insn(no_conflict);
-        }
-    }
-
     match &target_table.table {
         Table::BTree(ref table) => {
             let record_reg = emit_update_index_and_fk_checks(
@@ -1825,6 +1783,7 @@ fn emit_update_insns<'a>(
                 target_table_cursor_id,
                 internal_id,
                 &layout,
+                row_key,
                 beg,
                 start,
                 effective_rowid_reg,
@@ -2233,6 +2192,7 @@ fn emit_update_index_and_fk_checks(
     target_table_cursor_id: usize,
     internal_id: crate::ast::TableInternalId,
     layout: &ColumnLayout,
+    row_key: RowKey,
     beg: usize,
     start: usize,
     effective_rowid_reg: usize,
@@ -2324,8 +2284,37 @@ fn emit_update_index_and_fk_checks(
     }
 
     // ---- Phase 1: Constraint checks + new key build ----
+    let target_btree = target_table.table.btree();
+    // The PRIMARY KEY of a WITHOUT ROWID table is checked in its place among
+    // the indexes, and as a REPLACE when the statement has it.
+    let mut unchecked_primary_key = target_btree.as_deref().filter(|table| {
+        matches!(row_key, RowKey::PrimaryKey { .. })
+            && table
+                .stored_key_columns()
+                .any(|key| affected_columns.get(key.position))
+    });
     let mut seen_replace = false;
     for (index, (idx_cursor_id, record_reg)) in indexes_to_update.iter().zip(index_cursors) {
+        if let Some(table) =
+            unchecked_primary_key.take_if(|table| table.checks_primary_key_before(index))
+        {
+            emit_primary_key_check(
+                program,
+                connection,
+                t_ctx,
+                table_references,
+                table,
+                internal_id,
+                target_table_cursor_id,
+                all_index_cursors,
+                row_key,
+                beg,
+                start,
+                effective_rowid_alias_conflict,
+                skip_row_label,
+                update_namespace,
+            )?;
+        }
         let (old_satisfies_where, new_satisfies_where) = if index.where_clause.is_some() {
             let old_satisfied_reg = emit_partial_index_where_old_image(
                 program,
@@ -2364,10 +2353,11 @@ fn emit_update_index_and_fk_checks(
 
         // Build new index key for constraint checking and later insertion (Phase 3).
         let num_cols = index.columns.len();
-        let idx_start_reg = program.alloc_registers(num_cols + 1);
+        let num_entry_cols = index.entry_columns_len();
+        let idx_start_reg = program.alloc_registers(index.entry_len());
         let rowid_reg = effective_rowid_reg;
 
-        for i in 0..index.columns.len() {
+        for i in 0..num_entry_cols {
             emit_index_column_value_new_image(
                 program,
                 &t_ctx.resolver,
@@ -2385,15 +2375,17 @@ fn emit_update_index_and_fk_checks(
             )?;
         }
         // last register is the rowid
-        program.emit_insn(Insn::Copy {
-            src_reg: rowid_reg,
-            dst_reg: idx_start_reg + num_cols,
-            extra_amount: 0,
-        });
+        if index.has_rowid {
+            program.emit_insn(Insn::Copy {
+                src_reg: rowid_reg,
+                dst_reg: idx_start_reg + num_cols,
+                extra_amount: 0,
+            });
+        }
 
         program.emit_insn(Insn::MakeRecord {
             start_reg: to_u32(idx_start_reg),
-            count: to_u32(num_cols + 1),
+            count: to_u32(index.entry_len()),
             dest_reg: to_u32(*record_reg),
             index_name: Some(index.name.as_str().into()),
             affinity_str: None,
@@ -2439,20 +2431,12 @@ fn emit_update_index_and_fk_checks(
                 num_regs: num_cols,
             });
 
-            let idx_rowid_reg = program.alloc_register();
-            program.emit_insn(Insn::IdxRowId {
-                cursor_id: *idx_cursor_id,
-                dest: idx_rowid_reg,
-            });
+            let table = target_table.table.require_btree()?;
+            let conflict_key = row_key.alloc_same(program);
+            conflict_key.emit_read_from_index(program, &table, index, *idx_cursor_id)?;
 
             // Skip over the UNIQUE constraint failure if the existing row is the one that we are currently changing
-            program.emit_insn(Insn::Eq {
-                lhs: beg,
-                rhs: idx_rowid_reg,
-                target_pc: constraint_check,
-                flags: CmpInsFlags::default(),
-                collation: CollationSeq::for_internal_values(),
-            });
+            row_key.emit_jump_if_same(program, &table, conflict_key, constraint_check);
             match idx_conflict {
                 ResolveType::Ignore => {
                     // For IGNORE, skip this row's update but continue with other rows
@@ -2461,20 +2445,27 @@ fn emit_update_index_and_fk_checks(
                     });
                 }
                 ResolveType::Replace => {
-                    let original_rowid_reg = program.alloc_register();
-                    program.emit_insn(Insn::Copy {
-                        src_reg: beg,
-                        dst_reg: original_rowid_reg,
-                        extra_amount: 0,
-                    });
+                    let (original_key, conflicting_rowid_reg) = match conflict_key {
+                        RowKey::Rowid(rowid_reg) => {
+                            let original_rowid_reg = program.alloc_register();
+                            program.emit_insn(Insn::Copy {
+                                src_reg: beg,
+                                dst_reg: original_rowid_reg,
+                                extra_amount: 0,
+                            });
+                            (RowKey::Rowid(original_rowid_reg), rowid_reg)
+                        }
+                        RowKey::PrimaryKey { .. } => (row_key, beg),
+                    };
 
                     // Seek to the conflicting row
                     let after_delete_label = program.allocate_label();
-                    program.emit_insn(Insn::SeekRowid {
-                        cursor_id: target_table_cursor_id,
-                        src_reg: idx_rowid_reg,
-                        target_pc: after_delete_label, // Skip if row doesn't exist
-                    });
+                    // Skip if row doesn't exist
+                    conflict_key.emit_seek_conflict(
+                        program,
+                        target_table_cursor_id,
+                        after_delete_label,
+                    );
 
                     emit_replace_delete(
                         program,
@@ -2486,7 +2477,7 @@ fn emit_update_index_and_fk_checks(
                         target_table_cursor_id,
                         update_namespace,
                         all_index_cursors,
-                        idx_rowid_reg,
+                        conflicting_rowid_reg,
                         t_ctx.cdc_cursor_id,
                         recheck_after_replace_reg,
                     )?;
@@ -2496,11 +2487,11 @@ fn emit_update_index_and_fk_checks(
                     // Seek back to the original row we're updating. A foreign
                     // key action run by the delete may have deleted it; then
                     // skip it, like SQLite.
-                    program.emit_insn(Insn::SeekRowid {
-                        cursor_id: target_table_cursor_id,
-                        src_reg: original_rowid_reg,
-                        target_pc: skip_row_label,
-                    });
+                    original_key.emit_seek_conflict(
+                        program,
+                        target_table_cursor_id,
+                        skip_row_label,
+                    );
                 }
                 _ => {
                     // ABORT/FAIL/ROLLBACK behavior
@@ -2527,6 +2518,25 @@ fn emit_update_index_and_fk_checks(
             old_satisfies_where,
             new_satisfies_where,
         });
+    }
+
+    if let Some(table) = unchecked_primary_key {
+        emit_primary_key_check(
+            program,
+            connection,
+            t_ctx,
+            table_references,
+            table,
+            internal_id,
+            target_table_cursor_id,
+            all_index_cursors,
+            row_key,
+            beg,
+            start,
+            effective_rowid_alias_conflict,
+            skip_row_label,
+            update_namespace,
+        )?;
     }
 
     turso_assert_eq!(
@@ -2612,18 +2622,10 @@ fn emit_update_index_and_fk_checks(
                 record_reg: ctx.idx_start_reg,
                 num_regs: ctx.num_cols,
             });
-            let idx_rowid_reg = program.alloc_register();
-            program.emit_insn(Insn::IdxRowId {
-                cursor_id: ctx.idx_cursor_id,
-                dest: idx_rowid_reg,
-            });
-            program.emit_insn(Insn::Eq {
-                lhs: beg,
-                rhs: idx_rowid_reg,
-                target_pc: index_ok,
-                flags: CmpInsFlags::default(),
-                collation: CollationSeq::for_internal_values(),
-            });
+            let table = target_table.table.require_btree()?;
+            let conflict_key = row_key.alloc_same(program);
+            conflict_key.emit_read_from_index(program, &table, index, ctx.idx_cursor_id)?;
+            row_key.emit_jump_if_same(program, &table, conflict_key, index_ok);
             emit_unique_conflict_halt(
                 program,
                 &t_ctx.resolver,
@@ -2700,9 +2702,9 @@ fn emit_update_index_and_fk_checks(
             });
         }
 
-        let num_regs = index.columns.len() + 1;
+        let num_regs = index.entry_len();
         let delete_start_reg = program.alloc_registers(num_regs);
-        for reg_offset in 0..index.columns.len() {
+        for reg_offset in 0..index.entry_columns_len() {
             emit_index_column_value_old_image(
                 program,
                 &t_ctx.resolver,
@@ -2714,10 +2716,12 @@ fn emit_update_index_and_fk_checks(
                 delete_start_reg + reg_offset,
             )?;
         }
-        program.emit_insn(Insn::RowId {
-            cursor_id: target_table_cursor_id,
-            dest: delete_start_reg + num_regs - 1,
-        });
+        if index.has_rowid {
+            program.emit_insn(Insn::RowId {
+                cursor_id: target_table_cursor_id,
+                dest: delete_start_reg + num_regs - 1,
+            });
+        }
         program.emit_insn(Insn::IdxDelete {
             start_reg: delete_start_reg,
             num_regs,
@@ -2731,7 +2735,7 @@ fn emit_update_index_and_fk_checks(
     }
 
     // ---- Phase 3: Insert new index entries ----
-    for ctx in idx_phase_ctxs.iter() {
+    for (index, ctx) in indexes_to_update.iter().zip(idx_phase_ctxs.iter()) {
         let mut skip_insert_label = None;
 
         if let Some(new_satisfied) = ctx.new_satisfies_where {
@@ -2747,7 +2751,7 @@ fn emit_update_index_and_fk_checks(
             cursor_id: ctx.idx_cursor_id,
             record_reg: ctx.record_reg,
             unpacked_start: Some(ctx.idx_start_reg),
-            unpacked_count: Some((ctx.num_cols + 1) as u32),
+            unpacked_count: Some(to_u32(index.entry_len())),
             flags: IdxInsertFlags::new().nchange(true),
         });
 
@@ -2757,6 +2761,65 @@ fn emit_update_index_and_fk_checks(
     }
 
     Ok(table_record_reg)
+}
+
+/// Checks the new PRIMARY KEY of the row of a WITHOUT ROWID table under update,
+/// then seeks back to the row, because the check moves the table cursor.
+#[expect(clippy::too_many_arguments)]
+fn emit_primary_key_check(
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+    t_ctx: &mut TranslateCtx<'_>,
+    table_references: &mut TableReferences,
+    table: &BTreeTable,
+    internal_id: crate::ast::TableInternalId,
+    table_cursor_id: usize,
+    all_index_cursors: &[(Arc<Index>, usize)],
+    row_key: RowKey,
+    beg: usize,
+    start: usize,
+    on_conflict: ResolveType,
+    skip_row_label: BranchOffset,
+    namespace: NamespaceRef,
+) -> Result<()> {
+    let RowKey::PrimaryKey {
+        start_reg: old_key, ..
+    } = row_key
+    else {
+        return Ok(());
+    };
+    let no_conflict = program.allocate_label();
+    emit_primary_key_probe(program, table, table_cursor_id, old_key, start, no_conflict);
+    match on_conflict {
+        ResolveType::Ignore => program.emit_insn(Insn::Goto {
+            target_pc: skip_row_label,
+        }),
+        ResolveType::Replace => emit_replace_delete(
+            program,
+            &mut t_ctx.resolver,
+            connection,
+            table_references,
+            table,
+            internal_id,
+            table_cursor_id,
+            namespace,
+            all_index_cursors,
+            beg,
+            t_ctx.cdc_cursor_id,
+            None,
+        )?,
+        on_conflict => emit_primary_key_halt(
+            program,
+            &t_ctx.resolver,
+            namespace.id,
+            table,
+            start,
+            on_conflict,
+        )?,
+    }
+    program.preassign_label_to_next_insn(no_conflict);
+    row_key.emit_seek(program, table_cursor_id, skip_row_label);
+    Ok(())
 }
 
 /// Delete the row that holds the new rowid, if it is not the row under update,

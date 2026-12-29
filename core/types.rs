@@ -2863,6 +2863,7 @@ impl IndexInfo {
         let key_info = index
             .columns
             .iter()
+            .chain(&index.primary_key)
             .map(|c| KeyInfo {
                 sort_order: c.order,
                 collation: c.collation.clone(),
@@ -2873,7 +2874,7 @@ impl IndexInfo {
                 collation: CollationSeq::BINARY,
                 nulls_order: None,
             }));
-        let num_cols = index.columns.len() + (has_rowid as usize);
+        let num_cols = index.entry_columns_len() + (has_rowid as usize);
         (key_info, has_rowid, num_cols, index.unique)
     }
 }
