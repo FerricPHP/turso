@@ -69,6 +69,80 @@ impl RowKey {
     }
 }
 
+/// Looks for another row with the PRIMARY KEY of the new row of a WITHOUT ROWID
+/// table. The key is at the start of the row, in the registers from `new_key`,
+/// and the key of the row that the statement changes is in the registers from
+/// `old_key`. Jumps to `no_conflict`, or falls through with the table cursor on
+/// the other row.
+pub(crate) fn emit_primary_key_probe(
+    program: &mut ProgramBuilder,
+    table: &BTreeTable,
+    cursor_id: usize,
+    old_key: usize,
+    new_key: usize,
+    no_conflict: BranchOffset,
+) {
+    let changed = program.allocate_label();
+    let mut num_regs = 0;
+    for key in table.stored_key_columns() {
+        program.emit_insn(Insn::Ne {
+            lhs: new_key + num_regs,
+            rhs: old_key + num_regs,
+            target_pc: changed,
+            flags: CmpInsFlags::default(),
+            collation: key.collation,
+        });
+        num_regs += 1;
+    }
+    program.emit_insn(Insn::Goto {
+        target_pc: no_conflict,
+    });
+    program.preassign_label_to_next_insn(changed);
+    program.emit_insn(Insn::NoConflict {
+        cursor_id,
+        target_pc: no_conflict,
+        record_reg: new_key,
+        num_regs,
+    });
+}
+
+/// Halts with the PRIMARY KEY error of a WITHOUT ROWID table for the key in the
+/// registers from `key_start`.
+pub(crate) fn emit_primary_key_halt(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    table: &BTreeTable,
+    key_start: usize,
+    on_error: Option<ResolveType>,
+) -> Result<()> {
+    let names: Vec<_> = table
+        .stored_key_columns()
+        .filter_map(|key| key.column.name.clone())
+        .collect();
+    let table_name = table.name.as_str();
+    let description = names
+        .iter()
+        .map(|name| format!("{table_name}.{name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let registers = (key_start..key_start + names.len()).collect();
+    let mut constraint_info = ConstraintInfo::primary_key(
+        table_name,
+        table.primary_key_constraint_name.clone(),
+        names,
+        registers,
+    );
+    emit_constraint_values_output(program, resolver, table, &mut constraint_info)?;
+    program.emit_insn(Insn::Halt {
+        constraint_info: Some(Box::new(constraint_info)),
+        err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
+        description,
+        on_error,
+        description_reg: None,
+    });
+    Ok(())
+}
+
 /// Refuses a write to a WITHOUT ROWID table that also has to write something
 /// that finds the row by its rowid.
 pub(crate) fn check_without_rowid_write(

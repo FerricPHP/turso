@@ -8,6 +8,7 @@ use crate::ast::{ResolveType, TriggerEvent, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{Column, ColumnLayout, GeneratedType, Table};
 use crate::translate::collate::CollationSeq;
+use crate::translate::emitter::row_key::{emit_primary_key_halt, emit_primary_key_probe, RowKey};
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::plan::ColumnMask;
 use crate::translate::stmt_journal::any_effective_replace;
@@ -1184,10 +1185,21 @@ fn emit_update_insns<'a>(
                 1 // rowid reg
             },
     );
-    program.emit_insn(Insn::RowId {
-        cursor_id: iteration_cursor_id,
-        dest: beg,
-    });
+    let target_key_len = target_table
+        .btree()
+        .filter(|table| !table.has_rowid)
+        .map(|table| table.stored_key_columns().count());
+    let row_key = if let Some(count) = target_key_len {
+        // A row of a WITHOUT ROWID table has no rowid. The write set holds its key.
+        program.emit_null(beg, None);
+        RowKey::emit_read_primary_key(program, iteration_cursor_id, count)
+    } else {
+        program.emit_insn(Insn::RowId {
+            cursor_id: iteration_cursor_id,
+            dest: beg,
+        });
+        RowKey::Rowid(beg)
+    };
 
     let rowid_set_clause_reg = if updates_rowid {
         Some(program.alloc_register())
@@ -1208,7 +1220,8 @@ fn emit_update_insns<'a>(
         constraint_rowid_alias_conflict.unwrap_or(ResolveType::Abort)
     };
 
-    let not_exists_check_required = updates_rowid || iteration_cursor_id != target_table_cursor_id;
+    let not_exists_check_required =
+        updates_rowid || iteration_cursor_id != target_table_cursor_id || target_key_len.is_some();
     let update_namespace = target_table.namespace;
     let update_database_id = update_namespace.database_id;
     let updated_column_indices: ColumnMask = set_clauses
@@ -1259,11 +1272,11 @@ fn emit_update_insns<'a>(
     let trigger_ignore_jump_label = program.allocate_label();
 
     if not_exists_check_required {
-        program.emit_insn(Insn::NotExists {
-            cursor: target_table_cursor_id,
-            rowid_reg: beg,
-            target_pc: check_rowid_not_exists_label.unwrap(),
-        });
+        row_key.emit_seek(
+            program,
+            target_table_cursor_id,
+            check_rowid_not_exists_label.unwrap(),
+        );
     } else {
         // if no rowid, we're done
         program.emit_insn(Insn::IsNull {
@@ -1530,13 +1543,13 @@ fn emit_update_insns<'a>(
                 }
 
                 // BEFORE UPDATE Triggers may have altered the btree so we need to seek again.
-                program.emit_insn(Insn::NotExists {
-                cursor: target_table_cursor_id,
-                rowid_reg: beg,
-                target_pc: check_rowid_not_exists_label.expect(
+                row_key.emit_seek(
+                    program,
+                    target_table_cursor_id,
+                    check_rowid_not_exists_label.expect(
                     "check_rowid_not_exists_label must be set if there are BEFORE UPDATE triggers",
                 ),
-            });
+                );
 
                 if has_after_triggers {
                     // Preserve pseudo-row 'OLD' for AFTER triggers by copying to new registers
@@ -1932,6 +1945,55 @@ fn emit_update_insns<'a>(
         }
     }
 
+    // The PRIMARY KEY of a WITHOUT ROWID table is its first index, which SQLite
+    // checks after the CHECK constraints.
+    if let (
+        RowKey::PrimaryKey {
+            start_reg: old_key, ..
+        },
+        Some(table),
+    ) = (row_key, target_btree.as_deref())
+    {
+        if table
+            .stored_key_columns()
+            .any(|key| affected_columns.get(key.position))
+        {
+            let no_conflict = program.allocate_label();
+            emit_primary_key_probe(
+                program,
+                table,
+                target_table_cursor_id,
+                old_key,
+                start,
+                no_conflict,
+            );
+            match effective_rowid_alias_conflict {
+                ResolveType::Ignore => program.emit_insn(Insn::Goto {
+                    target_pc: skip_row_label,
+                }),
+                ResolveType::Replace => emit_replace_delete(
+                    program,
+                    &mut t_ctx.resolver,
+                    connection,
+                    table_references,
+                    table,
+                    internal_id,
+                    target_table_cursor_id,
+                    update_namespace,
+                    all_index_cursors,
+                    beg,
+                    t_ctx.cdc_cursor_id,
+                    None,
+                )?,
+                on_conflict => {
+                    let on_error = program.constraint_halt_on_error(on_conflict);
+                    emit_primary_key_halt(program, &t_ctx.resolver, table, start, on_error)?;
+                }
+            }
+            program.preassign_label_to_next_insn(no_conflict);
+        }
+    }
+
     emit_update_index_and_fk_checks(
         connection,
         program,
@@ -1972,11 +2034,11 @@ fn emit_update_insns<'a>(
             );
 
             if not_exists_check_required {
-                program.emit_insn(Insn::NotExists {
-                    cursor: target_table_cursor_id,
-                    rowid_reg: beg,
-                    target_pc: check_rowid_not_exists_label.unwrap(),
-                });
+                row_key.emit_seek(
+                    program,
+                    target_table_cursor_id,
+                    check_rowid_not_exists_label.unwrap(),
+                );
             }
 
             // create alias for CDC rowid after the change (will differ from cdc_rowid_before_reg only in case of UPDATE with change in rowid alias)
@@ -2204,6 +2266,22 @@ fn emit_update_insns<'a>(
             // triggers, so an AFTER trigger that rewrites or deletes the row does not change
             // what RETURNING reports. The AFTER trigger is therefore fired at the end of this
             // block. CDC already captured the row right after the write, above.
+            //
+            // RETURNING reads the row through the cursor, which the insert of an index
+            // entry can leave beside the entry.
+            if let RowKey::PrimaryKey { count, .. } = row_key {
+                if returning.is_some_and(|returning| !returning.is_empty()) {
+                    let new_key = RowKey::PrimaryKey {
+                        start_reg: start,
+                        count,
+                    };
+                    new_key.emit_seek(
+                        program,
+                        target_table_cursor_id,
+                        check_rowid_not_exists_label.unwrap(),
+                    );
+                }
+            }
             let has_post_write_returning_subqueries = non_from_clause_subqueries
                 .iter()
                 .any(|s| !s.has_been_evaluated() && s.is_post_write_returning());

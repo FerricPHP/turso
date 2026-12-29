@@ -59,13 +59,13 @@ expect error {
     CREATE INDEX on WITHOUT ROWID tables is not supported
 }
 
-test without-rowid-update-rejected {
+test without-rowid-update-from-rejected {
     CREATE TABLE t(a TEXT PRIMARY KEY, b INTEGER) WITHOUT ROWID;
-    INSERT INTO t VALUES ('k', 1);
-    UPDATE t SET b = 2 WHERE a = 'k';
+    CREATE TABLE s(a, b);
+    UPDATE t SET b = s.b FROM s WHERE s.a = t.a;
 }
 expect error {
-    UPDATE of WITHOUT ROWID tables is not supported
+    UPDATE ... FROM on WITHOUT ROWID tables is not supported
 }
 
 test without-rowid-insert-or-replace-rejected {

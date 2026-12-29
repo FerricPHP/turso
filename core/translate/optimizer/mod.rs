@@ -1719,7 +1719,7 @@ fn optimize_update_plan(
         return Ok(());
     }
 
-    let mut order_by = vec![];
+    let mut order_by = primary_key_order(&plan.target_table);
     let optimize_result = optimize_table_access(
         schema,
         resolver,
@@ -1752,11 +1752,13 @@ fn optimize_update_plan(
     let join_order = optimize_result.unwrap_or_else(|| default_join_order(&target_tables));
 
     build_update_write_set_plan(program, plan)?;
-    plan.write_set_plan
+    let select = &mut plan
+        .write_set_plan
         .as_mut()
         .expect("stable-write-set UPDATE must build a write-set SELECT")
-        .select
-        .join_order = join_order;
+        .select;
+    select.join_order = join_order;
+    select.order_by = order_by;
     Ok(())
 }
 
@@ -1771,6 +1773,10 @@ fn update_write_set_reason(
             break 'requires None;
         };
         let btree_table = btree_table_arc.as_ref();
+
+        if !btree_table.has_rowid {
+            break 'requires Some(DmlSafetyReason::WithoutRowid);
+        }
 
         // Multi-index scans gather rowids from multiple index branches.
         // For UPDATE, we always use the prebuilt ephemeral-table path so writes run against
@@ -1945,10 +1951,17 @@ fn build_update_write_set_plan(program: &mut ProgramBuilder, plan: &mut UpdatePl
         .partition(|sq| sq.origin == SubqueryOrigin::DmlWhere);
     plan.non_from_clause_subqueries = update_subqueries;
     let scratch_table_id = program.table_reference_counter.next();
-    plan.write_set_plan = Some(write_set_plan(
+    // The PRIMARY KEY of a WITHOUT ROWID table, which has no rowid to collect.
+    let primary_key = plan
+        .target_table
+        .btree()
+        .filter(|table| !table.has_rowid)
+        .map(|table| primary_key_exprs(plan.target_table.internal_id, &table));
+    let num_columns = primary_key.as_ref().map_or(1, Vec::len);
+    let mut write_set = write_set_plan(
         program,
         scratch_table_id,
-        std::iter::once((*ROWID_COLUMN).clone()).try_collect()?,
+        std::iter::repeat_n((*ROWID_COLUMN).clone(), num_columns).try_collect()?,
         TableReferences::for_update_target(plan.target_table.clone(), &plan.from_tables),
         vec![],
         plan.target_table.internal_id,
@@ -1956,7 +1969,16 @@ fn build_update_write_set_plan(program: &mut ProgramBuilder, plan: &mut UpdatePl
         vec![],
         write_set_subqueries,
         false,
-    ));
+    );
+    if let Some(primary_key) = primary_key {
+        write_set.select.result_columns = primary_key.into_iter().map(key_result_column).collect();
+        if let QueryDestination::EphemeralTable { rowid_mode, .. } =
+            &mut write_set.select.query_destination
+        {
+            *rowid_mode = EphemeralRowidMode::Auto;
+        }
+    }
+    plan.write_set_plan = Some(write_set);
     Ok(())
 }
 
@@ -1970,6 +1992,24 @@ pub(crate) fn primary_key_exprs(table_id: TableInternalId, table: &BTreeTable) -
             table: table_id,
             column: key.position,
             is_rowid_alias: false,
+        })
+        .collect()
+}
+
+/// The order in which an UPDATE of a WITHOUT ROWID table collects its rows. As
+/// in SQLite, that is the order of the PRIMARY KEY, whatever scan finds them:
+/// it decides which rows an UPDATE OR FAIL changes. Empty for any other table.
+fn primary_key_order(target: &JoinedTable) -> OrderBy {
+    let Some(table) = target.btree().filter(|table| !table.has_rowid) else {
+        return vec![];
+    };
+    primary_key_exprs(target.internal_id, &table)
+        .into_iter()
+        .zip(table.stored_key_columns())
+        .map(|(expr, key)| {
+            let collation = ast::Name::exact(key.collation.to_string());
+            let expr = Expr::Collate(Box::new(expr), collation);
+            (Box::new(expr), key.order, None)
         })
         .collect()
 }
