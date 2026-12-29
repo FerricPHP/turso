@@ -67,6 +67,24 @@ impl RowKey {
             },
         });
     }
+
+    /// [Self::emit_seek] to the row that a new row conflicts with. With a rowid
+    /// this is SeekRowid, which takes fewer seeks than NotExists in MVCC mode.
+    pub fn emit_seek_conflict(
+        self,
+        program: &mut ProgramBuilder,
+        cursor_id: usize,
+        not_found: BranchOffset,
+    ) {
+        match self {
+            Self::Rowid(src_reg) => program.emit_insn(Insn::SeekRowid {
+                cursor_id,
+                src_reg,
+                target_pc: not_found,
+            }),
+            Self::PrimaryKey { .. } => self.emit_seek(program, cursor_id, not_found),
+        }
+    }
 }
 
 /// Looks for another row with the PRIMARY KEY of the new row of a WITHOUT ROWID

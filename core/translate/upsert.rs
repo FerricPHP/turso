@@ -1,4 +1,6 @@
+use crate::schema::StoredKeyColumn;
 use crate::translate::collate::CollationSeq;
+use crate::translate::emitter::row_key::{emit_primary_key_halt, emit_primary_key_probe, RowKey};
 use rustc_hash::FxHashMap as HashMap;
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
@@ -257,6 +259,26 @@ pub fn resolve_upsert_target(
         }
     }
 
+    // The PRIMARY KEY of a WITHOUT ROWID table, which has no index in the schema.
+    if let Some(btree) = table.btree().filter(|btree| !btree.has_rowid) {
+        let is_target = |key: StoredKeyColumn<'_>| {
+            let key_collation = key.collation.to_string();
+            targets.iter().any(|(target, collation)| {
+                collation.is_none_or(|c| {
+                    crate::schema::ident::same(table.ident_rules(), c, &key_collation)
+                }) && matches!(
+                    target,
+                    ast::Expr::Column { column, .. } if *column == key.position
+                )
+            })
+        };
+        if btree.stored_key_columns().count() == targets.len()
+            && btree.stored_key_columns().all(is_target)
+        {
+            return Ok(ResolvedUpsertTarget::PrimaryKey);
+        }
+    }
+
     // Otherwise a UNIQUE index, also covering non-rowid PRIMARY KEYs, whose
     // every key is a target. A target with no COLLATE matches a key of any
     // collation.
@@ -485,11 +507,8 @@ pub fn emit_upsert(
     let table_name = table.legacy_name();
 
     // Seek & snapshot CURRENT
-    program.emit_insn(Insn::SeekRowid {
-        cursor_id: ctx.cursor_id,
-        src_reg: ctx.conflict_rowid_reg,
-        target_pc: ctx.loop_labels.row_done,
-    });
+    ctx.conflict_key
+        .emit_seek_conflict(program, ctx.cursor_id, ctx.loop_labels.row_done);
     if let Some(written_rowids_cursor_id) = ctx.written_rowids_cursor_id {
         let row_not_written = program.allocate_label();
         program.emit_insn(Insn::NotExists {
@@ -805,11 +824,8 @@ pub fn emit_upsert(
             }
 
             // BEFORE UPDATE triggers may have altered the btree, need to re-seek
-            program.emit_insn(Insn::NotExists {
-                cursor: ctx.cursor_id,
-                rowid_reg: ctx.conflict_rowid_reg,
-                target_pc: ctx.loop_labels.row_done,
-            });
+            ctx.conflict_key
+                .emit_seek(program, ctx.cursor_id, ctx.loop_labels.row_done);
 
             // The triggers may also have changed this row, so re-read it:
             // index deletion must use the row as it is on disk now, or the
@@ -1110,6 +1126,21 @@ pub fn emit_upsert(
             description_reg: None,
         });
         program.preassign_label_to_next_insn(ok);
+    }
+
+    // The same for a new PRIMARY KEY of a WITHOUT ROWID table.
+    if let RowKey::PrimaryKey { start_reg, .. } = ctx.conflict_key {
+        let no_conflict = program.allocate_label();
+        emit_primary_key_probe(
+            program,
+            ctx.table,
+            ctx.cursor_id,
+            start_reg,
+            new_start,
+            no_conflict,
+        );
+        emit_primary_key_halt(program, resolver, ctx.table, new_start, constraint_on_error)?;
+        program.preassign_label_to_next_insn(no_conflict);
     }
 
     struct PendingIndexRebuild {
@@ -1455,11 +1486,25 @@ pub fn emit_upsert(
         } else {
             None
         };
+        // The row of a WITHOUT ROWID table is an index entry, which the insert
+        // cannot overwrite in place, and SET can move it.
+        let flag = if ctx.table.has_rowid {
+            InsertFlags::new()
+        } else {
+            ctx.conflict_key
+                .emit_seek(program, ctx.cursor_id, ctx.loop_labels.row_done);
+            program.emit_insn(Insn::Delete {
+                cursor_id: ctx.cursor_id,
+                table_name: table_name.clone(),
+                is_part_of_update: true,
+            });
+            InsertFlags::new().require_seek().update_rowid_change()
+        };
         program.emit_insn(Insn::Insert {
             cursor: ctx.cursor_id,
             key_reg: ctx.conflict_rowid_reg,
             record_reg,
-            flag: InsertFlags::new(),
+            flag,
             table_name: table_name.clone(),
         });
         cdc_before_rec

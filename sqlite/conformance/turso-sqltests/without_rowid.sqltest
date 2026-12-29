@@ -68,14 +68,6 @@ expect error {
     UPDATE ... FROM on WITHOUT ROWID tables is not supported
 }
 
-test without-rowid-insert-or-replace-rejected {
-    CREATE TABLE t(a TEXT PRIMARY KEY, b INTEGER) WITHOUT ROWID;
-    INSERT OR REPLACE INTO t VALUES ('k', 1);
-}
-expect error {
-    UPSERT and REPLACE on WITHOUT ROWID tables are not supported
-}
-
 test without-rowid-insert-or-ignore {
     CREATE TABLE t(a TEXT PRIMARY KEY, b INTEGER) WITHOUT ROWID;
     INSERT INTO t VALUES ('k', 1);
@@ -85,15 +77,6 @@ test without-rowid-insert-or-ignore {
 expect {
     k|1
     m|3
-}
-
-test without-rowid-upsert-rejected {
-    CREATE TABLE t(a TEXT PRIMARY KEY, b INTEGER) WITHOUT ROWID;
-    INSERT INTO t VALUES ('k', 1);
-    INSERT INTO t VALUES ('k', 2) ON CONFLICT DO UPDATE SET b = excluded.b;
-}
-expect error {
-    UPSERT and REPLACE on WITHOUT ROWID tables are not supported
 }
 
 test without-rowid-foreign-keys-rejected {

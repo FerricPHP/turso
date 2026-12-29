@@ -1,0 +1,124 @@
+@database :memory:
+@skip-file-if mvcc "WITHOUT ROWID writes are not supported in MVCC mode"
+
+# REPLACE and ON CONFLICT find the conflicting row of a WITHOUT ROWID table by
+# its PRIMARY KEY.
+
+@cross-check-integrity
+test without-rowid-insert-or-replace {
+    CREATE TABLE t(v, k TEXT PRIMARY KEY COLLATE NOCASE) WITHOUT ROWID;
+    INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c');
+    INSERT OR REPLACE INTO t VALUES (4, 'B'), (5, 'd'), (6, 'D');
+    SELECT changes();
+    REPLACE INTO t(k, v) SELECT k, v * 10 FROM t WHERE v > 3;
+    SELECT k, v FROM t;
+}
+expect {
+    3
+    a|1
+    B|40
+    c|3
+    D|60
+}
+
+@cross-check-integrity
+test without-rowid-replace-clause-of-the-constraint {
+    CREATE TABLE t(v, b INTEGER, a TEXT, PRIMARY KEY(a DESC, b) ON CONFLICT REPLACE) WITHOUT ROWID;
+    INSERT INTO t VALUES (1, 1, 'a'), (2, 1, 'b'), (3, '1', 'a');
+    INSERT OR IGNORE INTO t VALUES (4, 1, 'b');
+    SELECT v, b, a FROM t;
+}
+expect {
+    2|1|b
+    3|1|a
+}
+
+@cross-check-integrity
+test without-rowid-upsert {
+    CREATE TABLE t(v INTEGER, b INTEGER, a TEXT, PRIMARY KEY(a, b)) WITHOUT ROWID;
+    INSERT INTO t VALUES (1, 1, 'a'), (2, 1, 'b');
+    INSERT INTO t VALUES (10, 1, 'a'), (20, 2, 'a') ON CONFLICT(b, a) DO UPDATE SET v = v + excluded.v;
+    SELECT changes();
+    INSERT INTO t VALUES (100, 1, 'a'), (100, 1, 'b') ON CONFLICT DO UPDATE SET v = excluded.v WHERE t.v < 10;
+    SELECT changes();
+    INSERT INTO t VALUES (7, 1, 'a'), (8, 8, 'h') ON CONFLICT(a, b) DO NOTHING;
+    SELECT changes();
+    SELECT a, b, v FROM t;
+}
+expect {
+    2
+    1
+    1
+    a|1|11
+    a|2|20
+    b|1|100
+    h|8|8
+}
+
+@cross-check-integrity
+test without-rowid-upsert-moves-the-row {
+    CREATE TABLE t(v, k TEXT PRIMARY KEY COLLATE NOCASE) WITHOUT ROWID;
+    INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c');
+    INSERT INTO t VALUES (5, 'A') ON CONFLICT(k) DO UPDATE SET k = 'z' RETURNING k, v;
+    INSERT INTO t VALUES (6, 'B') ON CONFLICT(k) DO UPDATE SET k = excluded.k, v = excluded.v;
+    SELECT k, v FROM t;
+}
+expect {
+    z|1
+    B|6
+    c|3
+    z|1
+}
+
+test without-rowid-upsert-new-key-conflict {
+    CREATE TABLE t(v, k TEXT PRIMARY KEY) WITHOUT ROWID;
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    INSERT INTO t VALUES (5, 'a') ON CONFLICT(k) DO UPDATE SET k = 'b';
+}
+expect error {
+    UNIQUE constraint failed: t.k
+}
+
+test without-rowid-upsert-target-is-not-the-key {
+    CREATE TABLE t(v, b, a, PRIMARY KEY(a, b)) WITHOUT ROWID;
+    INSERT INTO t VALUES (1, 1, 1) ON CONFLICT(a) DO NOTHING;
+}
+expect error {
+    ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
+}
+
+@cross-check-integrity
+test without-rowid-upsert-triggers {
+    CREATE TABLE t(v, k TEXT PRIMARY KEY) WITHOUT ROWID;
+    CREATE TABLE log(line);
+    CREATE TRIGGER b BEFORE UPDATE ON t BEGIN INSERT INTO log VALUES ('before ' || OLD.v || NEW.v); END;
+    CREATE TRIGGER a AFTER UPDATE ON t BEGIN INSERT INTO log VALUES ('after ' || OLD.v || NEW.v); END;
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    INSERT INTO t VALUES (3, 'b'), (4, 'c') ON CONFLICT DO UPDATE SET v = v * 10 + excluded.v;
+    SELECT k, v FROM t;
+    SELECT * FROM log;
+}
+expect {
+    a|1
+    b|23
+    c|4
+    before 223
+    after 223
+}
+
+# Values with overflow pages, in a tree of several levels.
+@cross-check-integrity
+test without-rowid-upsert-into-a-large-table {
+    CREATE TABLE t(k TEXT PRIMARY KEY, n, v) WITHOUT ROWID;
+    WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 2000)
+        INSERT INTO t SELECT printf('%05d', i * 7919 % 2003), i, printf('%.*c', i * 31 % 5000, 'x') FROM c;
+    WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 900)
+        INSERT OR REPLACE INTO t SELECT printf('%05d', i * 3), -i, printf('%.*c', i * 17 % 3000, 'y') FROM c;
+    WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 900)
+        INSERT INTO t SELECT printf('%05d', i * 5), i, 'z' FROM c WHERE true
+            ON CONFLICT(k) DO UPDATE SET v = v || excluded.v, n = 0;
+    SELECT count(*), sum(n), sum(length(v)), min(k), max(k) FROM t;
+}
+expect {
+    2688|1039629|4495432|00001|04500
+}
