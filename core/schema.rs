@@ -6484,6 +6484,16 @@ impl Drop for ColumnsMut<'_> {
     }
 }
 
+/// A column of the PRIMARY KEY of a WITHOUT ROWID table. See
+/// [BTreeTable::stored_key_columns].
+pub struct StoredKeyColumn<'a> {
+    /// The position of the column in the table.
+    pub position: usize,
+    pub column: &'a Column,
+    pub order: SortOrder,
+    pub collation: CollationSeq,
+}
+
 impl BTreeTable {
     #[expect(clippy::too_many_arguments)]
     pub fn new(
@@ -7227,6 +7237,28 @@ impl BTreeTable {
             .map_or(self.rowid_alias_conflict_clause, |unique_set| {
                 unique_set.conflict_clause
             })
+    }
+
+    /// The columns of the PRIMARY KEY of a WITHOUT ROWID table in the order of
+    /// the key, which sorts the rows. The record of a row starts with them.
+    pub fn stored_key_columns(&self) -> impl Iterator<Item = StoredKeyColumn<'_>> + '_ {
+        let keys = &self.primary_key_columns;
+        keys.iter().enumerate().filter_map(|(i, (name, order))| {
+            let (position, column) = self.get_column(name)?;
+            // PRIMARY KEY(a, a) stores the column once.
+            let is_repeated = keys[..i].iter().any(|(earlier, _)| {
+                self.get_column(earlier)
+                    .is_some_and(|(earlier, _)| earlier == position)
+            });
+            (!is_repeated).then(|| StoredKeyColumn {
+                position,
+                column,
+                order: *order,
+                collation: self
+                    .primary_key_constraint_collation(name)
+                    .map_or_else(|| column.collation(), CollationSeq::Text),
+            })
+        })
     }
 
     fn primary_key_constraint_collation(&self, column_name: &str) -> Option<TextCollation> {

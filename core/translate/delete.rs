@@ -1,18 +1,21 @@
+use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, Expr, QualifiedName, RefAct, ResultColumn, With};
 use crate::error::SQLITE_ERROR;
 use crate::namespace::NamespaceRef;
-use crate::schema::{BTreeTable, ResolvedFkRef, Table};
+use crate::schema::ident::Ident;
+use crate::schema::{BTreeTable, Index, IndexColumn, ResolvedFkRef, Table};
 use crate::security::policy::Command;
 use crate::sync::Arc;
 use crate::translate::emitter::delete::{delete_fires_triggers, indexes_written_by_delete};
+use crate::translate::emitter::row_key::check_without_rowid_write;
 use crate::translate::emitter::{emit_program, Resolver};
 use crate::translate::expand::CteScope;
 use crate::translate::expr::{process_returning_clause, BindScope, QueryBindContext};
 use crate::translate::fkeys::{emit_fk_restrict_halt, open_read_table};
-use crate::translate::optimizer::optimize_plan;
+use crate::translate::optimizer::{key_result_column, optimize_plan, primary_key_exprs};
 use crate::translate::plan::{
     DeletePlan, DmlSafety, DmlSafetyReason, IterationDirection, JoinOrderMember, Operation, Plan,
-    QueryDestination, ResultSetColumn, Scan, Search, SelectPlan, SubqueryOrigin,
+    QueryDestination, Scan, Search, SelectPlan, SubqueryOrigin,
 };
 use crate::translate::planner::parse_where;
 use crate::translate::stmt_journal::table_has_fks;
@@ -21,7 +24,7 @@ use crate::translate::subquery::{
 };
 use crate::translate::{roles, row_security};
 use crate::util::normalize_ident;
-use crate::vdbe::builder::{DroppedTableIndexes, ProgramBuilder, ProgramBuilderOpts};
+use crate::vdbe::builder::{CursorType, DroppedTableIndexes, ProgramBuilder, ProgramBuilderOpts};
 use crate::vdbe::insn::Insn;
 use crate::Result;
 
@@ -58,8 +61,8 @@ fn validate_delete(
     if program.trigger.is_some() && table.virtual_table().is_some() {
         crate::bail_parse_error!("unsafe use of virtual table \"{}\"", tbl_name);
     }
-    if table.btree().is_some_and(|bt| !bt.has_rowid) {
-        crate::bail_parse_error!("DELETE from WITHOUT ROWID tables is not supported");
+    if let Some(btree) = table.btree().filter(|btree| !btree.has_rowid) {
+        check_without_rowid_write(program, resolver, connection, namespace, &btree)?;
     }
 
     // Check if this is a materialized view. Must look up the schema of the
@@ -540,7 +543,7 @@ pub fn prepare_delete_plan(
     };
 
     if delete_plan.safety.requires_stable_write_set() {
-        ensure_delete_uses_rowset(program, &mut delete_plan);
+        ensure_delete_uses_rowset(program, &mut delete_plan)?;
         let rowset_plan = delete_plan
             .rowset_plan
             .as_mut()
@@ -573,7 +576,7 @@ fn optimize_delete_plan(
     // unsafe, so we may need to collect rowids first.
     record_delete_optimizer_safety(delete_plan_inner, resolver)?;
     if delete_plan_inner.safety.requires_stable_write_set() {
-        ensure_delete_uses_rowset(program, delete_plan_inner);
+        ensure_delete_uses_rowset(program, delete_plan_inner)?;
     }
 
     // Rewrite the Delete plan after optimization whenever a RowSet is used (trigger/subquery
@@ -610,6 +613,12 @@ fn record_delete_optimizer_safety(plan: &mut DeletePlan, resolver: &Resolver) ->
         .joined_tables()
         .first()
         .expect("DELETE should have one target table");
+    // Without a WHERE clause, ClearBtree deletes the rows.
+    if table.btree().is_some_and(|btree| !btree.has_rowid)
+        && !(plan.where_clause.is_empty() && plan.result_columns.is_empty())
+    {
+        plan.safety.require(DmlSafetyReason::WithoutRowid);
+    }
     if plan.checks_fks {
         if !table.op.affects_max_1_row() {
             // When foreign key constraints are on and the table is the child or
@@ -672,45 +681,90 @@ fn record_delete_optimizer_safety(plan: &mut DeletePlan, resolver: &Resolver) ->
     Ok(())
 }
 
+/// The index in which a DELETE collects the keys of rows of a WITHOUT ROWID table.
+fn deleted_keys_index(table: &BTreeTable) -> Result<Index> {
+    Ok(Index {
+        columns: table
+            .stored_key_columns()
+            .enumerate()
+            .map(|(i, key)| IndexColumn {
+                name: key.column.name.clone().unwrap_or_default(),
+                order: key.order,
+                nulls_order: None,
+                pos_in_table: i,
+                collation: key.collation,
+                explicit_collation: None,
+                default: None,
+                expr: None,
+            })
+            .try_collect()?,
+        name: Ident::internal("ephemeral_deleted_keys".to_string()),
+        table_name: String::new(),
+        ephemeral: true,
+        has_rowid: false,
+        root_page: 0,
+        unique: false,
+        where_clause: None,
+        prefilter: None,
+        index_method: None,
+        on_conflict: None,
+        constraint_name: None,
+        bound: None,
+    })
+}
+
 /// Convert a DELETE plan into a RowSet-driven delete:
 /// 1. execute a SELECT-like rowid producer into RowSet
 /// 2. iterate RowSet to perform actual deletes
-fn ensure_delete_uses_rowset(program: &mut ProgramBuilder, plan: &mut DeletePlan) {
+///
+/// A row of a WITHOUT ROWID table has no rowid. The SELECT writes the PRIMARY
+/// KEY of each row to an ephemeral index instead, which sorts them as the table.
+fn ensure_delete_uses_rowset(program: &mut ProgramBuilder, plan: &mut DeletePlan) -> Result<()> {
     if plan.rowset_plan.is_some() {
-        return;
+        return Ok(());
     }
 
-    let rowid_internal_id = plan
+    let target = plan
         .table_references
         .joined_tables()
         .first()
-        .expect("DELETE should have one target table")
-        .internal_id;
-    let rowset_reg = plan.rowset_reg.unwrap_or_else(|| {
-        let reg = program.alloc_register();
-        plan.rowset_reg = Some(reg);
-        reg
-    });
+        .expect("DELETE should have one target table");
+    let target_id = target.internal_id;
+    let (key, query_destination) = match target.btree().filter(|btree| !btree.has_rowid) {
+        Some(btree) => {
+            let index = Arc::new(deleted_keys_index(&btree)?);
+            let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(index.clone()));
+            let destination = QueryDestination::EphemeralIndex {
+                cursor_id,
+                index,
+                affinity_str: None,
+                is_delete: false,
+            };
+            (primary_key_exprs(target_id, &btree), destination)
+        }
+        None => {
+            let rowset_reg = plan.rowset_reg.unwrap_or_else(|| {
+                let reg = program.alloc_register();
+                plan.rowset_reg = Some(reg);
+                reg
+            });
+            let rowid = Expr::RowId {
+                database: None,
+                table: target_id,
+            };
+            (vec![rowid], QueryDestination::RowSet { rowset_reg })
+        }
+    };
 
     let rowset_plan = SelectPlan {
         table_references: plan.table_references.clone(),
-        result_columns: vec![ResultSetColumn {
-            expr: Expr::RowId {
-                database: None,
-                table: rowid_internal_id,
-            },
-            alias: None,
-            implicit_column_name: None,
-            written_name: None,
-            contains_aggregates: false,
-            values_type: None,
-        }],
+        result_columns: key.into_iter().map(key_result_column).collect(),
         where_clause: std::mem::take(&mut plan.where_clause),
         group_by: None,
         order_by: vec![],
         aggregates: vec![],
         limit: None,
-        query_destination: QueryDestination::RowSet { rowset_reg },
+        query_destination,
         join_order: plan
             .table_references
             .joined_tables()
@@ -735,4 +789,5 @@ fn ensure_delete_uses_rowset(program: &mut ProgramBuilder, plan: &mut DeletePlan
         codegen_error: None,
     };
     plan.rowset_plan = Some(rowset_plan);
+    Ok(())
 }

@@ -10,7 +10,7 @@ use crate::{
             emit_cdc_autocommit_commit, emit_cdc_delete, emit_index_column_value_old_image,
             emit_partial_index_where_old_image, emit_program_for_select,
             gencol::emit_row_from_cursor, get_triggers_including_temp, has_triggers_including_temp,
-            prepare_cdc_if_necessary, OperationMode, TriggerTime,
+            prepare_cdc_if_necessary, row_key::RowKey, OperationMode, TriggerTime,
         },
         eqp::eqp_detail_for_table_op,
         expr::{
@@ -25,7 +25,7 @@ use crate::{
         main_loop::{CloseLoop, InitLoop, OpenLoop},
         plan::{
             DeletePlan, EvalAt, JoinOrderMember, JoinedTable, NonFromClauseSubquery, Operation,
-            ResultSetColumn, Search, TableReferences,
+            QueryDestination, ResultSetColumn, Search, TableReferences,
         },
         subquery::{emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery},
         trigger_exec::{fire_trigger, TriggerContext},
@@ -152,10 +152,13 @@ fn emit_row_loop_delete(
 
     // If there's a rowset_plan, materialize rowids into a RowSet first and then iterate the RowSet
     // to delete the rows.
+    let keys_index = match plan.rowset_plan.as_ref().map(|p| &p.query_destination) {
+        Some(QueryDestination::EphemeralIndex {
+            cursor_id, index, ..
+        }) => Some((*cursor_id, index.columns.len())),
+        _ => None,
+    };
     if let Some(table_cursor_id) = emit_delete_rowset(program, resolver, plan)? {
-        let rowset_reg = plan
-            .rowset_reg
-            .expect("rowset_reg must be Some if rowset_plan is Some");
         let table_ref = plan.table_references.joined_tables().first().unwrap();
 
         // Now iterate over the RowSet and delete each rowid
@@ -171,15 +174,29 @@ fn emit_row_loop_delete(
             });
         }
 
-        program.preassign_label_to_next_insn(rowset_loop_start);
+        let row_key = if let Some((keys_cursor_id, count)) = keys_index {
+            // A row of a WITHOUT ROWID table has no rowid.
+            program.emit_null(rowid_reg, None);
+            program.emit_insn(Insn::Rewind {
+                cursor_id: keys_cursor_id,
+                pc_if_empty: rowset_loop_end,
+            });
+            program.preassign_label_to_next_insn(rowset_loop_start);
+            RowKey::emit_read_primary_key(program, keys_cursor_id, count)
+        } else {
+            program.preassign_label_to_next_insn(rowset_loop_start);
 
-        // Read next rowid from RowSet
-        // Note: rowset_loop_end will be resolved later when we assign it
-        program.emit_insn(Insn::RowSetRead {
-            rowset_reg,
-            pc_if_empty: rowset_loop_end,
-            dest_reg: rowid_reg,
-        });
+            // Read next rowid from RowSet
+            // Note: rowset_loop_end will be resolved later when we assign it
+            program.emit_insn(Insn::RowSetRead {
+                rowset_reg: plan
+                    .rowset_reg
+                    .expect("rowset_reg must be Some if the keys are rowids"),
+                pc_if_empty: rowset_loop_end,
+                dest_reg: rowid_reg,
+            });
+            RowKey::Rowid(rowid_reg)
+        };
 
         emit_delete_insns_when_triggers_present(
             connection,
@@ -188,6 +205,7 @@ fn emit_row_loop_delete(
             &plan.table_references,
             &mut plan.non_from_clause_subqueries,
             &plan.result_columns,
+            row_key,
             rowid_reg,
             table_cursor_id,
             resolver,
@@ -195,8 +213,16 @@ fn emit_row_loop_delete(
         )?;
 
         // Continue loop
-        program.emit_insn(Insn::Goto {
-            target_pc: rowset_loop_start,
+        program.emit_insn(match keys_index {
+            Some((keys_cursor_id, _)) => Insn::Next {
+                cursor_id: keys_cursor_id,
+                pc_if_next: rowset_loop_start,
+                fullscan: false,
+                is_index: true,
+            },
+            None => Insn::Goto {
+                target_pc: rowset_loop_start,
+            },
         });
 
         // Assign the end label here, after all loop body code
@@ -311,15 +337,21 @@ fn emit_delete_rowset(
     let Some(rowset_plan) = plan.rowset_plan.take() else {
         return Ok(None);
     };
-    let rowset_reg = plan
-        .rowset_reg
-        .expect("rowset_reg must be Some if rowset_plan is Some");
-
-    // Initialize the RowSet register with NULL (RowSet will be created on first RowSetAdd)
-    program.emit_insn(Insn::Null {
-        dest: rowset_reg,
-        dest_end: None,
-    });
+    if let QueryDestination::EphemeralIndex { cursor_id, .. } = &rowset_plan.query_destination {
+        program.emit_insn(Insn::OpenEphemeral {
+            cursor_id: *cursor_id,
+            is_table: false,
+        });
+    } else {
+        let rowset_reg = plan
+            .rowset_reg
+            .expect("rowset_reg must be Some if the keys are rowids");
+        // Initialize the RowSet register with NULL (RowSet will be created on first RowSetAdd)
+        program.emit_insn(Insn::Null {
+            dest: rowset_reg,
+            dest_end: None,
+        });
+    }
 
     // Execute the rowset SELECT plan to populate the rowset.
     program.nested(|program| emit_program_for_select(program, resolver, rowset_plan))?;
@@ -995,6 +1027,7 @@ fn emit_delete_insns_when_triggers_present(
     table_references: &TableReferences,
     non_from_clause_subqueries: &mut [NonFromClauseSubquery],
     result_columns: &[ResultSetColumn],
+    row_key: RowKey,
     rowid_reg: usize,
     main_table_cursor_id: usize,
     resolver: &Resolver,
@@ -1004,11 +1037,7 @@ fn emit_delete_insns_when_triggers_present(
     let skip_not_found_label = program.allocate_label();
 
     // Skip if row with rowid pulled from the rowset does not exist in the table.
-    program.emit_insn(Insn::NotExists {
-        cursor: main_table_cursor_id,
-        rowid_reg,
-        target_pc: skip_not_found_label,
-    });
+    row_key.emit_seek(program, main_table_cursor_id, skip_not_found_label);
 
     let table_reference = table_references.joined_tables().first().unwrap();
     if table_reference
@@ -1089,11 +1118,7 @@ fn emit_delete_insns_when_triggers_present(
 
             // The BEFORE DELETE triggers may have changed the table or deleted
             // this row, so seek the row again.
-            program.emit_insn(Insn::NotExists {
-                cursor: main_table_cursor_id,
-                rowid_reg,
-                target_pc: skip_not_found_label,
-            });
+            row_key.emit_seek(program, main_table_cursor_id, skip_not_found_label);
         }
     }
 

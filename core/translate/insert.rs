@@ -12,6 +12,7 @@ use crate::translate::emitter::gencol;
 use crate::translate::emitter::new_values::{
     emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
 };
+use crate::translate::emitter::row_key::check_without_rowid_write;
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::sequence::sequence_called_by;
 use crate::translate::{roles, row_security};
@@ -415,31 +416,11 @@ pub fn translate_insert(
             s.any_resolved_fks_referencing(namespace.id, table_name.as_str())
         }));
     if !btree_table.has_rowid {
-        if has_fks {
-            crate::bail_parse_error!("foreign keys on WITHOUT ROWID tables are not supported");
-        }
+        check_without_rowid_write(program, resolver, connection, namespace, &btree_table)?;
         if on_conflict == Some(ResolveType::Replace) || !upsert_actions.is_empty() {
             crate::bail_parse_error!(
                 "UPSERT and REPLACE on WITHOUT ROWID tables are not supported"
             );
-        }
-        if cdc_table.is_some() {
-            crate::bail_parse_error!("CDC on WITHOUT ROWID tables is not supported");
-        }
-        if resolver.with_schema(database_id, |s| {
-            !s.get_dependent_materialized_views(namespace.id, btree_table.name.as_str())
-                .is_empty()
-        }) {
-            crate::bail_parse_error!(
-                "materialized views on WITHOUT ROWID tables are not supported"
-            );
-        }
-        if resolver.with_schema(database_id, |s| {
-            s.get_indices(namespace.id, table_name.as_str())
-                .next()
-                .is_some()
-        }) {
-            crate::bail_parse_error!("secondary indexes on WITHOUT ROWID tables are not supported");
         }
     }
 

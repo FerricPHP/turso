@@ -68,15 +68,6 @@ expect error {
     UPDATE of WITHOUT ROWID tables is not supported
 }
 
-test without-rowid-delete-rejected {
-    CREATE TABLE t(a TEXT PRIMARY KEY, b INTEGER) WITHOUT ROWID;
-    INSERT INTO t VALUES ('k', 1);
-    DELETE FROM t WHERE a = 'k';
-}
-expect error {
-    DELETE from WITHOUT ROWID tables is not supported
-}
-
 test without-rowid-insert-or-replace-rejected {
     CREATE TABLE t(a TEXT PRIMARY KEY, b INTEGER) WITHOUT ROWID;
     INSERT OR REPLACE INTO t VALUES ('k', 1);
