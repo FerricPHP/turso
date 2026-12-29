@@ -75,3 +75,25 @@ expect {
     after|text|integer
     9|text|3|integer
 }
+
+# SQLite makes the key of an INTEGER PRIMARY KEY from the column alone, so the
+# COLLATE of the constraint doesn't sort the rows.
+@cross-check-integrity
+test without-rowid-integer-key-without-collation-of-the-constraint {
+    CREATE TABLE t(k INTEGER, v, PRIMARY KEY(k COLLATE NOCASE)) WITHOUT ROWID;
+    INSERT INTO t VALUES ('a', 1), ('B', 2), ('A', 3), (7, 4);
+    CREATE TABLE d(k INTEGER, v, PRIMARY KEY(k COLLATE NOCASE DESC)) WITHOUT ROWID;
+    INSERT INTO d SELECT * FROM t;
+    SELECT * FROM t;
+    SELECT * FROM d;
+}
+expect {
+    7|4
+    A|3
+    B|2
+    a|1
+    a|1
+    B|2
+    A|3
+    7|4
+}
