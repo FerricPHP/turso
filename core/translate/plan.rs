@@ -1273,6 +1273,7 @@ fn distinct_keys_index(collations: &[CollationSeq]) -> Result<Arc<Index>> {
         table_name: String::new(),
         unique: false,
         has_rowid: false,
+        primary_key: Default::default(),
         where_clause: None,
         prefilter: None,
         index_method: None,

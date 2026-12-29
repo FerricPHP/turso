@@ -5,7 +5,7 @@ use crate::translate::emitter::emit_jump_if_other_spelling;
 
 use crate::ast;
 use crate::{
-    bail_error, bail_parse_error,
+    bail_error,
     function::{Func, FuncCtx, ScalarFunc},
     schema::{BTreeTable, Index, RESERVED_TABLE_PREFIXES},
     storage::pager::CreateBTreeFlags,
