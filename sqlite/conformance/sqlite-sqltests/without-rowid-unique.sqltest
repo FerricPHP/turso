@@ -1,0 +1,38 @@
+@database database/without_rowid_unique.db readonly
+
+# SQLite made the file. A WITHOUT ROWID table is the index of its own PRIMARY
+# KEY, so the automatic indexes in sqlite_schema belong to the UNIQUE
+# constraints.
+
+test without-rowid-unique-read-text-key {
+    SELECT k, v, n FROM t ORDER BY k;
+}
+expect {
+    a|x|3
+    b|y|1
+    c|x|
+}
+
+test without-rowid-unique-read-integer-key {
+    SELECT a, b FROM u;
+}
+expect {
+    1|one
+    2|two
+}
+
+test without-rowid-unique-lookup {
+    SELECT k FROM t WHERE n = 1 AND v = 'y';
+}
+expect {
+    b
+}
+
+test without-rowid-unique-indexes {
+    SELECT name, tbl_name FROM sqlite_schema WHERE type = 'index' ORDER BY name;
+}
+expect {
+    sqlite_autoindex_t_1|t
+    sqlite_autoindex_t_3|t
+    sqlite_autoindex_u_1|u
+}

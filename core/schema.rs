@@ -2474,6 +2474,12 @@ impl Schema {
                     );
                     pk_index_added = true;
 
+                    if !table.has_rowid {
+                        // The table itself is the index of its PRIMARY KEY, so
+                        // sqlite_schema has no row for that index.
+                        continue;
+                    }
+
                     if unique_set.columns.len() == 1 {
                         let col_name = &unique_set.columns.first().unwrap().name;
                         let Some((_, column)) = table.get_column(col_name) else {
