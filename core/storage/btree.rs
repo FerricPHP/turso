@@ -9868,6 +9868,13 @@ fn edit_page(
     );
     let end_old_cells = start_old_cells + page.cell_count() + page.overflow_cells.len();
     let end_new_cells = start_new_cells + number_new_cells;
+    if start_old_cells == start_new_cells
+        && end_old_cells == end_new_cells
+        && page.overflow_cells.is_empty()
+    {
+        // The page keeps the cells it has.
+        return Ok(());
+    }
     let mut count_cells = page.cell_count();
     if start_old_cells < start_new_cells {
         debug_validate_cells!(page, usable_space);
@@ -9896,8 +9903,31 @@ fn edit_page(
         count_cells -= number_tail_removed;
         debug_validate_cells!(page, usable_space);
     }
-    // TODO: make page_free_array defragment, for now I'm lazy so this will work for now.
-    let mut defragmented_page = defragment_page_for_insert(page, usable_space, 0)?;
+    // The cells that come to the page go into the space between the cell
+    // pointers and the cells. The page is defragmented only when they need
+    // more than that; otherwise its freeblocks stay, as in SQLite's editPage.
+    let size_of = |cells: std::ops::Range<usize>| {
+        cell_array.cell_payloads[cells]
+            .iter()
+            .map(|cell| cell.len().max(MINIMUM_CELL_SIZE) + CELL_PTR_SIZE_BYTES)
+            .sum::<usize>()
+    };
+    let mut size_to_insert = 0;
+    let mut count_before_tail = count_cells;
+    if start_new_cells < start_old_cells {
+        let head = start_new_cells..end_new_cells.min(start_old_cells);
+        count_before_tail += head.len();
+        size_to_insert += size_of(head);
+    }
+    for overflow_cell in &page.overflow_cells {
+        let cell = start_old_cells + overflow_cell.index;
+        if (start_new_cells..end_new_cells).contains(&cell) {
+            count_before_tail += 1;
+            size_to_insert += size_of(cell..cell + 1);
+        }
+    }
+    size_to_insert += size_of(start_new_cells + count_before_tail..end_new_cells);
+    let mut defragmented_page = page_with_room(page, usable_space, size_to_insert)?;
     // TODO: add to start
     if start_new_cells < start_old_cells {
         let count = number_new_cells.min(start_old_cells - start_new_cells);
@@ -10051,12 +10081,13 @@ fn page_free_array(
     Ok(number_of_cells_removed)
 }
 
-/// A proof type that guarantees a page has been defragmented.
+/// A proof type that guarantees that the space between the cell pointers and
+/// the cells of a page takes what will be inserted, or that there is no other
+/// free space on the page.
 ///
-/// This type can only be constructed by calling [`defragment_page_for_insert`],
-/// which ensures the page has been defragmented before any insert operations.
-/// Functions like [`page_insert_array`] require this type to enforce at compile-time
-/// that defragmentation has occurred.
+/// This type can only be constructed by calling [`page_with_room`], which
+/// defragments the page when it has to. Functions like [`page_insert_array`],
+/// which use no freeblocks, require this type to enforce that at compile-time.
 pub struct DefragmentedPage<'a>(&'a mut PageContent);
 
 impl std::ops::Deref for DefragmentedPage<'_> {
@@ -10536,21 +10567,18 @@ fn defragment_page_full(page: &PageContent, usable_space: usize) -> Result<()> {
     defragment_page(page, usable_space, -1)
 }
 
-/// Defragment a page and return a proof that can be used with [`page_insert_array`].
-///
-/// This is the entry point for defragmentation when you need to perform insert
-/// operations afterward. The returned [`DefragmentedPage`] proves at compile-time
-/// that defragmentation has occurred.
-///
-/// For defragmentation without the type-state proof (e.g., in `allocate_cell_space`),
-/// use [`defragment_page`] directly.
-#[inline]
-fn defragment_page_for_insert(
+/// Prepares a page for inserting cells that need `size` bytes with their cell
+/// pointers. The page is defragmented when the space between its cell pointers
+/// and its cells is smaller. The returned [`DefragmentedPage`] proves at
+/// compile-time that this was done.
+fn page_with_room(
     page: &mut PageContent,
     usable_space: usize,
-    max_frag_bytes: isize,
+    size: usize,
 ) -> Result<DefragmentedPage<'_>> {
-    defragment_page(page, usable_space, max_frag_bytes)?;
+    if page.unallocated_region_start() + size > page.cell_content_area() as usize {
+        defragment_page(page, usable_space, 0)?;
+    }
     Ok(DefragmentedPage(page))
 }
 
