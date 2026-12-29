@@ -109,20 +109,21 @@ impl AvailableIndexes {
             .joined_tables()
             .iter()
             .filter_map(|jt| {
-                if let Some(btree) = jt.btree().filter(|btree| !btree.has_rowid) {
-                    let index = Self::index_of_table_without_rowid(jt, &btree)?;
-                    return Some((jt.internal_id, VecDeque::from([index])));
-                }
                 if !Self::table_can_have_indexes(jt) {
                     return None;
                 }
-                let indexes: VecDeque<_> =
+                let mut indexes: VecDeque<_> =
                     resolver.with_schema(jt.namespace.database_id, |schema| {
                         schema
                             .indices_including_backing(jt.namespace.id, &jt.table.legacy_name_ref())
                             .cloned()
                             .collect()
                     });
+                if let Some(btree) = jt.btree().filter(|btree| !btree.has_rowid) {
+                    if let Some(index) = Self::index_of_table_without_rowid(jt, &btree) {
+                        indexes.push_front(index);
+                    }
+                }
                 if indexes.is_empty() {
                     return None;
                 }
@@ -136,19 +137,20 @@ impl AvailableIndexes {
     }
 
     /// The table itself as an index on its PRIMARY KEY, if a read of the table
-    /// can use it. The read must find every column in the index, as there is no
-    /// rowid to seek the table by.
+    /// can use it. The read must find every column in the index, because nothing
+    /// seeks the table from its own entries.
     fn index_of_table_without_rowid(table: &JoinedTable, btree: &BTreeTable) -> Option<Arc<Index>> {
         let index = btree.as_index().ok()?;
-        (table.index_is_covering(&index) && !table.requires_table_cursor_for_unmatched_rows())
-            .then(|| Arc::new(index))
+        table.index_is_covering(&index).then(|| Arc::new(index))
     }
 
     /// Whether the planner uses the indexes of `table`. Only b-tree tables and
-    /// virtual tables can have indexes, and not a b-tree table without rowid.
+    /// virtual tables can have indexes. The table cursor alone reads the rows of
+    /// a table without rowid that a RIGHT JOIN keeps.
     fn table_can_have_indexes(table: &JoinedTable) -> bool {
         matches!(table.table, Table::BTree(_) | Table::Virtual(_))
-            && table.btree().is_none_or(|btree| btree.has_rowid)
+            && (table.btree().is_none_or(|btree| btree.has_rowid)
+                || !table.requires_table_cursor_for_unmatched_rows())
     }
 
     pub(super) fn indexes_for_table(
@@ -3051,12 +3053,6 @@ fn enforce_indexed_by_hints(
         match indexed {
             ast::Indexed::IndexedBy(name) => {
                 let idx_name = name.as_str();
-                if table_ref.btree().is_some_and(|btree| !btree.has_rowid) {
-                    crate::bail_parse_error!(
-                        "INDEXED BY is not supported on WITHOUT ROWID tables: {}",
-                        idx_name
-                    );
-                }
                 // Verify the index exists and belongs to this table.
                 let forced_index = available_indexes.btree_index_by_name(
                     table_ref.table.ident_rules(),

@@ -1559,6 +1559,45 @@ impl ProgramBuilder {
         }
     }
 
+    /// Seeks the row of a WITHOUT ROWID table for the entry of its index, as
+    /// SQLite does at once. An index that the statement built for itself has no
+    /// PRIMARY KEY, but it has every column that the statement reads.
+    fn emit_primary_key_seek(
+        &mut self,
+        index: &Index,
+        index_cursor_id: CursorID,
+        table_cursor_id: CursorID,
+    ) {
+        let Some(CursorType::BTreeTable(table)) = self.get_cursor_type(table_cursor_id) else {
+            return;
+        };
+        if index.ephemeral || table.has_rowid {
+            return;
+        }
+        let table = table.clone();
+        let columns: Vec<_> = table
+            .stored_key_columns()
+            .filter_map(|key| index.column_table_pos_to_index_pos(key.position))
+            .collect();
+        let start_reg = self.alloc_registers(columns.len());
+        for (i, &column) in columns.iter().enumerate() {
+            self.emit_insn(Insn::Column {
+                cursor_id: index_cursor_id,
+                column,
+                dest: start_reg + i,
+                default: None,
+            });
+        }
+        let after = self.allocate_label();
+        self.emit_insn(Insn::NotFound {
+            cursor_id: table_cursor_id,
+            target_pc: after,
+            record_reg: start_reg,
+            num_regs: columns.len(),
+        });
+        self.preassign_label_to_next_insn(after);
+    }
+
     /// Emit a deferred table seek when the index can identify a table row.
     pub(crate) fn emit_deferred_seek(
         &mut self,
@@ -1566,10 +1605,13 @@ impl ProgramBuilder {
         table_cursor_id: CursorID,
     ) {
         let cursor_type = self.get_cursor_type(index_cursor_id);
-        // A rowid-free index cannot identify a base-table row. Such a plan must
+        // A rowid-free index has the PRIMARY KEY of the row, or the plan must
         // read all required values from the index. SQLite emits no DeferredSeek.
-        if matches!(cursor_type, Some(CursorType::BTreeIndex(index)) if !index.has_rowid) {
-            return;
+        if let Some(CursorType::BTreeIndex(index)) = cursor_type {
+            if !index.has_rowid {
+                let index = index.clone();
+                return self.emit_primary_key_seek(&index, index_cursor_id, table_cursor_id);
+            }
         }
         turso_assert!(
             matches!(

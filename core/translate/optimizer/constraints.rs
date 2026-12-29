@@ -1312,13 +1312,18 @@ pub(super) fn table_constraints_from_where_clause(
         {
             let typer = resolver.catalog.typer_if_any();
             if let Some(position_in_index) = match constraint.table_col_pos {
-                Some(pos) => index.column_table_pos_to_index_pos(pos).or_else(|| {
-                    relabeled_key_position(
-                        index,
-                        typer,
-                        |key| matches!(key, ast::Expr::Column { column, .. } if *column == pos),
-                    )
-                }),
+                // A seek uses the columns of the index, not the PRIMARY KEY
+                // that follows them.
+                Some(pos) => index
+                    .column_table_pos_to_index_pos(pos)
+                    .filter(|&pos| pos < index.columns.len())
+                    .or_else(|| {
+                        relabeled_key_position(
+                            index,
+                            typer,
+                            |key| matches!(key, ast::Expr::Column { column, .. } if *column == pos),
+                        )
+                    }),
                 None => constraint.expr.as_ref().and_then(|e| {
                     index_expression_position(index, e, table_reference).or_else(|| {
                         relabeled_key_position(index, typer, |key| {
