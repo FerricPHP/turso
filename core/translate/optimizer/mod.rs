@@ -108,8 +108,14 @@ impl AvailableIndexes {
         let indexes_by_table_id: HashMap<TableInternalId, VecDeque<Arc<Index>>> = table_references
             .joined_tables()
             .iter()
-            .filter(|jt| Self::table_can_have_indexes(jt))
             .filter_map(|jt| {
+                if let Some(btree) = jt.btree().filter(|btree| !btree.has_rowid) {
+                    let index = Self::index_of_table_without_rowid(jt, &btree)?;
+                    return Some((jt.internal_id, VecDeque::from([index])));
+                }
+                if !Self::table_can_have_indexes(jt) {
+                    return None;
+                }
                 let indexes: VecDeque<_> =
                     resolver.with_schema(jt.namespace.database_id, |schema| {
                         schema
@@ -127,6 +133,15 @@ impl AvailableIndexes {
         Self {
             indexes_by_table_id,
         }
+    }
+
+    /// The table itself as an index on its PRIMARY KEY, if a read of the table
+    /// can use it. The read must find every column in the index, as there is no
+    /// rowid to seek the table by.
+    fn index_of_table_without_rowid(table: &JoinedTable, btree: &BTreeTable) -> Option<Arc<Index>> {
+        let index = btree.as_index().ok()?;
+        (table.index_is_covering(&index) && !table.requires_table_cursor_for_unmatched_rows())
+            .then(|| Arc::new(index))
     }
 
     /// Whether the planner uses the indexes of `table`. Only b-tree tables and

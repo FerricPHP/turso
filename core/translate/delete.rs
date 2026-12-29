@@ -748,7 +748,7 @@ fn deleted_keys_index(table: &BTreeTable) -> Result<Index> {
             .stored_key_columns()
             .enumerate()
             .map(|(i, key)| IndexColumn {
-                name: key.column.name.clone().unwrap_or_default(),
+                name: key.column.name.clone(),
                 order: key.order,
                 nulls_order: None,
                 pos_in_table: i,
@@ -768,7 +768,7 @@ fn deleted_keys_index(table: &BTreeTable) -> Result<Index> {
         prefilter: None,
         index_method: None,
         on_conflict: None,
-        constraint_name: None,
+        constraint: None,
         bound: None,
     })
 }

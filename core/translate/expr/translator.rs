@@ -1997,6 +1997,16 @@ fn translate_column_expr(
                     table_column.is_virtual_generated() && !read_from_index;
                 if !virtual_already_applied {
                     maybe_apply_affinity(column, target_register, program);
+                    // A row from before ALTER TABLE ADD COLUMN reads the
+                    // DEFAULT, to which the cursor of an index gives no
+                    // affinity. Only a WITHOUT ROWID table has such rows in
+                    // its index, because it is the index.
+                    if read_from_index
+                        && column.default.is_some()
+                        && matches!(table, Table::BTree(btree) if !btree.has_rowid)
+                    {
+                        program.emit_column_affinity(target_register, column.affinity());
+                    }
                 }
             }
             Ok(target_register)

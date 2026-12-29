@@ -1,0 +1,144 @@
+@database :memory:
+@skip-file-if mvcc "WITHOUT ROWID writes are not supported in MVCC mode"
+
+# A WITHOUT ROWID table is the index of its PRIMARY KEY, so a read can seek a
+# row by its key, or scan a range of keys in their order.
+
+@cross-check-integrity
+test without-rowid-seek-by-key {
+    CREATE TABLE t(v TEXT, n INTEGER, k TEXT PRIMARY KEY) WITHOUT ROWID;
+    INSERT INTO t VALUES ('x', 3, 'c'), ('y', 1, 'a'), ('z', 2, 'b'), ('w', 4, 'd');
+    SELECT v, n FROM t WHERE k = 'b';
+    SELECT k FROM t WHERE k = 'b' AND n = 3;
+    SELECT k, v FROM t WHERE k > 'a' AND k <= 'c' AND n <> 2;
+    SELECT k FROM t WHERE k IN ('d', 'a', 'nothing') ORDER BY k DESC;
+    SELECT group_concat(k) FROM (SELECT k FROM t ORDER BY k DESC);
+    SELECT min(k), max(k) FROM t;
+    SELECT k FROM t WHERE k = 'a' OR n = 4;
+}
+expect {
+    z|2
+    c|x
+    d
+    a
+    d,c,b,a
+    a|d
+    a
+    d
+}
+
+@cross-check-integrity
+test without-rowid-seek-by-key-of-several-columns {
+    CREATE TABLE t(v, a INTEGER, b TEXT COLLATE NOCASE, c REAL, PRIMARY KEY(b, a DESC)) WITHOUT ROWID;
+    INSERT INTO t VALUES (1, 1, 'x', 1), (2, 2, 'X', 2.5), (3, 3, 'x', 3), (4, 1, 'y', 4), (5, 1, 'W', 5);
+    SELECT v, a, b, c, typeof(c) FROM t WHERE b = 'X';
+    SELECT v FROM t WHERE b = 'x' AND a < 3 ORDER BY a;
+    SELECT v FROM t WHERE b = 'x' COLLATE BINARY AND a = '2';
+    SELECT v FROM t WHERE b = 'X' COLLATE BINARY AND a = 2;
+    SELECT v FROM t WHERE a = 1;
+    SELECT v FROM t WHERE b >= 'x' ORDER BY b DESC, a;
+}
+expect {
+    3|3|x|3.0|real
+    2|2|X|2.5|real
+    1|1|x|1.0|real
+    1
+    2
+    2
+    5
+    1
+    4
+    4
+    1
+    2
+    3
+}
+
+@cross-check-integrity
+test without-rowid-seek-reads-the-default-of-an-added-column {
+    CREATE TABLE t(v, k TEXT PRIMARY KEY) WITHOUT ROWID;
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    ALTER TABLE t ADD COLUMN s TEXT DEFAULT 5;
+    ALTER TABLE t ADD COLUMN r REAL DEFAULT 5;
+    INSERT INTO t(v, k) VALUES (3, 'c');
+    SELECT k, v, s, typeof(s), r, typeof(r) FROM t WHERE k >= 'b';
+}
+expect {
+    b|2|5|text|5.0|real
+    c|3|5|text|5.0|real
+}
+
+@cross-check-integrity
+test without-rowid-seek-beside-generated-columns {
+    CREATE TABLE t(v AS (n + 1), n INTEGER, s AS (n * 2) STORED, k TEXT PRIMARY KEY) WITHOUT ROWID;
+    INSERT INTO t(n, k) VALUES (1, 'a'), (2, 'b');
+    SELECT v, n, s, k FROM t WHERE k = 'b';
+    SELECT n, s FROM t WHERE k = 'b';
+    UPDATE t SET n = v WHERE k = 'a';
+    SELECT v, n, s, k FROM t;
+}
+expect {
+    3|2|4|b
+    2|4
+    3|2|4|a
+    3|2|4|b
+}
+
+test without-rowid-seek-in-joins {
+    CREATE TABLE t(v, k INTEGER PRIMARY KEY) WITHOUT ROWID;
+    CREATE TABLE s(k, w);
+    INSERT INTO t VALUES ('a', 1), ('b', 2), ('c', 3);
+    INSERT INTO s VALUES (3, 'x'), (1, 'y'), (9, 'z'), (NULL, 'n');
+    SELECT w, v FROM s JOIN t ON t.k = s.k ORDER BY w;
+    SELECT w, v FROM s LEFT JOIN t ON t.k = s.k ORDER BY w;
+    SELECT w, v FROM s RIGHT JOIN t ON t.k = s.k ORDER BY v;
+    SELECT w, v FROM t LEFT JOIN s ON t.k = s.k ORDER BY v;
+    SELECT w, v FROM s FULL JOIN t ON t.k = s.k AND t.k > 1 ORDER BY v, w;
+    SELECT v, (SELECT w FROM s WHERE s.k = t.k) FROM t WHERE k > 1;
+    SELECT w FROM s WHERE EXISTS (SELECT 1 FROM t WHERE t.k = s.k) ORDER BY w;
+    SELECT w FROM s WHERE k NOT IN (SELECT k FROM t) ORDER BY w;
+}
+expect {
+    x|c
+    y|a
+    n|
+    x|c
+    y|a
+    z|
+    y|a
+    |b
+    x|c
+    y|a
+    |b
+    x|c
+    n|
+    y|
+    z|
+    |a
+    |b
+    x|c
+    b|
+    c|x
+    x
+    y
+    z
+}
+
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test without-rowid-seek-query-plans {
+    CREATE TABLE t(v, k TEXT PRIMARY KEY) WITHOUT ROWID;
+    EXPLAIN QUERY PLAN SELECT v FROM t WHERE k = 'a';
+    EXPLAIN QUERY PLAN SELECT v FROM t WHERE k > 'a' AND k < 'c';
+    EXPLAIN QUERY PLAN SELECT v FROM t WHERE k IN ('a', 'c');
+    EXPLAIN QUERY PLAN SELECT v FROM t ORDER BY k DESC;
+    EXPLAIN QUERY PLAN UPDATE t SET v = 1 WHERE k = 'a';
+    EXPLAIN QUERY PLAN DELETE FROM t WHERE k = 'a';
+}
+expect {
+    1|0|0|SEARCH t USING PRIMARY KEY (k=?)
+    1|0|0|SEARCH t USING PRIMARY KEY (k>? AND k<?)
+    1|0|0|SEARCH t USING PRIMARY KEY (k=?)
+    1|0|0|SCAN t
+    2|0|0|SEARCH t USING PRIMARY KEY (k=?)
+    2|0|0|SEARCH t USING PRIMARY KEY (k=?)
+}
