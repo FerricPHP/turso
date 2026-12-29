@@ -28,7 +28,7 @@ use crate::{
     },
     types::KeyInfo,
     types::SeekOp,
-    util::exprs_are_equivalent,
+    util::{exprs_are_equivalent, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX},
     vdbe::{
         affinity::{self, Affinity},
         builder::{CursorKey, CursorType, ProgramBuilder, Subroutine},
@@ -3993,6 +3993,18 @@ impl JoinedTable {
                 continue;
             }
             if !Self::index_provides_column(index, btree, required_col) {
+                return false;
+            }
+            // SQLite doesn't count the PRIMARY KEY of a WITHOUT ROWID table at the
+            // end of the index of a UNIQUE constraint. Without ORDER BY, the choice
+            // of the index decides the order of the rows.
+            if !btree.has_rowid
+                && index
+                    .name
+                    .as_str()
+                    .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
+                && !index.columns.iter().any(|c| c.pos_in_table == required_col)
+            {
                 return false;
             }
         }
