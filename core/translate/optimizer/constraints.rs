@@ -1259,7 +1259,11 @@ pub fn table_constraints_from_where_clause(
             .filter(|idx| idx.index_method.is_none())
         {
             if let Some(position_in_index) = match constraint.table_col_pos {
-                Some(pos) => index.column_table_pos_to_index_pos(pos),
+                // A seek uses the columns of the index, not the PRIMARY KEY
+                // that follows them.
+                Some(pos) => index
+                    .column_table_pos_to_index_pos(pos)
+                    .filter(|&pos| pos < index.columns.len()),
                 None => constraint
                     .expr
                     .as_ref()

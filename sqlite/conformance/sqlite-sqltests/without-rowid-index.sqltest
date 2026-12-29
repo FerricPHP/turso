@@ -4,6 +4,28 @@
 # ends with the columns of that key which the index doesn't have.
 
 @skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-create-index-on-rows {
+    CREATE TABLE t(a TEXT, b INT, c, PRIMARY KEY(a, b)) WITHOUT ROWID;
+    INSERT INTO t VALUES ('x', 1, 9), ('y', 1, 7), ('x', 2, 8), ('w', 3, 7);
+    CREATE INDEX i ON t(c);
+    CREATE UNIQUE INDEX u ON t(b, a);
+    INSERT INTO t VALUES ('v', 5, 7);
+    SELECT a, b FROM t WHERE c = 7 ORDER BY a;
+    SELECT a, b FROM t INDEXED BY i WHERE c = 7 ORDER BY a;
+    PRAGMA integrity_check;
+}
+expect {
+    v|5
+    w|3
+    y|1
+    v|5
+    w|3
+    y|1
+    ok
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
 test without-rowid-create-unique-index-on-equal-values {
     CREATE TABLE t(a PRIMARY KEY, b) WITHOUT ROWID;
     INSERT INTO t VALUES (1, 1), (2, 1);
@@ -51,6 +73,39 @@ expect {
     ok
     9|P|w
     9|q|z
+    ok
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-index-kept-by-each-write {
+    CREATE TABLE t(a INT, b TEXT COLLATE NOCASE, c, d, PRIMARY KEY(b DESC, a)) WITHOUT ROWID;
+    CREATE INDEX i ON t(c, b);
+    CREATE INDEX n ON t(b COLLATE BINARY);
+    CREATE INDEX p ON t(d) WHERE c > 2;
+    CREATE INDEX e ON t(c + d);
+    INSERT INTO t VALUES (1, 'a', 1, 10), (2, 'B', 2, 20), (3, 'c', 3, 30), (4, 'D', 4, 40);
+    UPDATE t SET c = c + 1 WHERE a < 3;
+    UPDATE t SET a = a + 10, b = b || 'x' WHERE a > 2;
+    DELETE FROM t WHERE c = 2;
+    REPLACE INTO t VALUES (2, 'b', 7, 70);
+    INSERT INTO t VALUES (14, 'DX', 0, 0) ON CONFLICT DO UPDATE SET c = 9, a = 15;
+    SELECT * FROM t;
+    SELECT a FROM t INDEXED BY i WHERE c = 9;
+    SELECT a FROM t INDEXED BY p WHERE d > 0 AND c > 2 ORDER BY a;
+    SELECT a FROM t INDEXED BY e WHERE c + d = 77;
+    REINDEX;
+    PRAGMA integrity_check;
+}
+expect {
+    15|Dx|9|40
+    13|cx|3|30
+    2|b|7|70
+    15
+    2
+    13
+    15
+    2
     ok
 }
 
@@ -137,6 +192,20 @@ expect {
     60|
 }
 
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-index-query-plan {
+    CREATE TABLE t(a PRIMARY KEY, b, c) WITHOUT ROWID;
+    CREATE INDEX i ON t(b);
+    EXPLAIN QUERY PLAN SELECT a FROM t WHERE b = 1;
+    EXPLAIN QUERY PLAN SELECT c FROM t WHERE b = 1;
+    EXPLAIN QUERY PLAN SELECT c FROM t WHERE a = 1;
+}
+expect {
+    1|0|0|SEARCH t USING COVERING INDEX i (b=?)
+    1|0|0|SEARCH t USING INDEX i (b=?)
+    1|0|0|SEARCH t USING PRIMARY KEY (a=?)
+}
+
 # SQLite counts the index of the PRIMARY KEY among the automatic indexes, though
 # sqlite_schema has no row for it: the table is that index. It takes the root page
 # of an automatic index by the name, so a wrong number damages the file for it.
@@ -177,6 +246,23 @@ expect {
     2|sqlite_autoindex_c_1|1|u|0
     0|0|id
     ok
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-condition-on-key-behind-index {
+    CREATE TABLE t(a, b, c, PRIMARY KEY(a, b)) WITHOUT ROWID;
+    CREATE INDEX i ON t(c);
+    INSERT INTO t VALUES (1, 1, 5), (1, 2, 5), (2, 1, 5), (2, 2, 6);
+    SELECT a, b FROM t WHERE c = 5 AND b > 1;
+    SELECT count(*) FROM t WHERE c = 5;
+    DELETE FROM t WHERE c = 5 AND a = 1;
+    SELECT * FROM t;
+}
+expect {
+    1|2
+    3
+    2|1|5
+    2|2|6
 }
 
 @skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
