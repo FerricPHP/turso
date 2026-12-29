@@ -27,6 +27,7 @@ use crate::{
 use turso_macros::turso_assert;
 
 use super::emitter::emit_program;
+use super::emitter::row_key::check_without_rowid_write;
 use super::emitter::update::update_firing_statement;
 use super::expand::{parse_from, CteScope};
 use super::insert::column_default_expr;
@@ -320,8 +321,11 @@ pub(super) fn bind_update(
     if table.virtual_table().is_some() && !body.returning.is_empty() {
         bail_parse_error!("UPDATE RETURNING is not available on virtual tables");
     }
-    if table.btree().is_some_and(|bt| !bt.has_rowid) {
-        bail_parse_error!("UPDATE of WITHOUT ROWID tables is not supported");
+    if let Some(btree) = table.btree().filter(|btree| !btree.has_rowid) {
+        check_without_rowid_write(resolver, connection, namespace, &btree)?;
+        if body.from.is_some() {
+            bail_parse_error!("UPDATE ... FROM on WITHOUT ROWID tables is not supported");
+        }
     }
     validate_update(
         resolver,

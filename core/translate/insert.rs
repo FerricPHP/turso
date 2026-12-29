@@ -4344,7 +4344,7 @@ pub(super) fn format_unique_violation_desc(table: &BTreeTable, index: &Index) ->
 
 /// The `table.column` names of `columns`, separated by ", ", as the error
 /// text of a UNIQUE or PRIMARY KEY constraint gives them.
-fn qualified_column_names<'a>(
+pub(super) fn qualified_column_names<'a>(
     table_name: &str,
     columns: impl Iterator<Item = &'a str>,
 ) -> CompactString {

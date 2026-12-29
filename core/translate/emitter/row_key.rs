@@ -1,15 +1,16 @@
 //! The key by which a DML statement finds the row that it writes: the rowid,
 //! or the PRIMARY KEY of a WITHOUT ROWID table.
 
-use super::{emit_constraint_values_output, Resolver};
+use super::Resolver;
 use crate::{
     ast::ResolveType,
-    error::SQLITE_CONSTRAINT_PRIMARYKEY,
-    namespace::NamespaceRef,
+    error::{ErrorAction, SQLITE_CONSTRAINT_PRIMARYKEY},
+    namespace::{NamespaceId, NamespaceRef},
     schema::BTreeTable,
+    translate::{expr::emit_typed_constraint_values_output, insert::qualified_column_names},
     vdbe::{
         builder::ProgramBuilder,
-        insn::{CmpInsFlags, ConstraintInfo, Insn},
+        insn::{CmpInsFlags, ConstraintInfo, HaltAction, Insn},
         BranchOffset,
     },
     Connection, Result,
@@ -67,6 +68,78 @@ impl RowKey {
             },
         });
     }
+}
+
+/// Looks for another row with the PRIMARY KEY of the new row of a WITHOUT ROWID
+/// table. The key is at the start of the row, in the registers from `new_key`,
+/// and the key of the row that the statement changes is in the registers from
+/// `old_key`. Jumps to `no_conflict`, or falls through with the table cursor on
+/// the other row.
+pub(crate) fn emit_primary_key_probe(
+    program: &mut ProgramBuilder,
+    table: &BTreeTable,
+    cursor_id: usize,
+    old_key: usize,
+    new_key: usize,
+    no_conflict: BranchOffset,
+) {
+    let changed = program.allocate_label();
+    let mut num_regs = 0;
+    for key in table.stored_key_columns() {
+        program.emit_insn(Insn::Ne {
+            lhs: new_key + num_regs,
+            rhs: old_key + num_regs,
+            target_pc: changed,
+            flags: CmpInsFlags::default(),
+            collation: key.collation,
+        });
+        num_regs += 1;
+    }
+    program.emit_insn(Insn::Goto {
+        target_pc: no_conflict,
+    });
+    program.preassign_label_to_next_insn(changed);
+    program.emit_insn(Insn::NoConflict {
+        cursor_id,
+        target_pc: no_conflict,
+        record_reg: new_key,
+        num_regs,
+    });
+}
+
+/// Halts with the PRIMARY KEY error of a WITHOUT ROWID table for the key in the
+/// registers from `key_start`.
+pub(crate) fn emit_primary_key_halt(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    namespace: NamespaceId,
+    table: &BTreeTable,
+    key_start: usize,
+    on_conflict: ResolveType,
+) -> Result<()> {
+    let names: Vec<_> = table
+        .stored_key_columns()
+        .map(|key| key.column.name.as_str())
+        .collect();
+    let table_name = table.name.as_str();
+    let description = qualified_column_names(table_name, names.iter().copied());
+    let registers = key_start..key_start + names.len();
+    let mut constraint_info = ConstraintInfo::primary_key(
+        namespace,
+        table_name,
+        table.primary_key_constraint_name.clone(),
+        names,
+        registers,
+    );
+    emit_typed_constraint_values_output(program, resolver, table, &mut constraint_info, &[])?;
+    program.emit_insn(Insn::Halt {
+        constraint_info: Some(Box::new(constraint_info)),
+        err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
+        description,
+        on_error: HaltAction::Error(ErrorAction::from_resolve_type(on_conflict)),
+        description_reg: None,
+    });
+    Ok(())
 }
 
 /// Refuses a write to a WITHOUT ROWID table that also has to write something
