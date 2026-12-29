@@ -267,6 +267,10 @@ pub struct Statement {
     /// Post-ANALYZE stats refresh still in flight. `_step` drives it, handing
     /// its waits to the caller, and reports `Done` only once it has finished.
     analyze_refresh: Option<RefreshAnalyzeStatsState>,
+    /// The statement was reset and nothing has run or been set since, so that
+    /// another reset has nothing to do. A driver often resets twice: once when
+    /// the last row was read and once before the next execution.
+    is_reset: bool,
     /// True for the parked statement backing an incremental blob handle.
     /// Counted separately in `Connection::n_active_blob_statements` so
     /// explicit checkpoints can subtract it — an open blob handle must not
@@ -294,6 +298,7 @@ impl std::fmt::Debug for Statement {
 
 impl Statement {
     pub(crate) fn prepare_index_methods(&mut self) -> crate::types::IOResultOr<()> {
+        self.is_reset = false;
         crate::vdbe::execute::index_method_stage_statement_all(&mut self.state)
     }
 
@@ -309,6 +314,7 @@ impl Statement {
     }
 
     pub(crate) fn register_index_methods(&mut self, connection: &Connection) -> Result<()> {
+        self.is_reset = false;
         crate::vdbe::execute::index_method_register_transaction_all(&mut self.state, connection)
     }
 
@@ -375,6 +381,7 @@ impl Statement {
             is_blob_handle: false,
             nested_guard_active,
             analyze_refresh: None,
+            is_reset: false,
             reprepare_cmd: None,
             sql_text: if origin.is_engine() {
                 SqlText::Engine
@@ -496,6 +503,7 @@ impl Statement {
     }
 
     pub fn interrupt(&mut self) {
+        self.is_reset = false;
         self.state.interrupt();
     }
 
@@ -505,6 +513,7 @@ impl Statement {
     /// - `Some(Some(duration))`: use query-specific timeout
     /// - `Some(None)`: disable timeout for this execution
     pub fn set_query_timeout_override(&mut self, timeout: Option<Option<Duration>>) {
+        self.is_reset = false;
         self.query_timeout_override = timeout;
     }
 
@@ -609,6 +618,7 @@ impl Statement {
     /// gated behind cheap flag tests and kept out of line. A row in the middle
     /// of a scan runs only the interpreter call and the result-row bookkeeping.
     fn _step(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
+        self.is_reset = false;
         // An MVCC commit that yielded has taken its transaction out of the
         // `Active` state and may have built its log record. Another statement
         // of this connection that read, wrote, rolled back or ended that
@@ -961,6 +971,7 @@ impl Statement {
         caller_registers: &mut vdbe::registers::Registers,
         param_registers: &crate::sync::Arc<[usize]>,
     ) -> Result<StepResult> {
+        self.is_reset = false;
         let no_registers = vdbe::registers::Registers::new(0, caller_registers.nan_policy());
         self.state.lend_caller_registers(
             std::mem::replace(caller_registers, no_registers),
@@ -976,6 +987,7 @@ impl Statement {
     /// The parent statement handles all of those concerns.
     #[inline]
     pub fn step_subprogram(&mut self) -> Result<StepResult> {
+        self.is_reset = false;
         self.stepped = true;
         self.program
             .step(
@@ -995,18 +1007,21 @@ impl Statement {
     /// Makes a trigger or foreign key action see the same current time as
     /// the statement that runs it, as SQLite does.
     pub(crate) fn set_current_time(&mut self, now: crate::WallClockInstant) {
+        self.is_reset = false;
         self.state.current_time = Some(now);
     }
 
     /// Makes a trigger or foreign key action see the statement and
     /// transaction times of the statement that runs it.
     pub(crate) fn set_statement_times(&mut self, times: crate::dialect::StatementTimes) {
+        self.is_reset = false;
         self.state.statement_times = Some(times);
     }
 
     /// Moves the parent statement's immediate FK violation state into this
     /// subprogram so parent and child share one statement counter.
     pub(crate) fn set_fk_immediate_violations(&mut self, violations: vdbe::StmtFkViolations) {
+        self.is_reset = false;
         self.state.set_fk_immediate_violations(violations);
     }
 
@@ -1019,10 +1034,12 @@ impl Statement {
     /// Makes a trigger or foreign key action stop at the deadline of the
     /// statement that runs it.
     pub(crate) fn set_query_deadline(&mut self, deadline: Option<crate::MonotonicInstant>) {
+        self.is_reset = false;
         self.state.query_deadline = deadline;
     }
 
     pub(crate) fn abort_subprogram(&mut self, err: Option<&LimboError>) -> Result<()> {
+        self.is_reset = false;
         let result = self
             .program
             .abort(&self.connection, &self.pager, err, &mut self.state, false);
@@ -1637,8 +1654,12 @@ impl Statement {
     }
 
     pub fn reset(&mut self) -> Result<()> {
-        self.reset_internal(None, None, false)
-            .map_err(|error| self.format_error(error))
+        if self.is_reset && self.n_change() == 0 {
+            return Ok(());
+        }
+        let result = self.reset_internal(None, None, false);
+        self.is_reset = result.is_ok();
+        result.map_err(|error| self.format_error(error))
     }
 
     /// If `Insn::SequenceBeginInnerTx` swapped the connection's mv_tx to
@@ -1716,6 +1737,7 @@ impl Statement {
     /// already handled trigger execution tracking. Only resets ProgramState
     /// fields so the subprogram can run again from the beginning.
     pub fn reset_for_subprogram_reuse(&mut self) {
+        self.is_reset = false;
         self.cleanup_orphaned_seq_inner_tx();
         self.state.reset(None, None);
         self.state
