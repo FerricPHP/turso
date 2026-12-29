@@ -38,7 +38,7 @@ use crate::{
             SelfReference, WalkControl,
         },
         expression_index::single_table_column_usage,
-        fkeys::{emit_fk_restrict_halt, fk_constraint_info},
+        fkeys::{emit_fk_restrict_halt, emit_rowid_or_null, fk_constraint_info},
         foreign_key_check::emit_check_of_child,
         index::{check_index_key_column, expression_type_ordering},
         plan::{ColumnMask, ColumnUsedMask, JoinedTable, Operation, TableReferences},
@@ -51,10 +51,13 @@ use crate::{
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder},
-        insn::{to_u32, AddColumnData, AddConstraintData, Cookie, Insn, RegisterOrLiteral},
+        insn::{
+            to_u32, AddColumnData, AddConstraintData, ClearBtreeCount, Cookie, IdxInsertFlags,
+            Insn, RegisterOrLiteral,
+        },
     },
     vtab::VirtualTable,
-    LimboError, Numeric, Result, Value, ValueRef,
+    BranchOffset, LimboError, Numeric, Result, Value, ValueRef,
 };
 use either::Either;
 use rustc_hash::FxHashSet as HashSet;
@@ -2360,10 +2363,7 @@ fn emit_loop_over_table_rows(
     program.preassign_label_to_next_insn(loop_start);
 
     let rowid_reg = program.alloc_register();
-    program.emit_insn(Insn::RowId {
-        cursor_id,
-        dest: rowid_reg,
-    });
+    emit_rowid_or_null(program, table, cursor_id, rowid_reg);
 
     let layout = table.column_layout()?;
     let base_dest_reg = program.alloc_registers(layout.column_count());
@@ -2989,7 +2989,25 @@ fn emit_rewrite_table_rows(
         db: database_id,
     });
 
-    program.cursor_loop(cursor_id, |program, rowid| -> Result<()> {
+    // The rows of a WITHOUT ROWID table are index entries, which an insert cannot
+    // overwrite in place. The loop collects the new rows in the order of the
+    // key, and the table gets them when it is empty.
+    let new_rows = (!rewritten_table.has_rowid)
+        .then(|| -> Result<usize> {
+            let index = Arc::new(Index {
+                ephemeral: true,
+                ..rewritten_table.as_index()?
+            });
+            let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(index));
+            program.emit_insn(Insn::OpenEphemeral {
+                cursor_id,
+                is_table: false,
+            });
+            Ok(cursor_id)
+        })
+        .transpose()?;
+
+    let rewrite_row = |program: &mut ProgramBuilder, rowid| -> Result<()> {
         // Initialize all destination slots to NULL so that columns without a
         // source value (e.g. when a virtual generated column becomes stored,
         // there is no pre-existing value on the old row image) default to NULL.
@@ -3061,6 +3079,17 @@ fn emit_rewrite_table_rows(
             affinity_str: Some(affinity_str.clone()),
         });
 
+        if let Some(new_rows) = new_rows {
+            program.emit_insn(Insn::IdxInsert {
+                cursor_id: new_rows,
+                record_reg: record,
+                unpacked_start: None,
+                unpacked_count: None,
+                flags: IdxInsertFlags::new(),
+            });
+            return Ok(());
+        }
+
         if database_uses_mvcc(connection, database_id) {
             program.emit_insn(Insn::Delete {
                 cursor_id,
@@ -3077,7 +3106,71 @@ fn emit_rewrite_table_rows(
             table_name: table_name.clone(),
         });
         Ok(())
-    })
+    };
+    let Some(new_rows) = new_rows else {
+        return program.cursor_loop(cursor_id, rewrite_row);
+    };
+
+    let no_rows = program.allocate_label();
+    emit_loop_without_rowid(program, cursor_id, no_rows, |program| {
+        rewrite_row(program, 0)
+    })?;
+    program.emit_insn(Insn::ClearBtree {
+        db: database_id,
+        root: root_page,
+        count: ClearBtreeCount::Nothing,
+    });
+    let new_table = Arc::new(rewritten_table.clone());
+    let new_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(new_table));
+    program.emit_insn(Insn::OpenWrite {
+        cursor_id: new_cursor_id,
+        root_page: RegisterOrLiteral::Literal(root_page),
+        db: database_id,
+    });
+    let done = program.allocate_label();
+    let record = program.alloc_register();
+    let no_rowid = program.alloc_register();
+    program.emit_null(no_rowid, None);
+    emit_loop_without_rowid(program, new_rows, done, |program| {
+        program.emit_insn(Insn::RowData {
+            cursor_id: new_rows,
+            dest: record,
+        });
+        program.emit_insn(Insn::Insert {
+            cursor: new_cursor_id,
+            key_reg: no_rowid,
+            record_reg: record,
+            flag: crate::vdbe::insn::InsertFlags::new().require_seek(),
+            table_name: table_name.clone(),
+        });
+        Ok(())
+    })?;
+    program.close_cursors(&[new_rows, new_cursor_id]);
+    Ok(())
+}
+
+/// Runs `body` for each entry of a cursor whose rows have no rowid.
+fn emit_loop_without_rowid(
+    program: &mut ProgramBuilder,
+    cursor_id: usize,
+    end: BranchOffset,
+    body: impl FnOnce(&mut ProgramBuilder) -> Result<()>,
+) -> Result<()> {
+    program.emit_insn(Insn::Rewind {
+        cursor_id,
+        pc_if_empty: end,
+    });
+    let start = program.allocate_label();
+    program.preassign_label_to_next_insn(start);
+    body(program)?;
+    program.emit_insn(Insn::Next {
+        cursor_id,
+        pc_if_next: start,
+        fullscan: false,
+        is_index: false,
+    });
+    program.preassign_label_to_next_insn(end);
+    Ok(())
 }
 
 /// Convert the stored value of the altered column the same way INSERT

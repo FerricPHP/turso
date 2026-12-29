@@ -17594,7 +17594,7 @@ pub fn op_drop_column(
                 // of an index are as written, and alter_table binds them again.
                 for index in indexes {
                     let index = Arc::make_mut(index);
-                    for index_column in index.columns.iter_mut() {
+                    for index_column in index.columns.iter_mut().chain(&mut index.primary_key) {
                         if index_column.pos_in_table != EXPR_INDEX_SENTINEL
                             && index_column.pos_in_table > *column_index
                         {
@@ -17903,7 +17903,7 @@ pub fn op_alter_column(
                 // Update this table's indexes that reference the old column.
                 for idx in indexes {
                     let idx = Arc::make_mut(idx);
-                    for ic in &mut idx.columns {
+                    for ic in idx.columns.iter_mut().chain(&mut idx.primary_key) {
                         if let Some(expr) = &mut ic.expr {
                             rename_identifiers(
                                 connection.ident_rules(),
