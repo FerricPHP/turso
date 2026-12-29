@@ -12,7 +12,9 @@ use crate::translate::emitter::gencol;
 use crate::translate::emitter::new_values::{
     emit_generated_column_type_check, emit_input_conversion, StatementValues,
 };
-use crate::translate::emitter::row_key::check_without_rowid_write;
+use crate::translate::emitter::row_key::{
+    check_without_rowid_write, emit_primary_key_halt, RowKey,
+};
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::{roles, row_security};
 use crate::turso_debug_assert;
@@ -159,6 +161,9 @@ pub(super) struct InsertEmitCtx<'a> {
     source_start_reg: Option<usize>,
     /// The register to hold the rowid of a conflicting row
     pub(super) conflict_rowid_reg: usize,
+    /// The key of a conflicting row: the register above, or the PRIMARY KEY of
+    /// a WITHOUT ROWID table, whose rows leave NULL in that register.
+    pub(super) conflict_key: RowKey,
     /// The cursor id of the table being inserted into
     pub(super) cursor_id: usize,
 
@@ -216,6 +221,16 @@ impl<'a> InsertEmitCtx<'a> {
             key_ready_for_check: program.allocate_label(),
             key_generation: program.allocate_label(),
         };
+        let conflict_rowid_reg = program.alloc_register();
+        let conflict_key = if table.has_rowid {
+            RowKey::Rowid(conflict_rowid_reg)
+        } else {
+            let count = table.stored_key_columns().count();
+            RowKey::PrimaryKey {
+                start_reg: program.alloc_registers(count),
+                count,
+            }
+        };
         Ok(Self {
             table,
             idx_cursors,
@@ -223,7 +238,8 @@ impl<'a> InsertEmitCtx<'a> {
             on_conflict: on_conflict.unwrap_or(ResolveType::Abort),
             statement_on_conflict: on_conflict,
             source_start_reg: None,
-            conflict_rowid_reg: program.alloc_register(),
+            conflict_rowid_reg,
+            conflict_key,
             cursor_id: 0, // set later in emit_source_emission
             halt_label: program.allocate_label(),
             loop_labels,
@@ -687,12 +703,7 @@ pub(super) fn compile_insert(
             s.any_resolved_fks_referencing(namespace.id, table_name.as_str())
         }));
     if !btree_table.has_rowid {
-        check_without_rowid_write(program, resolver, connection, namespace, &btree_table)?;
-        if on_conflict == Some(ResolveType::Replace) || !upsert_actions.is_empty() {
-            crate::bail_parse_error!(
-                "UPSERT and REPLACE on WITHOUT ROWID tables are not supported"
-            );
-        }
+        check_without_rowid_write(resolver, connection, namespace, &btree_table)?;
     }
 
     // Each constraint to check, one for each index and one for a rowid that
@@ -3451,85 +3462,53 @@ fn emit_pk_uniqueness_check(
     upsert_catch_all: Option<usize>,
     preflight: &mut PreflightCtx,
 ) -> Result<()> {
-    if !ctx.table.has_rowid {
-        let pk_regs = program.alloc_registers(ctx.table.primary_key_columns.len());
-        let pk_affinities = ctx
-            .table
-            .primary_key_columns
-            .iter()
-            .map(|(name, _)| {
-                let col = insertion
-                    .get_col_mapping_by_name(ctx.table.name.rules(), name)
-                    .unwrap_or_else(|| panic!("primary key column missing from insertion: {name}"));
-                col.column.affinity().aff_mask()
-            })
-            .collect::<CompactString>();
-        for (i, (name, _)) in ctx.table.primary_key_columns.iter().enumerate() {
+    if let RowKey::PrimaryKey { start_reg, count } = ctx.conflict_key {
+        let table = ctx.table;
+        let mut pk_affinities = CompactString::default();
+        for (i, key) in table.stored_key_columns().enumerate() {
+            let name = key.column.name.as_str();
             let src_reg = insertion
-                .get_col_mapping_by_name(ctx.table.name.rules(), name)
+                .get_col_mapping_by_name(table.name.rules(), name)
                 .unwrap_or_else(|| panic!("primary key column missing from insertion: {name}"))
                 .register;
             program.emit_insn(Insn::Copy {
                 src_reg,
-                dst_reg: pk_regs + i,
+                dst_reg: start_reg + i,
                 extra_amount: 0,
             });
+            pk_affinities.push(key.column.affinity().aff_mask());
         }
         program.emit_insn(Insn::Affinity {
-            start_reg: pk_regs,
-            count: NonZeroUsize::new(ctx.table.primary_key_columns.len())
-                .expect("WITHOUT ROWID tables must have a primary key"),
+            start_reg,
+            count: NonZeroUsize::new(count).expect("WITHOUT ROWID tables must have a primary key"),
             affinities: pk_affinities,
         });
         let no_conflict = program.allocate_label();
         program.emit_insn(Insn::NoConflict {
             cursor_id: ctx.cursor_id,
             target_pc: no_conflict,
-            record_reg: pk_regs,
-            num_regs: ctx.table.primary_key_columns.len(),
+            record_reg: start_reg,
+            num_regs: count,
         });
         if let Some(position) = position.or(upsert_catch_all) {
             program.emit_insn(Insn::Goto {
                 target_pc: preflight.upsert_actions[position].1,
             });
+        } else if preflight.on_replace {
+            emit_replace_delete_conflicting_row(program, resolver, ctx, preflight)?;
         } else if matches!(preflight.effective_on_conflict, ResolveType::Ignore) {
             program.emit_insn(Insn::Goto {
                 target_pc: ctx.loop_labels.row_done,
             });
         } else {
-            let raw_desc = qualified_column_names(
-                ctx.table.name.as_str(),
-                ctx.table
-                    .primary_key_columns
-                    .iter()
-                    .map(|(name, _)| name.as_str()),
-            );
-            let mut constraint_info = ConstraintInfo::primary_key(
-                ctx.namespace.id,
-                ctx.table.name.as_str(),
-                ctx.table.primary_key_constraint_name.clone(),
-                ctx.table
-                    .primary_key_columns
-                    .iter()
-                    .map(|(n, _)| n.as_str()),
-                pk_regs..pk_regs + ctx.table.primary_key_columns.len(),
-            );
-            emit_typed_constraint_values_output(
+            emit_primary_key_halt(
                 program,
                 resolver,
-                ctx.table,
-                &mut constraint_info,
-                &[],
+                ctx.namespace.id,
+                table,
+                start_reg,
+                preflight.effective_on_conflict,
             )?;
-            program.emit_insn(Insn::Halt {
-                constraint_info: Some(Box::new(constraint_info)),
-                err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
-                description: raw_desc,
-                on_error: crate::vdbe::insn::HaltAction::Error(
-                    crate::error::ErrorAction::from_resolve_type(preflight.effective_on_conflict),
-                ),
-                description_reg: None,
-            });
         }
         program.preassign_label_to_next_insn(no_conflict);
         return Ok(());
