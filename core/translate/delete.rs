@@ -1,6 +1,5 @@
 use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, Expr, QualifiedName, RefAct, ResultColumn, With};
-use crate::error::SQLITE_ERROR;
 use crate::namespace::NamespaceRef;
 use crate::schema::ident::Ident;
 use crate::schema::{BTreeTable, Index, IndexColumn, ResolvedFkRef, Table};
@@ -11,7 +10,7 @@ use crate::translate::emitter::row_key::check_without_rowid_write;
 use crate::translate::emitter::{emit_program, Resolver};
 use crate::translate::expand::CteScope;
 use crate::translate::expr::{process_returning_clause, BindScope, QueryBindContext};
-use crate::translate::fkeys::{emit_fk_restrict_halt, open_read_table};
+use crate::translate::fkeys::emit_fk_restrict_halt;
 use crate::translate::optimizer::{key_result_column, optimize_plan, primary_key_exprs};
 use crate::translate::plan::{
     DeletePlan, DmlSafety, DmlSafetyReason, IterationDirection, JoinOrderMember, Operation, Plan,
@@ -62,7 +61,7 @@ fn validate_delete(
         crate::bail_parse_error!("unsafe use of virtual table \"{}\"", tbl_name);
     }
     if let Some(btree) = table.btree().filter(|btree| !btree.has_rowid) {
-        check_without_rowid_write(program, resolver, connection, namespace, &btree)?;
+        check_without_rowid_write(program, resolver, namespace, &btree)?;
     }
 
     // Check if this is a materialized view. Must look up the schema of the
@@ -224,29 +223,6 @@ pub fn emit_delete_of_dropped_table(
         .any(|fk| resolver.fk_is_deferred(fk));
 
     if !is_referenced && !has_deferred_key {
-        return Ok(());
-    }
-
-    if !btree.has_rowid {
-        // DELETE does not support WITHOUT ROWID tables, and each write to such
-        // a table that has foreign keys fails while foreign keys are on. So no
-        // statement counted violations for the keys of this table, and only
-        // its rows from a time with foreign keys off stand in the way.
-        if is_referenced {
-            let cursor_id = open_read_table(program, &btree, namespace.database_id);
-            let is_empty = program.allocate_label();
-            program.emit_insn(Insn::Rewind {
-                cursor_id,
-                pc_if_empty: is_empty,
-            });
-            program.emit_halt_err(
-                SQLITE_ERROR,
-                "foreign keys on WITHOUT ROWID tables are not supported".to_string(),
-            );
-            program.preassign_label_to_next_insn(is_empty);
-            program.emit_insn(Insn::Close { cursor_id });
-        }
-
         return Ok(());
     }
 

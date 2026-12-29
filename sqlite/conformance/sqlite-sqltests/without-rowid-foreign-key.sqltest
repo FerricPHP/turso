@@ -1,0 +1,126 @@
+@database :memory:
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-foreign-key-actions {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(b, a TEXT, PRIMARY KEY(a, b)) WITHOUT ROWID;
+    CREATE TABLE c(x, y, z PRIMARY KEY, FOREIGN KEY(x, y) REFERENCES p(a, b) ON DELETE CASCADE ON UPDATE CASCADE) WITHOUT ROWID;
+    CREATE TABLE d(x, y, FOREIGN KEY(x, y) REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL);
+    CREATE INDEX i ON c(x, y);
+    INSERT INTO p VALUES (1, 'a'), (2, 'a'), (3, 'b');
+    INSERT INTO c VALUES ('a', 1, 1), ('a', 2, 2), ('b', 3, 3), (NULL, 9, 4);
+    INSERT INTO d VALUES ('a', 1), ('b', 3);
+    UPDATE p SET b = b + 10 WHERE a = 'a';
+    DELETE FROM p WHERE a = 'b';
+    SELECT * FROM c ORDER BY z;
+    SELECT * FROM d;
+    PRAGMA foreign_key_check;
+}
+expect {
+    a|11|1
+    a|12|2
+    |9|4
+    |
+    |
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-foreign-key-missing-parent {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(a PRIMARY KEY) WITHOUT ROWID;
+    CREATE TABLE c(k PRIMARY KEY, x REFERENCES p) WITHOUT ROWID;
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1, 1);
+    INSERT INTO c VALUES (2, 2);
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-foreign-key-parent-in-use {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(a PRIMARY KEY, u UNIQUE) WITHOUT ROWID;
+    CREATE TABLE c(k PRIMARY KEY, x REFERENCES p(u)) WITHOUT ROWID;
+    INSERT INTO p VALUES (1, 'u');
+    INSERT INTO c VALUES (1, 'u');
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# The row that a statement removes is no child of its own key.
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-foreign-key-to-own-table {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE t(k TEXT, n INT, up, m, PRIMARY KEY(k, n), FOREIGN KEY(up, m) REFERENCES t(k, n)) WITHOUT ROWID;
+    INSERT INTO t VALUES ('a', 1, 'a', 1), ('b', 1, 'a', 1), ('c', 1, 'c', 1);
+    DELETE FROM t WHERE k = 'c';
+    UPDATE t SET n = 2, m = 2 WHERE k = 'a' AND up = k OR k = 'b';
+    CREATE INDEX i ON t(up, m);
+    DELETE FROM t WHERE k = 'b';
+    DELETE FROM t WHERE k = 'a';
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-foreign-key-to-own-table-in-use {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE t(k PRIMARY KEY, up REFERENCES t) WITHOUT ROWID;
+    INSERT INTO t VALUES ('a', 'a'), ('b', 'a');
+    DELETE FROM t WHERE k = 'a';
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-foreign-key-check-has-no-rowid {
+    CREATE TABLE p(a PRIMARY KEY) WITHOUT ROWID;
+    CREATE TABLE c(k PRIMARY KEY, x REFERENCES p) WITHOUT ROWID;
+    INSERT INTO c VALUES (1, 7);
+    PRAGMA foreign_key_check;
+    PRAGMA foreign_keys = ON;
+    DROP TABLE c;
+    INSERT INTO p VALUES (1);
+    DROP TABLE p;
+    SELECT count(*) FROM sqlite_schema;
+}
+expect {
+    c||p|0
+    0
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-triggers {
+    CREATE TABLE t(v, k PRIMARY KEY) WITHOUT ROWID;
+    CREATE INDEX i ON t(v);
+    CREATE TABLE log(n PRIMARY KEY, what) WITHOUT ROWID;
+    CREATE TRIGGER bi BEFORE INSERT ON t WHEN new.v > 90 BEGIN SELECT RAISE(IGNORE); END;
+    CREATE TRIGGER ai AFTER INSERT ON t BEGIN INSERT INTO log SELECT count(*) + 1, 'i' || new.k || new.v FROM log; END;
+    CREATE TRIGGER bu BEFORE UPDATE OF v ON t BEGIN UPDATE log SET what = what || '-' WHERE what LIKE 'i' || old.k || '%'; END;
+    CREATE TRIGGER au AFTER UPDATE ON t BEGIN INSERT INTO log SELECT count(*) + 1, 'u' || old.k || new.k || new.v FROM log; END;
+    CREATE TRIGGER ad AFTER DELETE ON t BEGIN INSERT INTO log SELECT count(*) + 1, 'd' || old.k FROM log; DELETE FROM t WHERE v = old.v; END;
+    INSERT INTO t VALUES (1, 'a'), (99, 'b'), (3, 'c'), (3, 'd');
+    UPDATE t SET v = v + 1, k = k || 'x' WHERE v < 3;
+    UPDATE OR REPLACE t SET k = 'c' WHERE k = 'ax';
+    DELETE FROM t WHERE k = 'd';
+    SELECT * FROM t;
+    SELECT * FROM log;
+}
+expect {
+    2|c
+    1|ia1-
+    2|ic3
+    3|id3
+    4|uaax2
+    5|uaxc2
+    6|dd
+}

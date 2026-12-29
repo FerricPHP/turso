@@ -1082,7 +1082,7 @@ pub fn emit_upsert(
                 &bt,
                 &affected_parent_fks,
                 ctx.cursor_id,
-                ctx.conflict_rowid_reg,
+                ctx.conflict_key.start_reg(),
                 new_start,
                 rowid_new_reg,
                 &affected_cols,

@@ -432,7 +432,7 @@ pub fn translate_insert(
             s.any_resolved_fks_referencing(namespace.id, table_name.as_str())
         }));
     if !btree_table.has_rowid {
-        check_without_rowid_write(program, resolver, connection, namespace, &btree_table)?;
+        check_without_rowid_write(program, resolver, namespace, &btree_table)?;
     }
 
     let has_user_provided_rowid = btree_table.has_rowid

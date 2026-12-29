@@ -5,6 +5,7 @@ use super::{
 };
 use crate::alloc::StatementAllocationSite;
 use crate::namespace::NamespaceRef;
+use crate::translate::emitter::row_key::RowKey;
 use crate::translate::emitter::{
     delete::{emit_fk_child_decrement_for_key, emit_fk_child_decrement_on_delete},
     emit_columns_and_dependencies,
@@ -219,6 +220,21 @@ fn copy_with_affinity(
     dst
 }
 
+/// Reads the rowid of the row of `table` under `cursor_id`. A row of a WITHOUT
+/// ROWID table has none, for which SQLite gives NULL.
+pub(crate) fn emit_rowid_or_null(
+    program: &mut ProgramBuilder,
+    table: &BTreeTable,
+    cursor_id: usize,
+    dest: usize,
+) {
+    if table.has_rowid {
+        program.emit_insn(Insn::RowId { cursor_id, dest });
+    } else {
+        program.emit_null(dest, None);
+    }
+}
+
 /// Build an unpacked key for opcodes that require adjacent registers; rowid aliases
 /// may resolve outside the compact column block.
 #[inline]
@@ -286,16 +302,51 @@ where
     Ok(())
 }
 
+/// Jumps to `skip` when the row of `child_tbl` under `cursor_id` is the row whose
+/// key is in the registers from `own_key`: the rowid, or the PRIMARY KEY of a
+/// WITHOUT ROWID table. The cursor is on the table, or on `index`.
+fn emit_skip_own_row(
+    program: &mut ProgramBuilder,
+    child_tbl: &BTreeTable,
+    index: Option<&Index>,
+    cursor_id: usize,
+    own_key: usize,
+    skip: BranchOffset,
+) -> Result<()> {
+    let own_key = RowKey::in_registers(child_tbl, own_key);
+    let key = own_key.alloc_same(program);
+    match (index, key) {
+        (Some(index), _) => key.emit_read_from_index(program, child_tbl, index, cursor_id)?,
+        (None, RowKey::Rowid(dest)) => program.emit_insn(Insn::RowId { cursor_id, dest }),
+        (None, RowKey::PrimaryKey { start_reg, count }) => {
+            for column in 0..count {
+                program.emit_insn(Insn::Column {
+                    cursor_id,
+                    column,
+                    dest: start_reg + column,
+                    default: None,
+                });
+            }
+        }
+    }
+    key.emit_jump_if_same(program, child_tbl, own_key, skip);
+    Ok(())
+}
+
 /// Iterate the index entries whose leading columns equal `probe_start`.
 ///
 /// Used when an FK parent-side probe needs the matching child rowid, for
 /// example to ignore the row currently being updated in a self-referential FK.
+/// See [emit_skip_own_row] for `self_exclude_key`.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn index_scan_match_any<F>(
     program: &mut ProgramBuilder,
+    child_tbl: &BTreeTable,
+    index: &Index,
     icur: usize,
     probe_start: usize,
     num_regs: usize,
-    self_exclude_rowid: Option<usize>,
+    self_exclude_key: Option<usize>,
     mut on_match: F,
 ) -> Result<()>
 where
@@ -322,19 +373,8 @@ where
     });
 
     let next_row = program.allocate_label();
-    if let Some(parent_rowid) = self_exclude_rowid {
-        let child_rowid = program.alloc_register();
-        program.emit_insn(Insn::IdxRowId {
-            cursor_id: icur,
-            dest: child_rowid,
-        });
-        program.emit_insn(Insn::Eq {
-            lhs: child_rowid,
-            rhs: parent_rowid,
-            target_pc: next_row,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
+    if let Some(own_key) = self_exclude_key {
+        emit_skip_own_row(program, child_tbl, Some(index), icur, own_key, next_row)?;
     }
 
     on_match(program)?;
@@ -370,15 +410,15 @@ pub(super) fn emit_skip_if_any_null(
 /// non-NULL key at `parent_key_start`.
 ///
 /// Rows with any NULL FK column do not reference a parent and are ignored. For
-/// self-referential keys, `self_exclude_rowid` skips the row whose rowid is in
-/// this register: the row that the statement deletes or updates. A deleted row
+/// self-referential keys, `self_exclude_key` skips the row that the statement
+/// deletes or updates, see [emit_skip_own_row]. A deleted row
 /// needs no parent, and the child-side checks of an UPDATE decide about the
 /// row's own references.
 pub fn table_scan_match_any<F>(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
     parent_key_start: usize,
-    self_exclude_rowid: Option<usize>,
+    self_exclude_key: Option<usize>,
     database_id: usize,
     resolver: &Resolver,
     mut on_match: F,
@@ -416,10 +456,7 @@ where
     let dml_ctx = some_fk_cols_are_virtual
         .then(|| {
             let child_rowid = program.alloc_register();
-            program.emit_insn(Insn::RowId {
-                cursor_id: ccur,
-                dest: child_rowid,
-            });
+            emit_rowid_or_null(program, child_tbl, ccur, child_rowid);
             emit_columns_and_dependencies(
                 program,
                 child_tbl,
@@ -462,20 +499,9 @@ where
         program.preassign_label_to_next_insn(cont);
     }
 
-    if let Some(parent_rowid) = self_exclude_rowid {
-        let child_rowid = program.alloc_register();
+    if let Some(own_key) = self_exclude_key {
         let skip = program.allocate_label();
-        program.emit_insn(Insn::RowId {
-            cursor_id: ccur,
-            dest: child_rowid,
-        });
-        program.emit_insn(Insn::Eq {
-            lhs: child_rowid,
-            rhs: parent_rowid,
-            target_pc: skip,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
+        emit_skip_own_row(program, child_tbl, None, ccur, own_key, skip)?;
         on_match(program)?;
         program.preassign_label_to_next_insn(skip);
     } else {
@@ -861,14 +887,14 @@ fn emit_fk_parent_old_probes(
 ) -> Result<()> {
     for fk_ref in fks {
         let is_self_ref = fk_ref.is_self_referencing();
-        let self_exclude_rowid = is_self_ref.then_some(old_rowid_reg);
+        let self_exclude_key = is_self_ref.then_some(old_rowid_reg);
         emit_fk_parent_key_probe(
             program,
             fk_ref,
             table_btree,
             old_key_start,
             ParentProbePass::Old,
-            self_exclude_rowid,
+            self_exclude_key,
             database_id,
             resolver,
         )?;
@@ -1006,14 +1032,14 @@ fn emit_fk_parent_new_probes(
     resolver: &Resolver,
 ) -> Result<()> {
     for fk_ref in fks {
-        let self_exclude_rowid = fk_ref.is_self_referencing().then_some(old_rowid_reg);
+        let self_exclude_key = fk_ref.is_self_referencing().then_some(old_rowid_reg);
         emit_fk_parent_key_probe(
             program,
             fk_ref,
             table_btree,
             new_key_start,
             ParentProbePass::New,
-            self_exclude_rowid,
+            self_exclude_key,
             database_id,
             resolver,
         )?;
@@ -1038,7 +1064,7 @@ fn emit_fk_parent_key_probe(
     parent_table: &BTreeTable,
     parent_key_start: usize,
     pass: ParentProbePass,
-    self_exclude_rowid: Option<usize>,
+    self_exclude_key: Option<usize>,
     database_id: usize,
     resolver: &Resolver,
 ) -> Result<()> {
@@ -1059,7 +1085,7 @@ fn emit_fk_parent_key_probe(
         program,
         fk_ref,
         parent_key_start,
-        self_exclude_rowid,
+        self_exclude_key,
         database_id,
         resolver,
         |p| match pass {
@@ -1893,11 +1919,16 @@ impl ForeignKeyActions<PreparedFkDeleteStep> {
             resolver,
         )?;
 
+        let fks = fks_referencing_deleted_table(program, resolver, namespace, parent_table_name)?;
+        let own_key_reg = if parent_bt.has_rowid || !fks.iter().any(|fk| fk.is_self_referencing()) {
+            parent_rowid_reg
+        } else {
+            let count = parent_bt.stored_key_columns().count();
+            RowKey::emit_read_primary_key(program, parent_cursor_id, count).start_reg()
+        };
         let mut prepared = Vec::new();
 
-        for fk_ref in
-            fks_referencing_deleted_table(program, resolver, namespace, parent_table_name)?
-        {
+        for fk_ref in fks {
             let parent_cols: &[String] = &fk_ref.parent_cols;
             let ncols = parent_cols.len();
             let key_regs_start = program.alloc_registers(ncols);
@@ -1924,7 +1955,7 @@ impl ForeignKeyActions<PreparedFkDeleteStep> {
                 &fk_ref,
                 &parent_bt,
                 key_regs_start,
-                parent_rowid_reg,
+                own_key_reg,
                 database_id,
                 resolver,
             )?;
@@ -2012,7 +2043,7 @@ fn emit_fk_delete_parent_existence_check_single(
     fk_ref: &ResolvedFkRef,
     parent_table: &BTreeTable,
     parent_key_start: usize,
-    parent_rowid_reg: usize,
+    own_key_reg: usize,
     database_id: usize,
     resolver: &Resolver,
 ) -> Result<()> {
@@ -2021,7 +2052,7 @@ fn emit_fk_delete_parent_existence_check_single(
         fk_ref,
         parent_key_start,
         // The row does not count as a child of itself, because it goes away.
-        fk_ref.is_self_referencing().then_some(parent_rowid_reg),
+        fk_ref.is_self_referencing().then_some(own_key_reg),
         database_id,
         resolver,
         |p| {
@@ -2273,13 +2304,13 @@ fn restrict_is_checked_at_its_turn(resolver: &Resolver) -> bool {
 
 /// Scans child rows referencing, through `fk_ref`, the parent key in the
 /// registers starting at `parent_key_start`, emitting `on_match` for each
-/// match. A key that has a NULL matches no row. `skip_child_rowid` leaves out
-/// the child row whose rowid is in that register.
+/// match. A key that has a NULL matches no row. `skip_child_key` leaves out
+/// the child row with that key, see [emit_skip_own_row].
 pub(crate) fn emit_scan_fk_children<F>(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
     parent_key_start: usize,
-    skip_child_rowid: Option<usize>,
+    skip_child_key: Option<usize>,
     database_id: usize,
     resolver: &Resolver,
     on_match: F,
@@ -2294,13 +2325,22 @@ where
     if let Some(idx) = child_index_for_fk(resolver, database_id, fk_ref) {
         let icur = open_read_index(program, &idx, database_id);
         let probe = copy_with_affinity(program, parent_key_start, ncols, &idx, &fk_ref.child_table);
-        index_scan_match_any(program, icur, probe, ncols, skip_child_rowid, on_match)?;
+        index_scan_match_any(
+            program,
+            &fk_ref.child_table,
+            &idx,
+            icur,
+            probe,
+            ncols,
+            skip_child_key,
+            on_match,
+        )?;
     } else {
         table_scan_match_any(
             program,
             fk_ref,
             parent_key_start,
-            skip_child_rowid,
+            skip_child_key,
             database_id,
             resolver,
             on_match,

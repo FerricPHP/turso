@@ -2507,6 +2507,7 @@ fn emit_update_index_and_fk_checks(
                 start,
                 effective_rowid_alias_conflict,
                 skip_row_label,
+                recheck_after_replace_reg,
                 update_namespace,
             )?;
         }
@@ -2756,6 +2757,7 @@ fn emit_update_index_and_fk_checks(
             start,
             effective_rowid_alias_conflict,
             skip_row_label,
+            recheck_after_replace_reg,
             update_namespace,
         )?;
     }
@@ -2886,7 +2888,7 @@ fn emit_update_index_and_fk_checks(
                 &table_btree,
                 affected_parent_fks,
                 target_table_cursor_id,
-                beg,
+                row_key.start_reg(),
                 start,
                 effective_rowid_reg,
                 affected_columns,
@@ -2989,6 +2991,7 @@ fn emit_primary_key_check(
     start: usize,
     on_conflict: ResolveType,
     skip_row_label: BranchOffset,
+    recheck_after_replace_reg: Option<usize>,
     namespace: NamespaceRef,
 ) -> Result<()> {
     let RowKey::PrimaryKey {
@@ -3015,7 +3018,7 @@ fn emit_primary_key_check(
             all_index_cursors,
             beg,
             t_ctx.cdc_cursor_id,
-            None,
+            recheck_after_replace_reg,
         )?,
         on_conflict => {
             let on_error = program.constraint_halt_on_error(on_conflict);

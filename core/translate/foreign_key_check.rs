@@ -3,7 +3,7 @@ use crate::namespace::NamespaceId;
 use crate::schema::{BTreeTable, FkCheckItem, FkCheckParent, Index, Schema, Table};
 use crate::translate::emitter::{emit_columns_and_dependencies, Resolver};
 use crate::translate::fkeys::{
-    copy_context_columns_with_affinity, open_read_index, open_read_table,
+    copy_context_columns_with_affinity, emit_rowid_or_null, open_read_index, open_read_table,
 };
 use crate::vdbe::{
     builder::{DmlColumnContext, ProgramBuilder},
@@ -161,10 +161,7 @@ pub(crate) fn emit_check_of_child(
     });
     program.preassign_label_to_next_insn(loop_start);
 
-    program.emit_insn(Insn::RowId {
-        cursor_id: child_cursor_id,
-        dest: rowid_reg,
-    });
+    emit_rowid_or_null(program, table, child_cursor_id, rowid_reg);
     let key_columns = items.iter().flat_map(|item| item.child_pos.iter().copied());
     let columns = emit_columns_and_dependencies(
         program,

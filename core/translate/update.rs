@@ -297,7 +297,7 @@ fn prepare_update_plan(
         bail_parse_error!("UPDATE RETURNING is not available on virtual tables");
     }
     if let Some(btree) = table.btree().filter(|btree| !btree.has_rowid) {
-        check_without_rowid_write(program, resolver, connection, namespace, &btree)?;
+        check_without_rowid_write(program, resolver, namespace, &btree)?;
         if body.from.is_some() {
             bail_parse_error!("UPDATE ... FROM on WITHOUT ROWID tables is not supported");
         }

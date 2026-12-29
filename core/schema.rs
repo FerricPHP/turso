@@ -5371,8 +5371,13 @@ impl Schema {
         let parent_unique_index = if parent_uses_rowid {
             None
         } else {
+            let primary_key = (!parent_tbl.has_rowid)
+                .then(|| parent_tbl.primary_key_index())
+                .transpose()?
+                .map(Arc::new);
             let found = self
                 .get_indices(fk.parent_namespace, parent_tbl.name.as_str())
+                .chain(&primary_key)
                 .find(|idx| {
                     idx.unique
                         && idx.where_clause.is_none()
@@ -7281,7 +7286,8 @@ impl BTreeTable {
         (!self.has_rowid).then_some(key + 1)
     }
 
-    /// The WITHOUT ROWID table as the UNIQUE index of its PRIMARY KEY.
+    /// The WITHOUT ROWID table as the UNIQUE index of its PRIMARY KEY, for a
+    /// foreign key that references it.
     pub fn primary_key_index(&self) -> Result<Index> {
         let mut index = self.as_index()?;
         index.columns.truncate(self.stored_key_columns().count());
