@@ -48,10 +48,10 @@ use crate::{
     mvcc::{database::CommitStateMachine, MvccClock},
     numeric::Numeric,
     return_if_io,
-    schema::Trigger,
+    schema::{Index, Trigger},
     state_machine::StateMachine,
     translate::plan::TableReferences,
-    types::{IOCompletions, IOResult},
+    types::{IOCompletions, IOResult, IndexInfo},
     vdbe::{
         execute::{
             OpAttachState, OpClearBtreeState, OpColumnState, OpDeleteState, OpDeleteSubState,
@@ -1153,6 +1153,8 @@ pub struct ProgramState {
     /// cursors have no database id. Most statements have one cursor, which
     /// the list keeps inline with no allocation, in the size of a Vec.
     cursor_databases: SmallVec<[Option<usize>; 1]>,
+    /// See [ProgramState::index_info]. Empty until an index is opened for writing.
+    index_infos: Vec<Option<Arc<IndexInfo>>>,
     /// Immutable execution/storage context captured when each index-method
     /// cursor is first opened for this statement.
     pub(crate) index_method_contexts:
@@ -1385,6 +1387,7 @@ impl ProgramState {
             cursors,
             cursor_databases,
             index_method_contexts: vec![None; max_cursors],
+            index_infos: Vec::new(),
             closed_index_method_cursors: Vec::new(),
             index_method_finalize_cursor: 0,
             index_method_finalize_subprogram_keys: None,
@@ -1551,6 +1554,24 @@ impl ProgramState {
             )
     }
 
+    /// The key columns of `index`, on which cursor `cursor_id` is opened. They
+    /// are the same each time that the program runs, so they are made once.
+    pub(crate) fn index_info(
+        &mut self,
+        cursor_id: CursorID,
+        index: &Index,
+    ) -> Result<Arc<IndexInfo>> {
+        if self.index_infos.len() <= cursor_id {
+            self.index_infos.resize(cursor_id + 1, None);
+        }
+        if let Some(info) = &self.index_infos[cursor_id] {
+            return Ok(info.clone());
+        }
+        let info = Arc::new(IndexInfo::new_from_index(index)?);
+        self.index_infos[cursor_id] = Some(info.clone());
+        Ok(info)
+    }
+
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
         turso_assert!(
             !self.is_active_read && !self.is_active_destroy,
@@ -1568,6 +1589,8 @@ impl ProgramState {
             self.cursors.resize_with(max_cursors, || None);
             self.cursor_databases.resize(max_cursors, None);
             self.index_method_contexts.resize_with(max_cursors, || None);
+            // The program was compiled again: its cursors may be on other indexes.
+            self.index_infos.clear();
             if !self.cursor_seqs.is_empty() {
                 self.cursor_seqs.resize(max_cursors, 0);
             }

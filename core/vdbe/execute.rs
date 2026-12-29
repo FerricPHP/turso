@@ -13843,15 +13843,16 @@ pub fn op_open_write(
         .cursor_ref
         .get(*cursor_id)
         .expect("cursor_id should exist in cursor_ref");
-    let cursors = &mut state.cursors;
     let maybe_index = match cursor_type {
         CursorType::BTreeIndex(index) => Some(index),
         _ => None,
     };
 
     // Reuse the existing cursor if the root_page matches (same table/index)
-    let can_reuse_cursor =
-        is_btree_cursor_on_root_page(cursors.get(*cursor_id).and_then(Option::as_ref), root_page);
+    let can_reuse_cursor = is_btree_cursor_on_root_page(
+        state.cursors.get(*cursor_id).and_then(Option::as_ref),
+        root_page,
+    );
 
     if !can_reuse_cursor {
         let cursor_work = state.cursor_work.clone();
@@ -13885,22 +13886,25 @@ pub fn op_open_write(
         if let Some(index) = maybe_index {
             let num_columns = index.columns.len();
             let btree_cursor = btree_cursor_with_yield_context(
-                BTreeCursor::new_index_boxed(
+                BTreeCursor::new_boxed_with_index_info(
                     pager,
                     maybe_transform_root_page_to_positive(mv_store.as_ref(), root_page),
-                    index.as_ref(),
                     num_columns,
-                )?,
+                    Some(state.index_info(*cursor_id, index)?),
+                ),
                 connection,
             );
-            let index_info = Arc::new(if let Some(mv_store) = mv_store.as_ref() {
-                IndexInfo::new_from_index_in(index, mv_store.allocator())?
+            let cursor = if let Some(mv_store) = mv_store.as_ref() {
+                let index_info = IndexInfo::new_from_index_in(index, mv_store.allocator())?;
+                maybe_promote_to_mvcc_cursor(
+                    btree_cursor,
+                    MvccCursorType::Index(Arc::new(index_info)),
+                )?
             } else {
-                IndexInfo::new_from_index(index)?
-            });
-            let cursor =
-                maybe_promote_to_mvcc_cursor(btree_cursor, MvccCursorType::Index(index_info))?;
-            cursors
+                OpenedBTree::Plain(btree_cursor)
+            };
+            state
+                .cursors
                 .get_mut(*cursor_id)
                 .expect("cursor_id should be valid")
                 .replace(cursor.into_cursor());
@@ -13943,7 +13947,8 @@ pub fn op_open_write(
                 ),
             };
             let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, MvccCursorType::Table)?;
-            cursors
+            state
+                .cursors
                 .get_mut(*cursor_id)
                 .expect("cursor_id should be valid")
                 .replace(cursor.into_cursor());
