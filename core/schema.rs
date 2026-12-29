@@ -7256,9 +7256,27 @@ impl BTreeTable {
                 order: *order,
                 collation: self
                     .primary_key_constraint_collation(name)
+                    .filter(|_| !self.has_integer_primary_key())
                     .map_or_else(|| column.collation(), CollationSeq::Text),
             })
         })
+    }
+
+    /// Whether the PRIMARY KEY of this WITHOUT ROWID table is one that would be the
+    /// rowid of another table. SQLite makes the index of such a key at the end of
+    /// CREATE TABLE and from the column alone, without the COLLATE of the constraint.
+    fn has_integer_primary_key(&self) -> bool {
+        let [(name, order)] = &self.primary_key_columns[..] else {
+            return false;
+        };
+        let is_desc_column = *order == SortOrder::Desc
+            && !self.unique_sets.iter().any(|set| {
+                set.is_primary_key && matches!(set.placement, ConstraintPlacement::Table)
+            });
+        !is_desc_column
+            && self
+                .get_column(name)
+                .is_some_and(|(_, column)| column.ty_str.eq_ignore_ascii_case("INTEGER"))
     }
 
     /// The index that a WITHOUT ROWID table is: its stored columns, sorted by
