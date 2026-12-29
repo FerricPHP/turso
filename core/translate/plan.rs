@@ -786,6 +786,10 @@ pub enum EphemeralRowidMode {
     },
     /// Generate a fresh rowid for each inserted row.
     Auto,
+    /// The table is WITHOUT ROWID: the first result columns are its key. A row
+    /// replaces an earlier one with the same key, and a row whose key is NULL
+    /// is not stored, for the reason given at `skip_null_key`.
+    WithoutRowid,
 }
 
 #[derive(Debug, Clone)]

@@ -307,6 +307,30 @@ pub fn emit_columns_to_destination(
                         program.preassign_label_to_next_insn(skip_row);
                     }
                 }
+                super::plan::EphemeralRowidMode::WithoutRowid => {
+                    let skip_row = program.allocate_label();
+                    program.emit_insn(Insn::IsNull {
+                        reg: start_reg,
+                        target_pc: skip_row,
+                    });
+                    program.emit_insn(Insn::MakeRecord {
+                        start_reg: to_u32(start_reg),
+                        count: to_u32(num_columns),
+                        dest_reg: to_u32(record_reg),
+                        index_name: Some(table.name.key()),
+                        affinity_str: None,
+                    });
+                    program.emit_insn(Insn::Insert {
+                        cursor: *table_cursor_id,
+                        key_reg: start_reg,
+                        record_reg,
+                        flag: InsertFlags::new()
+                            .require_seek()
+                            .is_ephemeral_table_insert(),
+                        table_name: table.name.key(),
+                    });
+                    program.preassign_label_to_next_insn(skip_row);
+                }
                 super::plan::EphemeralRowidMode::Auto => {
                     if num_columns > 0 {
                         program.emit_insn(Insn::MakeRecord {
