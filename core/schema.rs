@@ -8455,7 +8455,18 @@ pub fn create_table(
                                 );
                             }
                         }
-                        unique_sets.remove(j);
+                        let duplicate = unique_sets.remove(j);
+                        if !has_rowid {
+                            // As in SQLite, the index of the first constraint
+                            // is that of both, with the ON CONFLICT of either.
+                            let set = &mut unique_sets[i];
+                            set.conflict_clause = set.conflict_clause.or(duplicate.conflict_clause);
+                            if duplicate.is_primary_key {
+                                set.is_primary_key = true;
+                                set.placement = duplicate.placement;
+                                set.constraint_name = duplicate.constraint_name;
+                            }
+                        }
                     } else {
                         j += 1;
                     }
@@ -8499,6 +8510,14 @@ pub fn create_table(
                 };
                 table.columns[idx].set_notnull(true);
             }
+        }
+        // The key has the sort orders and the ON CONFLICT of its index, which
+        // may be that of a UNIQUE constraint on the same columns.
+        if let Some(set) = table.unique_sets.iter().find(|set| set.is_primary_key) {
+            for (key, column) in table.primary_key_columns.iter_mut().zip(&set.columns) {
+                key.1 = column.sort_order;
+            }
+            table.rowid_alias_conflict_clause = set.conflict_clause;
         }
     }
     table.logical_to_physical_map = BTreeTable::build_logical_to_physical_map(
