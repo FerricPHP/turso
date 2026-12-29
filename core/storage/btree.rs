@@ -4268,18 +4268,24 @@ impl BTreeCursor {
                             old_page_contents.cell_pointer_array_offset();
                         debug_validate_cells!(&old_page_contents, usable_space);
                         for cell_idx in 0..cell_count {
-                            let cell_pointer = old_page_contents.read_u16_no_offset(
+                            let cell_start = old_page_contents.read_u16_no_offset(
                                 cell_pointer_array_offset + cell_idx * CELL_PTR_SIZE_BYTES,
-                            );
-                            let (cell_start, cell_len, _) = old_page_contents
-                                .cell_get_raw_region_at(
-                                    cell_pointer as usize,
+                            ) as usize;
+                            let buf = old_page_contents.as_ptr();
+                            let cell_len = if let Some(len) =
+                                short_leaf_cell_len(buf, cell_start, max_local, page_type)
+                            {
+                                len
+                            } else {
+                                let (_, len, _) = old_page_contents.cell_get_raw_region_at(
+                                    cell_start,
                                     usable_space,
                                     max_local,
                                     min_local,
                                     page_type,
                                 )?;
-                            let buf = old_page_contents.as_ptr();
+                                len
+                            };
                             let cell_buf = &mut buf[cell_start..cell_start + cell_len];
                             // TODO(pere): make this reference and not copy
                             cell_array.cell_payloads.push(to_static_buf(cell_buf));
@@ -9834,6 +9840,35 @@ pub fn btree_init_page(page: &PageRef, page_type: PageType, offset: usize, usabl
     }
 }
 
+/// The size of the cell at `start` of a leaf page, as
+/// [PageContent::cell_get_raw_region_at] gives it, for the usual cell: its
+/// record is shorter than 128 bytes and all of it is on the page. `None` for
+/// all other cells, the corrupt ones too.
+#[inline(always)]
+fn short_leaf_cell_len(
+    buf: &[u8],
+    start: usize,
+    max_local: usize,
+    page_type: PageType,
+) -> Option<usize> {
+    let payload = usize::from(*buf.get(start)?);
+    if payload >= 0x80 || payload > max_local {
+        return None;
+    }
+    let header = match page_type {
+        PageType::IndexLeaf => 1,
+        PageType::TableLeaf => match buf.get(start + 1..start + 4)? {
+            [b0, ..] if *b0 < 0x80 => 2,
+            [_, b1, _] if *b1 < 0x80 => 3,
+            [_, _, b2] if *b2 < 0x80 => 4,
+            _ => return None,
+        },
+        PageType::IndexInterior | PageType::TableInterior => return None,
+    };
+    let len = (header + payload).max(MINIMUM_CELL_SIZE);
+    (start + len <= buf.len()).then_some(len)
+}
+
 fn to_static_buf(buf: &mut [u8]) -> &'static mut [u8] {
     unsafe { std::mem::transmute::<&mut [u8], &'static mut [u8]>(buf) }
 }
@@ -10730,13 +10765,20 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
     let mut cells = SmallVec::<[CellInfo; MAX_STACK_CELLS]>::with_capacity(cell_count);
     for i in 0..cell_count {
         let pc = page.read_u16_no_offset(cell_offset + (i * 2));
-        let (_, size, _) = page.cell_get_raw_region_at(
-            pc as usize,
-            usable_space,
-            max_local,
-            min_local,
-            page_type,
-        )?;
+        let size = if let Some(len) =
+            short_leaf_cell_len(page.as_ptr(), pc as usize, max_local, page_type)
+        {
+            len
+        } else {
+            let (_, len, _) = page.cell_get_raw_region_at(
+                pc as usize,
+                usable_space,
+                max_local,
+                min_local,
+                page_type,
+            )?;
+            len
+        };
 
         if pc > last_offset {
             is_physically_sorted = false;
