@@ -327,18 +327,18 @@ fn test_create_table_without_rowid_requires_primary_key(
 }
 
 #[turso_macros::test]
-fn test_create_table_without_rowid_rejects_secondary_unique(
+fn test_create_table_without_rowid_with_secondary_unique(
     tmp_db: TempDatabase,
 ) -> anyhow::Result<()> {
     let _ = env_logger::try_init();
     let conn = tmp_db.connect_limbo();
 
-    assert_that!(
-        conn.execute("CREATE TABLE t(a TEXT PRIMARY KEY, b INT UNIQUE, c TEXT) WITHOUT ROWID")
-    )
-    .err()
-    .display_string()
-    .contains("secondary UNIQUE constraints on WITHOUT ROWID tables are not supported");
+    conn.execute("CREATE TABLE t(a TEXT PRIMARY KEY, b INT UNIQUE, c TEXT) WITHOUT ROWID")?;
+    conn.execute("INSERT INTO t VALUES ('x', 1, 'first')")?;
+    assert_that!(conn.execute("INSERT INTO t VALUES ('y', 1, 'second')"))
+        .err()
+        .display_string()
+        .contains("t.b");
     Ok(())
 }
 
