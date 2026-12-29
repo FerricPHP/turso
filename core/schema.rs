@@ -5966,6 +5966,19 @@ impl ColumnLayout {
             .map(move |(idx, column)| (column, self.column_register(base, rowid_reg, idx, column)))
     }
 
+    /// The stored columns of `columns` in the order of the record. A WITHOUT
+    /// ROWID table stores its key first, so this can be another order than
+    /// the one of the table.
+    pub fn record_columns<'a>(&self, columns: &'a [Column]) -> std::vec::Vec<&'a Column> {
+        let mut stored: std::vec::Vec<_> = columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| !column.is_virtual_generated())
+            .collect();
+        stored.sort_unstable_by_key(|(idx, _)| self.to_reg_offset(*idx));
+        stored.into_iter().map(|(_, column)| column).collect()
+    }
+
     #[inline(always)]
     pub fn num_non_virtual_cols(&self) -> usize {
         match self {

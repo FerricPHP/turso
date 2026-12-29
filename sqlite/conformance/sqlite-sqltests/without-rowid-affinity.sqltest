@@ -1,0 +1,77 @@
+@database :memory:
+
+# The record of a WITHOUT ROWID table starts with the PRIMARY KEY columns, so
+# the order of its values can differ from the order of the columns. Each value
+# takes the affinity of its own column.
+
+@skip-if mvcc "WITHOUT ROWID writes are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-insert-affinity-of-the-key-behind-a-text-column {
+    CREATE TABLE t(v TEXT, k INTEGER PRIMARY KEY) WITHOUT ROWID;
+    INSERT INTO t VALUES ('009', 3), (10, '4');
+    SELECT v, typeof(v), k, typeof(k) FROM t;
+    SELECT v FROM t WHERE k = 3;
+}
+expect {
+    009|text|3|integer
+    10|text|4|integer
+    009
+}
+
+@skip-if mvcc "WITHOUT ROWID writes are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-insert-affinity-of-a-key-of-two-columns {
+    CREATE TABLE t(a TEXT, r REAL, n INTEGER, b, PRIMARY KEY (n, r)) WITHOUT ROWID;
+    INSERT INTO t VALUES ('1', '2', '3', '4'), (5, 6, 7, 8);
+    INSERT INTO t SELECT a || '0', r, n + 10, b FROM t;
+    SELECT a, typeof(a), r, typeof(r), n, typeof(n), b, typeof(b) FROM t;
+}
+expect {
+    1|text|2.0|real|3|integer|4|text
+    5|text|6.0|real|7|integer|8|integer
+    10|text|2.0|real|13|integer|4|text
+    50|text|6.0|real|17|integer|8|integer
+}
+
+@skip-if mvcc "WITHOUT ROWID writes are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-insert-affinity-of-a-strict-table {
+    CREATE TABLE t(v TEXT, a ANY, r REAL, k INTEGER PRIMARY KEY) STRICT, WITHOUT ROWID;
+    INSERT INTO t VALUES (12, '007', 3, '7');
+    SELECT v, typeof(v), a, typeof(a), r, typeof(r), k, typeof(k) FROM t;
+}
+expect {
+    12|text|007|text|3.0|real|7|integer
+}
+
+@skip-if mvcc "WITHOUT ROWID writes are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-insert-affinity-beside-generated-columns {
+    CREATE TABLE t(g TEXT AS (k + 1), v TEXT, s INTEGER AS (v || '1') STORED, k INTEGER PRIMARY KEY) WITHOUT ROWID;
+    INSERT INTO t(v, k) VALUES ('09', '3');
+    SELECT g, typeof(g), v, typeof(v), s, typeof(s), k, typeof(k) FROM t;
+}
+expect {
+    4|text|09|text|91|integer|3|integer
+}
+
+@skip-if mvcc "WITHOUT ROWID writes are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-insert-affinity-seen-by-a-trigger {
+    CREATE TABLE t(v TEXT, k INTEGER PRIMARY KEY) WITHOUT ROWID;
+    CREATE TABLE seen(what, v, k);
+    CREATE TRIGGER b BEFORE INSERT ON t BEGIN
+        INSERT INTO seen VALUES ('before', typeof(NEW.v), typeof(NEW.k));
+    END;
+    CREATE TRIGGER a AFTER INSERT ON t BEGIN
+        INSERT INTO seen VALUES ('after', typeof(NEW.v), typeof(NEW.k));
+    END;
+    INSERT INTO t VALUES (9, '3');
+    SELECT * FROM seen;
+    SELECT v, typeof(v), k, typeof(k) FROM t;
+}
+expect {
+    before|text|integer
+    after|text|integer
+    9|text|3|integer
+}

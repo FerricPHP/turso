@@ -93,11 +93,8 @@ pub(crate) fn emit_input_conversion(
         // UPDATE gives the new values their affinity itself, earlier.
         return Ok(());
     }
-    let affinities = table
-        .columns()
-        .iter()
-        .filter(|column| !column.is_virtual_generated())
-        .map(|column| column.affinity());
+    let record_columns = layout.record_columns(table.columns());
+    let affinities = record_columns.iter().map(|column| column.affinity());
     if affinities
         .clone()
         .all(|affinity| affinity == Affinity::Blob)

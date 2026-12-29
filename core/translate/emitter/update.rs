@@ -1399,11 +1399,8 @@ fn emit_update_insns<'a>(
     // use the converted values.
     if let Some(btree_table) = target_table.table.btree() {
         if !btree_table.is_strict {
-            let affinity = btree_table
-                .columns()
-                .iter()
-                .filter(|c| !c.is_virtual_generated())
-                .map(|c| c.affinity());
+            let record_columns = layout.record_columns(btree_table.columns());
+            let affinity = record_columns.iter().map(|c| c.affinity());
 
             // Only emit Affinity if there's meaningful affinity to apply
             if affinity.clone().any(|a| a != Affinity::Blob) {
@@ -1969,7 +1966,7 @@ fn emit_update_insns<'a>(
             let record_reg = program.alloc_register();
             emit_make_record(
                 program,
-                target_table.table.columns().iter(),
+                layout.record_columns(target_table.table.columns()),
                 start,
                 record_reg,
             );

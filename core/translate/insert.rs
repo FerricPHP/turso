@@ -954,7 +954,9 @@ pub fn translate_insert(
     // Create and insert the record
     emit_make_record(
         program,
-        insertion.col_mappings.iter().map(|m| m.column),
+        ctx.table
+            .column_layout()?
+            .record_columns(ctx.table.columns()),
         insertion.base_reg,
         insertion.record_register(),
     );
