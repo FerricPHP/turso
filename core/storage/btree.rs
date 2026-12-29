@@ -818,6 +818,19 @@ pub trait CursorTrait: Any + Send + Sync {
     fn seek_unpacked(&mut self, registers: &[Register], op: SeekOp) -> IOResultOr<SeekResult>;
     /// Insert a record in the position the cursor is at.
     fn insert(&mut self, key: &BTreeKey) -> IOResultOr<()>;
+    /// Whether the cursor already stands where `record`, which the index does
+    /// not hold, goes: its last search ended without a match, and the cells
+    /// next to it are on either side of the record. SQLite's compiler knows
+    /// this of an insert after a uniqueness check (OPFLAG_USESEEKRESULT); here
+    /// the cells tell. False when they can't, and the caller searches.
+    fn is_at_insert_slot(&self, _record: &ImmutableRecordRef<'_>) -> Result<bool> {
+        Ok(false)
+    }
+    /// [`CursorTrait::insert`] of an index record for which
+    /// [`CursorTrait::is_at_insert_slot`] was true: no cell is overwritten.
+    fn insert_absent(&mut self, key: &BTreeKey) -> IOResultOr<()> {
+        self.insert(key)
+    }
     /// Delete a record in the position the cursor is at.
     fn delete(&mut self) -> IOResultOr<()>;
     fn set_null_flag(&mut self, flag: bool);
@@ -961,6 +974,11 @@ pub struct BTreeCursor {
     /// Reusable buffer for cell payloads during insert/update operations.
     /// This avoids allocating a new Vec for each write operation.
     reusable_cell_payload: crate::alloc::Vec<u8>,
+    /// The last search ended without a match and no cursor has written to the
+    /// b-tree since. See [CursorTrait::is_at_insert_slot].
+    searched_in_vain: bool,
+    /// Set during [CursorTrait::insert_absent].
+    inserts_absent: bool,
     /// Per-cell access cache for reads of overflowing records and for incremental
     /// blob I/O. Caches the cell's payload layout, the overflow-page-number array
     /// (Turso's runtime reconstruction of SQLite's `aOverflow`), and, for blob I/O,
@@ -1352,6 +1370,8 @@ impl BTreeCursor {
             move_to_state: MoveToState::Start,
             skip_advance: false,
             reusable_cell_payload: crate::alloc::vec![],
+            searched_in_vain: false,
+            inserts_absent: false,
             blob_cache: BlobCellCache::default(),
             blob_pinned_rowid: None,
             blob_expired: false,
@@ -3299,7 +3319,7 @@ impl BTreeCursor {
 
                     // if the cell index is less than the total cells, check: if its an existing
                     // rowid, we are going to update / overwrite the cell
-                    if cell_idx < page.get_contents().cell_count() {
+                    if !self.inserts_absent && cell_idx < page.get_contents().cell_count() {
                         let cell = page.get_contents().cell_get(cell_idx, usable_space)?;
                         match cell {
                             BTreeCell::TableLeafCell(tbl_leaf) => {
@@ -3572,6 +3592,17 @@ impl BTreeCursor {
             .and_then(|cell| cmp_index_payloads(key, cell, key_info))
             .is_none_or(|ord| ord == Ordering::Equal);
         sorted && at_key
+    }
+
+    /// Whether every page above the current one was left by its rightmost pointer.
+    fn is_on_last_leaf(&self) -> bool {
+        (0..self.stack.current()).all(|level| {
+            self.stack
+                .get_page_contents_at_level(level)
+                .is_some_and(|contents| {
+                    self.stack.node_states[level].cell_idx == contents.cell_count() as i32 + 1
+                })
+        })
     }
 
     /// Balance a leaf page.
@@ -7175,7 +7206,9 @@ impl CursorTrait for BTreeCursor {
         // because it might have been set to false by an unmatched left-join row during the previous iteration
         // on the outer loop.
         self.set_null_flag(false);
+        self.searched_in_vain = false;
         let seek_result = return_if_io!(self.do_seek(key, op));
+        self.searched_in_vain = matches!(seek_result, SeekResult::NotFound);
         self.invalidate_record();
         // Reset seek state
         self.seek_state = CursorSeekState::Start;
@@ -7193,7 +7226,9 @@ impl CursorTrait for BTreeCursor {
         // because it might have been set to false by an unmatched left-join row during the previous iteration
         // on the outer loop.
         self.set_null_flag(false);
+        self.searched_in_vain = false;
         let seek_result = return_if_io!(self.do_seek_unpacked(registers, op));
+        self.searched_in_vain = matches!(seek_result, SeekResult::NotFound);
         self.invalidate_record();
         // Reset seek state
         self.seek_state = CursorSeekState::Start;
@@ -7234,6 +7269,7 @@ impl CursorTrait for BTreeCursor {
     fn insert(&mut self, key: &BTreeKey) -> IOResultOr<()> {
         tracing::debug!(valid_state = ?self.valid_state, cursor_state = ?self.state, is_write_in_progress = self.is_write_in_progress());
         self.noted_payload = NotedPayload::NONE;
+        self.searched_in_vain = false;
         // invalidateOverflowCache in sqlite3BtreeInsert and sqlite3BtreeDelete:
         // the write may change the cells under the cursor.
         self.blob_cache.reset();
@@ -7245,6 +7281,62 @@ impl CursorTrait for BTreeCursor {
             self.set_has_record(true);
         }
         Ok(IOResult::Done(()))
+    }
+
+    fn is_at_insert_slot(&self, record: &ImmutableRecordRef<'_>) -> Result<bool> {
+        if !self.searched_in_vain
+            || self.valid_state != CursorValidState::Valid
+            || !matches!(self.state, CursorState::None)
+        {
+            return Ok(false);
+        }
+        let Some(index_info) = self.index_info.as_ref() else {
+            return Ok(false);
+        };
+        let contents = self.stack.top_ref().get_contents();
+        let cell_count = contents.cell_count();
+        let Ok(slot) = usize::try_from(self.stack.current_cell_index()) else {
+            return Ok(false);
+        };
+        // The record belongs to this page when it goes between two of its
+        // cells, or behind the last cell of the last page.
+        if !matches!(contents.page_type()?, PageType::IndexLeaf)
+            || !contents.overflow_cells.is_empty()
+            || slot == 0
+            || slot > cell_count
+            || (slot == cell_count && !self.is_on_last_leaf())
+        {
+            return Ok(false);
+        }
+        let mut key_values = InlineValues::new();
+        record.get_values_inline(&mut key_values)?;
+        // The columns of a table WITHOUT ROWID behind its key don't count for
+        // whether a cell is overwritten.
+        if key_values.len() > index_info.key_info.len() + usize::from(index_info.has_rowid) {
+            return Ok(false);
+        }
+        let comparer = find_compare(key_values.iter().peekable(), index_info);
+        for (idx, side) in [(slot - 1, Ordering::Less), (slot, Ordering::Greater)] {
+            if idx == cell_count {
+                break;
+            }
+            let (payload, _, first_overflow_page) =
+                contents.cell_read_payload_ptr(idx, self.payload_limits)?;
+            if first_overflow_page.is_some()
+                || comparer.compare_payload(payload, &key_values, index_info, Ordering::Equal)?
+                    != side
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn insert_absent(&mut self, key: &BTreeKey) -> IOResultOr<()> {
+        self.inserts_absent = true;
+        let result = self.insert(key);
+        self.inserts_absent = false;
+        result
     }
 
     #[cfg_attr(debug_assertions, instrument(skip(self), level = Level::DEBUG))]
@@ -7262,6 +7354,7 @@ impl CursorTrait for BTreeCursor {
     /// 10. Finish -> Delete operation is done. Return CursorResult(Ok())
     fn delete(&mut self) -> IOResultOr<()> {
         self.noted_payload = NotedPayload::NONE;
+        self.searched_in_vain = false;
         self.blob_cache.reset();
         if let CursorState::None = &self.state {
             // saveAllCursors at the head of sqlite3BtreeDelete (btree.c:9841). The
@@ -7936,6 +8029,7 @@ impl CursorTrait for BTreeCursor {
         self.has_record = false;
         self.noted_payload = NotedPayload::NONE;
         self.move_to_right_state.1 = None;
+        self.searched_in_vain = false;
         self.invalidate_count_cache();
         self.blob_cache.reset();
     }
@@ -7992,6 +8086,7 @@ impl CursorTrait for BTreeCursor {
         // count. Positional state is preserved separately via save_context.
         // Idempotent, so safe across IO re-entry into this function.
         self.move_to_right_state.1 = None;
+        self.searched_in_vain = false;
         self.invalidate_count_cache();
         if self.valid_state != CursorValidState::Valid || !(self.has_record() || self.skip_advance)
         {

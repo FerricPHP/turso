@@ -1,0 +1,46 @@
+@database :memory:
+
+# An insert into a unique index goes where the uniqueness check left the cursor.
+
+test unique-index-insert-in-mixed-order {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT UNIQUE, b INTEGER, UNIQUE (b, a));
+    WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 2999)
+        INSERT INTO t (a, b) SELECT printf('%05d', i * 7919 % 3000), i % 7 FROM n;
+    INSERT OR IGNORE INTO t (a, b) VALUES ('00000', 1), ('00000x', 1), ('zz', 1), ('02999', 8);
+    SELECT count(*), min(a), max(a), sum(b) FROM t;
+    SELECT count(*) FROM (SELECT a FROM t ORDER BY a);
+    PRAGMA integrity_check;
+}
+expect {
+    3002|00000|zz|8996
+    3002
+    ok
+}
+
+test unique-index-replace-with-two-indexes {
+    CREATE TABLE r (a INTEGER UNIQUE, b TEXT UNIQUE);
+    WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 2999)
+        INSERT OR REPLACE INTO r SELECT i * 37 % 1000, printf('%04d', i * 91 % 700) FROM n;
+    SELECT count(*), sum(a), min(b), max(b) FROM r;
+    PRAGMA integrity_check;
+}
+expect {
+    100|51150|0000|0693
+    ok
+}
+
+test unique-index-insert-with-trigger-on-the-same-table {
+    CREATE TABLE g (a TEXT UNIQUE, n INTEGER);
+    CREATE TRIGGER g1 BEFORE INSERT ON g WHEN new.n > 0 BEGIN
+        INSERT OR IGNORE INTO g VALUES (new.a || 'x', 0);
+        INSERT OR IGNORE INTO g VALUES ('0' || new.a, 0);
+    END;
+    WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 499)
+        INSERT INTO g SELECT printf('%03d', i * 91 % 500), 1 FROM n;
+    SELECT count(*), sum(n), min(a), max(a) FROM g;
+    PRAGMA integrity_check;
+}
+expect {
+    1500|500|000|499x
+    ok
+}
