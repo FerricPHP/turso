@@ -16,7 +16,7 @@ use crate::{
         insn::{CmpInsFlags, ConstraintInfo, HaltAction, Insn},
         BranchOffset,
     },
-    Connection, Result,
+    Result,
 };
 
 /// The registers with the key of a row.
@@ -47,6 +47,26 @@ impl RowKey {
             });
         }
         Self::PrimaryKey { start_reg, count }
+    }
+
+    /// The key of a row of `table` in the registers from `start_reg`.
+    pub fn in_registers(table: &BTreeTable, start_reg: usize) -> Self {
+        if table.has_rowid {
+            Self::Rowid(start_reg)
+        } else {
+            Self::PrimaryKey {
+                start_reg,
+                count: table.stored_key_columns().count(),
+            }
+        }
+    }
+
+    /// The first register of the key.
+    pub fn start_reg(self) -> usize {
+        match self {
+            Self::Rowid(reg) => reg,
+            Self::PrimaryKey { start_reg, .. } => start_reg,
+        }
     }
 
     /// New registers for the key of another row of the same table.
@@ -241,26 +261,16 @@ pub(crate) fn emit_primary_key_halt(
 /// that finds the row by its rowid.
 pub(crate) fn check_without_rowid_write(
     resolver: &Resolver,
-    connection: &Connection,
     namespace: NamespaceRef,
     table: &BTreeTable,
 ) -> Result<()> {
-    let table_name = table.name.as_str();
-    let (has_fks, has_views) = resolver.with_schema(namespace.database_id, |s| {
-        (
-            s.has_child_fks(namespace.id, table_name)
-                || s.any_resolved_fks_referencing(namespace.id, table_name),
-            !s.get_dependent_materialized_views(namespace.id, table_name)
-                .is_empty(),
-        )
-    });
-    if has_fks && connection.foreign_keys_enabled() {
-        crate::bail_parse_error!("foreign keys on WITHOUT ROWID tables are not supported");
-    }
     if connection.get_capture_data_changes_info().is_some() {
         crate::bail_parse_error!("CDC on WITHOUT ROWID tables is not supported");
     }
-    if has_views {
+    if resolver.with_schema(namespace.database_id, |s| {
+        !s.get_dependent_materialized_views(namespace.id, table.name.as_str())
+            .is_empty()
+    }) {
         crate::bail_parse_error!("materialized views on WITHOUT ROWID tables are not supported");
     }
     Ok(())

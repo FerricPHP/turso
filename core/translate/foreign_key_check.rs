@@ -6,7 +6,7 @@ use crate::schema::{
 use crate::translate::emitter::{emit_columns_and_dependencies, Resolver};
 use crate::translate::fkeys::{
     build_index_affinity_string, emit_child_key_in_parent_form, emit_child_value_in_parent_form,
-    open_read_index, open_read_table,
+    emit_rowid_or_null, open_read_index, open_read_table,
 };
 use crate::vdbe::{
     builder::{DmlColumnContext, ProgramBuilder},
@@ -176,10 +176,7 @@ pub(super) fn emit_check_of_child(
     });
     program.preassign_label_to_next_insn(loop_start);
 
-    program.emit_insn(Insn::RowId {
-        cursor_id: child_cursor_id,
-        dest: rowid_reg,
-    });
+    emit_rowid_or_null(program, table, child_cursor_id, rowid_reg);
     let key_columns = items.iter().flat_map(|item| item.child_pos.iter().copied());
     let columns = emit_columns_and_dependencies(
         program,

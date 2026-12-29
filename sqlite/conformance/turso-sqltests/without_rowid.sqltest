@@ -84,29 +84,40 @@ expect {
     m|3
 }
 
-test without-rowid-foreign-keys-rejected {
+test without-rowid-foreign-key-of-child {
     PRAGMA foreign_keys = ON;
     CREATE TABLE parent(id INTEGER PRIMARY KEY);
     INSERT INTO parent VALUES (1);
     CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id)) WITHOUT ROWID;
     INSERT INTO child VALUES (10, 1);
+    INSERT INTO child VALUES (11, 2);
 }
 expect error {
-    foreign keys on WITHOUT ROWID tables are not supported
+    FOREIGN KEY constraint failed
 }
 
-# GIVEN a WITHOUT ROWID table with rows that a foreign key references
-# WHEN DROP TABLE runs with foreign keys on and would have to delete the rows
-# THEN it fails, because DELETE does not support WITHOUT ROWID tables
-test without-rowid-drop-referenced-table-with-rows-rejected {
+test without-rowid-drop-referenced-table-with-rows {
     CREATE TABLE parent(id INTEGER PRIMARY KEY, v TEXT) WITHOUT ROWID;
     CREATE TABLE child(parent_id REFERENCES parent(id));
     INSERT INTO parent VALUES (1, 'a');
     PRAGMA foreign_keys = ON;
     DROP TABLE parent;
+    SELECT name FROM sqlite_schema;
+}
+expect {
+    child
+}
+
+test without-rowid-drop-referenced-table-in-use-rejected {
+    CREATE TABLE parent(id INTEGER PRIMARY KEY, v TEXT) WITHOUT ROWID;
+    CREATE TABLE child(parent_id REFERENCES parent(id));
+    INSERT INTO parent VALUES (1, 'a');
+    INSERT INTO child VALUES (1);
+    PRAGMA foreign_keys = ON;
+    DROP TABLE parent;
 }
 expect error {
-    foreign keys on WITHOUT ROWID tables are not supported
+    FOREIGN KEY constraint failed
 }
 
 test without-rowid-add-column-check-reads-columns-in-declared-order {
