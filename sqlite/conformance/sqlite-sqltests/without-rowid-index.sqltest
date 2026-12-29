@@ -206,6 +206,52 @@ expect {
     1|0|0|SEARCH t USING PRIMARY KEY (a=?)
 }
 
+# Which index a scan reads decides the order of the rows. The index of a UNIQUE
+# constraint covers only its own columns, and of two that hold every column the
+# one that is first in SQLite's list is read.
+test without-rowid-index-scan-order {
+    CREATE TABLE u(a INT PRIMARY KEY, b UNIQUE, c) WITHOUT ROWID;
+    CREATE TABLE v(a INTEGER PRIMARY KEY, b, c, UNIQUE(b, c)) WITHOUT ROWID;
+    CREATE TABLE w(a INT PRIMARY KEY, b, c, UNIQUE(b, c)) WITHOUT ROWID;
+    CREATE TABLE x(a INT PRIMARY KEY, b, c) WITHOUT ROWID;
+    CREATE INDEX xb ON x(b, c);
+    INSERT INTO u VALUES (1, 'z', 1), (2, 'y', 2);
+    INSERT INTO v SELECT * FROM u;
+    INSERT INTO w SELECT * FROM u;
+    INSERT INTO x SELECT * FROM u;
+    SELECT 'u', a, b FROM u;
+    SELECT 'u', b FROM u;
+    SELECT 'v', b FROM v;
+    SELECT 'v', a FROM v;
+    SELECT 'v', b FROM v INDEXED BY sqlite_autoindex_v_1;
+    SELECT 'v', b FROM v ORDER BY b;
+    SELECT 'w', b FROM w;
+    SELECT 'w', a FROM w;
+    SELECT 'x', a FROM x;
+    SELECT 'u', a FROM u WHERE b = 'z';
+}
+expect {
+    u|1|z
+    u|2|y
+    u|y
+    u|z
+    v|z
+    v|y
+    v|1
+    v|2
+    v|y
+    v|z
+    v|y
+    v|z
+    w|y
+    w|z
+    w|1
+    w|2
+    x|2
+    x|1
+    u|1
+}
+
 # SQLite counts the index of the PRIMARY KEY among the automatic indexes, though
 # sqlite_schema has no row for it: the table is that index. It takes the root page
 # of an automatic index by the name, so a wrong number damages the file for it.

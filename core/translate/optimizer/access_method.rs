@@ -509,6 +509,22 @@ impl AccessMethodSearch<'_, '_> {
             if index_info.is_none() && !is_index_ordered {
                 continue;
             }
+            // An index with every column of a WITHOUT ROWID table is as wide as
+            // the table. SQLite then scans the one it has first in its list, where
+            // it also checks them on a write.
+            if has_rowid_candidate
+                && !is_index_ordered
+                && usable_constraint_refs.is_empty()
+                && candidate.index.as_ref().is_some_and(|index| {
+                    rhs_table.btree().is_some_and(|table| {
+                        !table.has_rowid
+                            && index.entry_columns_len() == table.columns().len()
+                            && table.checks_primary_key_before(index)
+                    })
+                })
+            {
+                continue;
+            }
 
             let analyze_ctx = AnalyzeCtx {
                 rhs_table,
