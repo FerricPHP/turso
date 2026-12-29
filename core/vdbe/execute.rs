@@ -14555,11 +14555,14 @@ pub(super) fn op_close(
             .closed_cursors
             .push((cursor, context));
     }
-    let cursors = &mut state.cursors;
-    cursors
+    let cursor = state
+        .cursors
         .get_mut(*cursor_id)
         .expect("cursor_id should be valid")
         .take();
+    if let Some(cursor) = cursor {
+        cursor.recycle();
+    }
     state.cursor_databases[*cursor_id] = None;
     if let Some(deferred_seek) = state.deferred_seeks.get_mut(*cursor_id) {
         deferred_seek.take();

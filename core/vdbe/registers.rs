@@ -90,7 +90,10 @@ impl Registers {
         I: SliceIndex<[Register], Output = [Register]>,
     {
         for register in &mut self.values[range] {
-            register.set_null();
+            // Most registers hold a NULL or a number at the end of a program.
+            if !matches!(register, Register::Value(Value::Null)) {
+                register.set_null();
+            }
         }
     }
 
