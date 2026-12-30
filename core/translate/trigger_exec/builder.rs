@@ -96,12 +96,13 @@ impl<'a> TriggerBodyBuilder<'a> {
         // each dialect. PostgreSQL finds such a table by the search path when
         // the trigger runs: a trigger on s.t whose function writes `log`
         // writes public.log with the default search path. A method of the
-        // Dialect trait will decide this. Also, `namespace` is the database
-        // of the table and not of the trigger, so a TEMP trigger on a table
-        // of an attached database qualifies its targets with that database,
-        // where SQLite finds them in temp, then main, then the attached
-        // databases.
-        let database = if namespace == NamespaceRef::root_of(crate::MAIN_DB_ID)
+        // Dialect trait will decide this.
+        //
+        // `namespace` is the database of the table and not of the trigger. A
+        // TEMP trigger on a table of an attached database finds its targets
+        // in temp, then main, then the attached databases, as in SQLite.
+        let database = if trigger.temporary
+            || namespace == NamespaceRef::root_of(crate::MAIN_DB_ID)
             || namespace == NamespaceRef::root_of(crate::TEMP_DB_ID)
         {
             None
