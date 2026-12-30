@@ -211,6 +211,7 @@ pub mod builtin;
 pub mod ident;
 mod indexes;
 pub(crate) mod load;
+pub(crate) mod store;
 pub mod type_key;
 pub mod type_registry;
 pub mod view;
@@ -1060,6 +1061,8 @@ pub struct MakeFromBtreeState {
     sequence_cursor: Option<BTreeCursor>,
     /// CREATE TYPE statements read from the types table.
     type_sqls: Vec<String>,
+    /// The rows, if they are to be kept with the schema.
+    pub(crate) rows: Option<store::SchemaRowsRead>,
 }
 
 impl Default for MakeFromBtreeState {
@@ -1078,6 +1081,7 @@ impl MakeFromBtreeState {
             sequence_sources: vec![],
             sequence_cursor: None,
             type_sqls: vec![],
+            rows: None,
         }
     }
 
@@ -3568,6 +3572,9 @@ impl Schema {
                         _ => None,
                     };
                     let sql = sql_textref.map(|s| s.as_str());
+                    if let Some(rows) = &mut state.rows {
+                        rows.add(&ty, &name, root_page, row.get_payload());
+                    }
 
                     let unbuilt = state
                         .unbuilt

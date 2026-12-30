@@ -25,6 +25,8 @@ use turso_core::PageCodecHeaderInfo;
 use turso_core::PageCodecId;
 use turso_core::PageLocation;
 use turso_core::PlatformIO;
+use turso_core::PreparedProgram;
+use turso_core::SchemaStore;
 use turso_core::IO;
 use turso_sqlite::SqliteDialect;
 
@@ -2451,5 +2453,90 @@ fn databases_opened_at_once_each_see_their_own_table_info() {
         .collect();
     for thread in threads {
         thread.join().unwrap();
+    }
+}
+
+/// A [SchemaStore] gives the next open of a database the schema of the one before,
+/// the same object, when the version and all rows of sqlite_schema are the same.
+/// A program that ran with that schema runs on the new connection.
+#[test]
+fn a_schema_store_gives_the_schema_of_the_same_rows_only() {
+    let ios: [Arc<dyn IO>; 2] = [
+        Arc::new(turso_core::MemoryIO::new()),
+        Arc::new(turso_core::MemoryYieldIO::new()),
+    ];
+    for io in ios {
+        let store = Arc::new(SchemaStore::default());
+        let open = |name: &str| -> Arc<Connection> {
+            let options = OpenOptions::new(Arc::new(SqliteDialect)).schema_store(store.clone());
+            let db = Database::open(io.clone(), name, options).unwrap();
+            db.connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap()
+        };
+        let run = |name: &str, sqls: &[&str]| {
+            let conn = open(name);
+            for sql in sqls {
+                conn.execute(sql).unwrap();
+            }
+            conn.close().unwrap();
+        };
+        // Whether an open takes the schema that is in the store. It leaves its own.
+        let known = |name: &str| {
+            let before = store.schema();
+            let schema = open(name).current_schema();
+            let same = |stored: &Arc<_>| Arc::ptr_eq(stored, &schema);
+            assert!(store.schema().as_ref().is_none_or(same));
+            before.as_ref().is_some_and(same)
+        };
+        let (t, i) = ("CREATE TABLE t(a UNIQUE, b)", "CREATE INDEX i ON t(b)");
+        run("one.db", &[t, i, "INSERT INTO t VALUES (1, 2)"]);
+        run("other.db", &[t, "CREATE INDEX j ON t(b)"]);
+        run("later.db", &[t, i, "CREATE TABLE u(a)", "DROP TABLE u"]);
+        run("more.db", &[t, i, "CREATE TABLE u(a)", "CREATE TABLE w(a)"]);
+        let version = |name| open(name).current_schema().schema_version;
+        assert_eq!(version("one.db"), version("other.db"));
+        assert_eq!(version("later.db"), version("more.db"));
+        // Each has something of the one before: the version, the rows, the
+        // version and all of its rows, the version and no other rows.
+        for name in [
+            "one.db", "other.db", "one.db", "later.db", "more.db", "later.db", "one.db",
+        ] {
+            assert!(!known(name), "{name}");
+            assert!(known(name), "{name}");
+        }
+
+        let conn = open("one.db");
+        let sql = "SELECT b FROM t WHERE a = 1";
+        let mut program = conn.prepare(sql).unwrap().get_program().prepared().clone();
+        conn.close().unwrap();
+        drop(conn);
+        let conn = open("one.db");
+        assert!(!program.is_compatible_with(&conn));
+        assert!(PreparedProgram::move_to(&mut program, &conn));
+        assert!(program.is_compatible_with(&conn));
+        // One that reads a virtual table has it from its connection.
+        let sql = "SELECT name FROM pragma_table_info('t')";
+        let mut other = conn.prepare(sql).unwrap().get_program().prepared().clone();
+        assert!(!PreparedProgram::move_to(&mut other, &conn));
+        let program = turso_core::Program::from_prepared(program);
+        let (pager, mode) = (conn.get_pager(), turso_core::QueryMode::Normal);
+        let mut stmt =
+            turso_core::Statement::new(program, conn.clone(), pager, mode, sql.len()).unwrap();
+        let rows = stmt.run_collect_rows().unwrap();
+        assert_eq!(rows, [[turso_core::Value::from_i64(2)]]);
+
+        // A schema that is made of more than its rows is not left.
+        for sql in [
+            "CREATE VIEW v AS SELECT a FROM t",
+            "CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM t; END",
+            "ANALYZE",
+        ] {
+            let name = format!("{}.db", sql.len());
+            run(&name, &[t]);
+            assert!(!known(&name) && known(&name));
+            run(&name, &["INSERT INTO t VALUES (1, 2)", sql]);
+            assert!(!known(&name), "{sql}");
+            assert!(store.schema().is_none(), "{sql}");
+        }
     }
 }

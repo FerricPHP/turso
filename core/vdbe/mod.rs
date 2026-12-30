@@ -2621,6 +2621,36 @@ impl PreparedProgram {
         self.prepare_context.matches_connection(connection)
     }
 
+    /// Makes `program` one of `connection`, so that what one connection compiled
+    /// runs on a later one. The caller knows that both have the same schema, the
+    /// very object ([`crate::SchemaStore`]), and the same settings, functions and
+    /// collations. False if a statement still has the program, or if it holds
+    /// more than what is stored in its database: virtual tables, index methods,
+    /// materialized views, collations or subprograms.
+    pub fn move_to(program: &mut Arc<Self>, connection: &Connection) -> bool {
+        let Some(program) = Arc::get_mut(program) else {
+            return false;
+        };
+        let plain = |(_, cursor): &(_, CursorType)| {
+            matches!(
+                cursor,
+                CursorType::BTreeTable(_)
+                    | CursorType::BTreeIndex(_)
+                    | CursorType::Pseudo(_)
+                    | CursorType::Sorter
+            )
+        };
+        let moves = program.cursor_ref.iter().all(plain)
+            && program.custom_collations.is_empty()
+            && !program.is_subprogram
+            && !program.has_materialized_views
+            && !(program.insns.iter()).any(|insn| matches!(insn, Insn::Program { .. }));
+        if moves {
+            program.prepare_context = PrepareContext::from_connection(connection);
+        }
+        moves
+    }
+
     #[inline]
     pub const fn is_readonly(&self) -> bool {
         self.readonly
