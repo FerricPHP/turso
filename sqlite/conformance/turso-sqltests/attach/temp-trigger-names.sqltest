@@ -1,0 +1,16 @@
+@database :memory:
+
+# A name without a schema in a TEMP trigger is looked for in temp, main and
+# the attached databases, also when the trigger is on a table of one of those.
+
+test temp-trigger-on-an-attached-table-writes-to-main {
+    ATTACH ':memory:' AS b;
+    CREATE TABLE main.log(x);
+    CREATE TABLE b.w(a);
+    CREATE TEMP TRIGGER ti AFTER INSERT ON b.w BEGIN INSERT INTO log VALUES (new.a); END;
+    INSERT INTO b.w VALUES (5);
+    SELECT x FROM main.log;
+}
+expect {
+    5
+}
