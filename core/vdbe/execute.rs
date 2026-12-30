@@ -20245,7 +20245,7 @@ mod tests {
 
     /// A program with no instructions that was not prepared on any connection.
     fn empty_program() -> Program {
-        let builder = ProgramBuilder::new(
+        let mut builder = ProgramBuilder::new(
             QueryMode::Normal,
             crate::schema::ident::SqliteIdentRules::get(),
             None,

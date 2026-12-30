@@ -2801,8 +2801,10 @@ impl ProgramBuilder {
         });
     }
 
+    /// Makes the program out of the builder's parts. The builder stays where it
+    /// is, and is of no use after that: it is some KiB, too much to move.
     pub(super) fn build_prepared_program(
-        mut self,
+        &mut self,
         prepare_context: PrepareContext,
         custom_collations: Vec<Arc<crate::function::ExternalCollation>>,
         change_cnt_on: bool,
@@ -2879,10 +2881,10 @@ impl ProgramBuilder {
 
         let prepared = PreparedProgram {
             max_registers: self.next_free_register,
-            insns: self.insns,
-            cursor_ref: self.cursor_ref,
-            explain: self.explain,
-            parameters: self.parameters,
+            insns: std::mem::take(&mut self.insns),
+            cursor_ref: std::mem::take(&mut self.cursor_ref),
+            explain: std::mem::take(&mut self.explain),
+            parameters: std::mem::take(&mut self.parameters),
             change_cnt_on,
             readonly: self.flags.readonly(),
             reads_database_file: self.flags.reads_database_file(),
@@ -2892,10 +2894,10 @@ impl ProgramBuilder {
             table_references: if self.result_columns.is_empty() {
                 TableReferences::new_empty()
             } else {
-                self.table_references
+                std::mem::take(&mut self.table_references)
             },
-            result_columns: self.result_columns,
-            result_column_types: self.result_column_types,
+            result_columns: std::mem::take(&mut self.result_columns),
+            result_column_types: std::mem::take(&mut self.result_column_types),
             sql: sql.to_string(),
             refreshes_analyze_stats: sql
                 .trim_start()
@@ -2913,8 +2915,8 @@ impl ProgramBuilder {
             has_materialized_views: self.has_materialized_views,
             prepare_context,
             custom_collations,
-            write_databases: self.write_databases,
-            read_databases: self.read_databases,
+            write_databases: std::mem::take(&mut self.write_databases),
+            read_databases: std::mem::take(&mut self.read_databases),
             destroys_btree,
             statement_times_at_compile: self.statement_times_at_compile,
         };
@@ -2923,7 +2925,7 @@ impl ProgramBuilder {
 
     #[turso_macros::trace_stack]
     pub fn build(
-        self,
+        &mut self,
         connection: &Connection,
         change_cnt_on: bool,
         sql: &str,

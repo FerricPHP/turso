@@ -59,7 +59,7 @@ mod values;
 pub(crate) mod view;
 mod window;
 
-use crate::alloc::{DynBox, StatementAllocationSite, TursoBoxExt};
+use crate::alloc::{DynBox, StatementAllocationSite};
 use crate::ast;
 use crate::namespace::NamespaceRef;
 use crate::schema::Schema;
@@ -527,20 +527,15 @@ pub(crate) fn new_program_builder(
     Ok(DynBox::try_new_in(builder, alloc)?)
 }
 
-/// Builds the program of a builder in memory from the statement allocator.
-/// [ProgramBuilder::build] takes the builder as a value, so the builder leaves
-/// its box here. This function is not inlined, so that the builder is in the
-/// stack frame of this function, and not in the frame of its caller. The
-/// compilation of nested triggers recurses one time for each level, so the
-/// builder must not be in the frame of the code that recurses.
-#[inline(never)]
+/// Builds the program of a builder in memory from the statement allocator, and
+/// frees the builder.
 pub(crate) fn build_program(
-    builder: DynBox<ProgramBuilder>,
+    mut builder: DynBox<ProgramBuilder>,
     connection: &Arc<Connection>,
     change_cnt_on: bool,
     input: &str,
 ) -> Result<Program> {
-    TursoBoxExt::into_inner(builder).build(connection, change_cnt_on, input)
+    builder.build(connection, change_cnt_on, input)
 }
 
 // TODO: for now leaving the return value as a Program. But ideally to support nested parsing of arbitraty
