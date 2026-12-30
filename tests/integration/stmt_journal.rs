@@ -131,6 +131,44 @@ fn insert_autoincrement_notnull(tmp_db: TempDatabase) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The expressions of an index and the WHERE clause of a partial one are
+/// evaluated after the foreign key counter and the entries of earlier indexes
+/// were written. An error in them leaves the transaction as it was.
+#[turso_macros::test]
+fn insert_with_an_error_in_an_index_expression(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = 1")?;
+    conn.execute("CREATE TABLE p (k INTEGER PRIMARY KEY)")?;
+    for (n, (auto, index)) in [
+        ("", "(json(a))"),
+        ("AUTOINCREMENT", "(json(a))"),
+        ("", "(b) WHERE json(a) IS NOT NULL"),
+        ("AUTOINCREMENT", "(b) WHERE json(a) IS NOT NULL"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        conn.execute(format!(
+            "CREATE TABLE t{n} (id INTEGER PRIMARY KEY {auto}, a, b,
+               r REFERENCES p DEFERRABLE INITIALLY DEFERRED)"
+        ))?;
+        conn.execute(format!("CREATE INDEX before{n} ON t{n} (b)"))?;
+        conn.execute(format!("CREATE INDEX i{n} ON t{n} {index}"))?;
+        conn.execute(format!("CREATE INDEX after{n} ON t{n} (b, a)"))?;
+        let insert =
+            |a: &str, r: &str| format!("INSERT INTO t{n} (a, b, r) VALUES ('{a}', 1, {r})");
+        assert!(needs_stmt_journal(&conn, &insert("1", "NULL")));
+        conn.execute("BEGIN")?;
+        conn.execute(insert("1", "NULL"))?;
+        assert!(conn.execute(insert("[", "77")).is_err());
+        conn.execute("COMMIT")?;
+        let rows = query_rows(&conn, &format!("SELECT a, b, r FROM t{n}"));
+        assert_eq!(rows, ["1|1|"], "{auto} {index}");
+    }
+    assert_eq!(query_rows(&conn, "PRAGMA integrity_check"), ["ok"]);
+    Ok(())
+}
+
 /// INSERT with SELECT as source is multi-row.
 #[turso_macros::test(init_sql = "CREATE TABLE t (a NOT NULL);")]
 fn insert_select_source(tmp_db: TempDatabase) -> anyhow::Result<()> {
