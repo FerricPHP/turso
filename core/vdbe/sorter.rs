@@ -166,7 +166,8 @@ pub struct Sorter {
     /// The heap of records consumed from the chunks and their corresponding chunk index.
     /// It holds one record for each chunk, so it moves the records by value: a box for each
     /// record would be one more allocation for each row of the merge.
-    chunk_heap: BinaryHeap<(Reverse<BoxedSortableRecord>, usize)>,
+    /// Of equal records the one from the earlier chunk comes first: it was inserted first.
+    chunk_heap: BinaryHeap<Reverse<(BoxedSortableRecord, usize)>>,
     /// The maximum size of the in-memory buffer in bytes before the records are flushed to a chunk file.
     max_buffer_size: usize,
     /// The current size of the in-memory buffer in bytes.
@@ -394,8 +395,8 @@ impl Sorter {
                 .last()
                 .is_none_or(|next| not_after(unsafe { next.as_ref() }.payload()))
         } else {
-            self.chunk_heap.iter().all(|(head, _)| {
-                head.0.deserialization_error.is_some() || not_after(head.0.record.get_payload())
+            self.chunk_heap.iter().all(|Reverse((head, _))| {
+                head.deserialization_error.is_some() || not_after(head.record.get_payload())
             })
         }
     }
@@ -529,7 +530,7 @@ impl Sorter {
         }
 
         // No pending IO - safe to pop from heap
-        let Some((Reverse(head), chunk_idx)) = self.chunk_heap.pop() else {
+        let Some(Reverse((head, chunk_idx))) = self.chunk_heap.pop() else {
             // Heap empty and no pending IO - sorter exhausted
             self.current = None;
             return Ok(IOResult::Done(()));
@@ -586,14 +587,14 @@ impl Sorter {
                         record
                     }
                 };
-                self.chunk_heap.try_push((
-                    Reverse(BoxedSortableRecord::new(
+                self.chunk_heap.try_push(Reverse((
+                    BoxedSortableRecord::new(
                         record,
                         self.key_len,
                         self.keys.clone(),
-                    )?),
+                    )?,
                     chunk_idx,
-                ))?;
+                )))?;
                 self.check_heap_comparisons()?;
                 Ok(None)
             }
@@ -1869,6 +1870,39 @@ mod tests {
             io.block(|| sorter.next()).unwrap();
         }
         assert_eq!(idx, n);
+    }
+
+    /// SQLite returns them so, with chunks on disk as without.
+    #[test]
+    fn rows_with_equal_keys_keep_their_order() {
+        let io = Arc::new(PlatformIO::new().unwrap());
+        for memory in [200, 1 << 20] {
+            let mut sorter = Sorter::new(
+                &[SortOrder::Asc],
+                try_vec![CollationSeq::BINARY].unwrap(),
+                try_vec![None].unwrap(),
+                memory,
+                64,
+                io.clone(),
+                crate::TempStore::Default,
+            )
+            .unwrap();
+            for row in 0..500 {
+                let values = [Value::from_i64(row % 3), Value::from_i64(row)];
+                let record = ImmutableRecord::from_values(&values, 2).unwrap();
+                io.block(|| sorter.insert(&record)).unwrap();
+            }
+            io.block(|| sorter.sort()).unwrap();
+            assert_eq!(sorter.chunks.is_empty(), memory > 200);
+            let mut last = (0, -1);
+            for _ in 0..500 {
+                let values = sorter.record().unwrap().get_values().unwrap();
+                let [key, row] = [0, 1].map(|i| values[i].as_int().unwrap());
+                assert!(last < (key, row), "{last:?} before {:?}", (key, row));
+                last = (key, row);
+                io.block(|| sorter.next()).unwrap();
+            }
+        }
     }
 
     #[test]
