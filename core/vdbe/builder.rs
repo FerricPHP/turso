@@ -2994,6 +2994,18 @@ impl ProgramBuilder {
         change_cnt_on: bool,
         sql: &str,
     ) -> crate::Result<PreparedProgram> {
+        self.take_prepared_program(prepare_context, custom_collations, change_cnt_on, sql)
+    }
+
+    /// Makes the program out of the builder's parts. The builder stays where it
+    /// is, and is of no use after that: it is some KiB, too much to move.
+    fn take_prepared_program(
+        &mut self,
+        prepare_context: PrepareContext,
+        custom_collations: Vec<Arc<crate::function::ExternalCollation>>,
+        change_cnt_on: bool,
+        sql: &str,
+    ) -> crate::Result<PreparedProgram> {
         self.resolve_labels()?;
 
         // Fill in the is_index field on Next and Prev, now that we know all cursor types
@@ -3051,17 +3063,17 @@ impl ProgramBuilder {
 
         let prepared = PreparedProgram {
             max_registers: self.next_free_register,
-            insns: self.insns,
-            cursor_ref: self.cursor_ref,
-            explain: self.explain,
-            parameters: self.parameters,
+            insns: std::mem::take(&mut self.insns),
+            cursor_ref: std::mem::take(&mut self.cursor_ref),
+            explain: std::mem::take(&mut self.explain),
+            parameters: std::mem::take(&mut self.parameters),
             change_cnt_on,
             readonly: self.flags.readonly(),
             reads_database_file: self.flags.reads_database_file(),
-            result_columns: self.result_columns,
-            result_column_types: self.result_column_types,
-            result_array_decode: self.result_array_decode,
-            table_references: self.table_references,
+            result_columns: std::mem::take(&mut self.result_columns),
+            result_column_types: std::mem::take(&mut self.result_column_types),
+            result_array_decode: std::mem::take(&mut self.result_array_decode),
+            table_references: std::mem::take(&mut self.table_references),
             sql: sql.to_string(),
             refreshes_analyze_stats: sql
                 .trim_start()
@@ -3080,8 +3092,8 @@ impl ProgramBuilder {
             resolve_type: self.resolve_type,
             prepare_context,
             custom_collations,
-            write_databases: self.write_databases,
-            read_databases: self.read_databases,
+            write_databases: std::mem::take(&mut self.write_databases),
+            read_databases: std::mem::take(&mut self.read_databases),
             destroys_btree,
         };
         Ok(prepared)
@@ -3089,13 +3101,13 @@ impl ProgramBuilder {
 
     #[turso_macros::trace_stack]
     pub fn build(
-        self,
+        &mut self,
         connection: &Connection,
         change_cnt_on: bool,
         sql: &str,
     ) -> crate::Result<Program> {
         let prepare_context = PrepareContext::from_connection(connection);
-        let prepared = self.build_prepared_program(
+        let prepared = self.take_prepared_program(
             prepare_context,
             connection.custom_collations(),
             change_cnt_on,
