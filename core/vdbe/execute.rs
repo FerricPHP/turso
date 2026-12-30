@@ -6712,6 +6712,7 @@ pub fn op_seek_rowid(
                 let rowid = match state.registers[*src_reg].get_value() {
                     Value::Numeric(Numeric::Integer(rowid)) => Some(*rowid),
                     Value::Null => None,
+                    Value::Text(text) => integer_of_text(text.as_str()),
                     // For non-integer values try to apply affinity and convert them to integer.
                     other => {
                         let mut temp_reg = Register::Value(other.clone());
@@ -19408,6 +19409,28 @@ fn apply_affinity_char_slow(target: &mut Register, affinity: Affinity) -> bool {
     }
 
     true
+}
+
+/// The integer that NUMERIC affinity makes of a text, if it makes one.
+fn integer_of_text(text: &str) -> Option<i64> {
+    let text = trim_ascii_whitespace(text);
+    // Hex numbers aren't converted.
+    if text.starts_with("0x") {
+        return None;
+    }
+    let (parse_result, parsed_value) = try_for_float(text.as_bytes());
+    match (parse_result, parsed_value) {
+        (NumericParseResult::NotNumeric | NumericParseResult::ValidPrefixOnly, _) => None,
+        (_, ParsedNumber::Integer(i)) => Some(i),
+        (_, ParsedNumber::Float(f)) => {
+            let mut value = Value::Null;
+            match (try_float_to_integer_affinity(&mut value, f), value) {
+                (true, Value::Numeric(Numeric::Integer(i))) => Some(i),
+                _ => None,
+            }
+        }
+        (_, ParsedNumber::None) => None,
+    }
 }
 
 fn try_float_to_integer_affinity(value: &mut Value, fl: f64) -> bool {

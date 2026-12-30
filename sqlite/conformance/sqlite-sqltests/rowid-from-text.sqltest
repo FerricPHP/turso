@@ -1,0 +1,48 @@
+@database :memory:
+
+# A rowid compared with a text is looked up by the number NUMERIC affinity makes of the text.
+
+test rowid-from-text {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT);
+    INSERT INTO t VALUES (5, 'five'), (-7, 'minus seven'), (9007199254740993, 'large'), (0, 'zero');
+    SELECT ifnull((SELECT a FROM t WHERE id = '5'), 'none');
+    SELECT ifnull((SELECT a FROM t WHERE id = ' 5 '), 'none');
+    SELECT ifnull((SELECT a FROM t WHERE id = '5.0'), 'none');
+    SELECT ifnull((SELECT a FROM t WHERE id = '5.5'), 'none');
+    SELECT ifnull((SELECT a FROM t WHERE id = '5e0'), 'none');
+    SELECT ifnull((SELECT a FROM t WHERE id = '50e-1'), 'none');
+    SELECT ifnull((SELECT a FROM t WHERE id = '0x5'), 'none');
+    SELECT ifnull((SELECT a FROM t WHERE id = '5abc'), 'none');
+    SELECT ifnull((SELECT a FROM t WHERE id = ''), 'none');
+    SELECT ifnull((SELECT a FROM t WHERE id = '+5'), 'none');
+    SELECT ifnull((SELECT a FROM t WHERE id = '-7'), 'none');
+    SELECT ifnull((SELECT a FROM t WHERE id = '9007199254740993'), 'none');
+    SELECT ifnull((SELECT a FROM t WHERE id = '9007199254740993.0'), 'none');
+    SELECT ifnull((SELECT a FROM t WHERE id = '99999999999999999999'), 'none');
+    SELECT ifnull((SELECT a FROM t WHERE id = '-0.0'), 'none');
+    SELECT ifnull((SELECT a FROM t WHERE id = 5.0), 'none');
+    SELECT ifnull((SELECT a FROM t WHERE id = 5.5), 'none');
+    SELECT ifnull((SELECT a FROM t WHERE id = x'35'), 'none');
+    SELECT ifnull((SELECT a FROM t WHERE id = NULL), 'none');
+}
+expect {
+    five
+    five
+    five
+    none
+    five
+    five
+    none
+    none
+    none
+    five
+    minus seven
+    large
+    none
+    none
+    zero
+    five
+    none
+    none
+    none
+}
