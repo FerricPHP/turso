@@ -203,6 +203,7 @@ mod foreign_key_columns;
 pub mod ident;
 mod indexes;
 pub(crate) mod load;
+pub(crate) mod store;
 pub mod view;
 
 pub(crate) use foreign_key_columns::typed_key_column_comparison;
@@ -360,6 +361,8 @@ pub struct MakeFromBtreeState {
     state_sources: Vec<StateTableSource>,
     /// The rows of the state tables read so far.
     state_rows: Vec<crate::dialect::SchemaStateRow>,
+    /// The rows, if they are to be kept with the schema.
+    pub(crate) rows: Option<store::SchemaRowsRead>,
 }
 
 struct StateTableSource {
@@ -385,6 +388,7 @@ impl MakeFromBtreeState {
             part: SchemaRowsPart::All,
             state_sources: vec![],
             state_rows: vec![],
+            rows: None,
         }
     }
 
@@ -2247,6 +2251,9 @@ impl Schema {
                     if !state.part.has(&**dialect, &ty, &name) {
                         state.phase = MakeFromBtreePhase::Advancing;
                         continue;
+                    }
+                    if let Some(rows) = &mut state.rows {
+                        rows.add(&ty, &name, root_page, row.get_payload());
                     }
 
                     let unbuilt = state

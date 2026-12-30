@@ -264,6 +264,7 @@ pub struct OpenOptions {
     page_codec: Option<Arc<dyn PageCodec>>,
     durable_storage: Option<Arc<dyn crate::mvcc::persistent_storage::DurableStorage>>,
     allocators: DatabaseAllocators,
+    schema_store: Option<Arc<schema::store::SchemaStore>>,
     /// SQL dialect the database is opened with. The dialect is fixed at open
     /// time and shared by every user of the registered instance; a registry
     /// hit with a different dialect is an error.
@@ -285,6 +286,7 @@ impl OpenOptions {
             page_codec: None,
             durable_storage: None,
             allocators: DatabaseAllocators::default(),
+            schema_store: None,
             dialect: dialect.clone(),
         };
         dialect.register_native_extensions(options)
@@ -292,6 +294,14 @@ impl OpenOptions {
 
     pub fn storage(mut self, storage: Arc<dyn DatabaseStorage>) -> Self {
         self.storage = Some(storage);
+        self
+    }
+
+    /// Take the schema from `store` if the rows of `sqlite_schema` are those it
+    /// was made of, and else leave the one that is read there. All that open a
+    /// database with one store open it with the same dialect and options.
+    pub fn schema_store(mut self, store: Arc<schema::store::SchemaStore>) -> Self {
+        self.schema_store = Some(store);
         self
     }
 
@@ -404,6 +414,8 @@ pub enum OpenDbAsyncPhase {
     /// as a sub state machine so WAL recovery on open does not block.
     ValidatingHeader,
     ReadingHeader,
+    /// Compares the schema rows with those of [`OpenOptions::schema_store`].
+    ComparingSchema,
     LoadingSchema,
     BootstrapMvStore,
     /// Runs the load steps that `Schema::make_from_btree` does not do:
@@ -678,6 +690,8 @@ pub struct OpenDbAsyncState {
     pager: Option<Arc<Pager>>,
     encryption_key: Option<EncryptionKey>,
     make_from_btree_state: schema::MakeFromBtreeState,
+    /// The comparison of `ComparingSchema`, held across yields.
+    comparison: Option<schema::store::Comparison>,
     /// Schema lock held during LoadingSchema phase to ensure atomicity across IO yields
     schema_guard: Option<sync::ArcMutexGuard<Arc<Schema>>>,
     /// Registry key for insertion (computed once at start)
@@ -717,6 +731,7 @@ impl OpenDbAsyncState {
             conn: None,
             encryption_key: None,
             make_from_btree_state: schema::MakeFromBtreeState::new(),
+            comparison: None,
             schema_guard: None,
             registry_key: None,
             building_db: None,
@@ -753,6 +768,7 @@ impl OpenDbAsyncState {
             pager,
             encryption_key,
             make_from_btree_state,
+            comparison,
             schema_guard,
             // `open_async` registers or removes the entry after this call.
             registry_key: _,
@@ -768,6 +784,7 @@ impl OpenDbAsyncState {
         } = self;
         *schema_guard = None;
         *make_from_btree_state = schema::MakeFromBtreeState::new();
+        *comparison = None;
         *mvcc_convert_stmt = None;
         *mvcc_bootstrap_state = mvcc::database::BootstrapState::default();
         *schema_loader = None;
@@ -1820,6 +1837,12 @@ impl Database {
                         .schema_guard
                         .as_mut()
                         .expect("schema_guard must be acquired in Init phase");
+                    let store = options.schema_store.as_ref();
+                    if let Some(known) = store.and_then(|store| store.known(header_schema_cookie)) {
+                        state.comparison = Some(schema::store::Comparison::new(known));
+                        state.phase = OpenDbAsyncPhase::ComparingSchema;
+                        continue;
+                    }
                     // We logically exclusively own schema via the Opening sentinel in the
                     // registry which prevents concurrent opens of the same path.
                     // At this point we already created a connection which cloned the schema
@@ -1830,6 +1853,32 @@ impl Database {
                     schema.schema_version = header_schema_cookie;
 
                     state.phase = OpenDbAsyncPhase::LoadingSchema;
+                }
+
+                OpenDbAsyncPhase::ComparingSchema => {
+                    let pager = state
+                        .pager
+                        .as_ref()
+                        .expect("pager must be initialized in Init phase");
+                    let guard = state
+                        .schema_guard
+                        .as_mut()
+                        .expect("schema_guard must be acquired in Init phase");
+                    let comparison = state
+                        .comparison
+                        .as_mut()
+                        .expect("comparison must be set in ReadingHeader phase");
+                    let same = return_if_io!(comparison.run(pager));
+                    let schema = &comparison.known.schema;
+                    if same {
+                        **guard = schema.clone();
+                        state.schema_guard = None;
+                        state.phase = OpenDbAsyncPhase::BootstrapMvStore;
+                    } else {
+                        Schema::try_make_mut(guard)?.schema_version = schema.schema_version;
+                        state.phase = OpenDbAsyncPhase::LoadingSchema;
+                    }
+                    state.comparison = None;
                 }
 
                 OpenDbAsyncPhase::LoadingSchema => {
@@ -1855,6 +1904,11 @@ impl Database {
                     let schema = Schema::try_make_mut(guard)?;
 
                     let dialect = conn.dialect();
+                    if options.schema_store.is_some() && state.make_from_btree_state.rows.is_none()
+                    {
+                        state.make_from_btree_state.rows =
+                            Some(schema::store::SchemaRowsRead::new());
+                    }
                     let result = schema.make_from_btree(
                         &mut state.make_from_btree_state,
                         pager,
@@ -1865,6 +1919,10 @@ impl Database {
                     match result {
                         Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
                         Ok(IOResult::Done(())) => {
+                            let rows = state.make_from_btree_state.rows.take();
+                            if let (Some(store), Some(rows)) = (&options.schema_store, rows) {
+                                store.put(Arc::clone(guard), rows);
+                            }
                             // Release the schema lock
                             state.schema_guard = None;
                         }

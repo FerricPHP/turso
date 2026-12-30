@@ -181,6 +181,7 @@ pub use io::{
 pub use namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
 pub use numeric::{double::Double, Numeric};
 pub use schema::load::{LoadQuery, LoadStep, QueryFailure, SchemaLoad};
+pub use schema::store::SchemaStore;
 pub use security::roles::{SessionRole, UsageRole};
 pub use statement::{ColumnOrigin, ColumnTypeInfo, Statement, StatementStatusCounter};
 pub use storage::{
