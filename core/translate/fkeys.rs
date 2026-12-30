@@ -394,10 +394,8 @@ fn emit_skip_own_row(
 #[expect(clippy::too_many_arguments)]
 fn index_scan_match_any<F>(
     program: &mut ProgramBuilder,
-    child_tbl: &BTreeTable,
     index: &Index,
     icur: usize,
-    index: &Index,
     fk_ref: &ResolvedFkRef,
     search: ChildRowsSearch,
     parent_key_start: usize,

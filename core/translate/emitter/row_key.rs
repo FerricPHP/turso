@@ -16,7 +16,7 @@ use crate::{
         insn::{CmpInsFlags, ConstraintInfo, HaltAction, Insn},
         BranchOffset,
     },
-    Result,
+    Connection, Result,
 };
 
 /// The registers with the key of a row.
@@ -261,6 +261,7 @@ pub(crate) fn emit_primary_key_halt(
 /// that finds the row by its rowid.
 pub(crate) fn check_without_rowid_write(
     resolver: &Resolver,
+    connection: &Connection,
     namespace: NamespaceRef,
     table: &BTreeTable,
 ) -> Result<()> {

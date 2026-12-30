@@ -52,7 +52,7 @@ use crate::{
     },
     vdbe::{
         affinity::Affinity,
-        builder::{CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder},
+        builder::{CursorType, DmlColumnContext, ProgramBuilder},
         insn::{
             to_u32, AddConstraintData, ClearBtreeCount, Cookie, DropColumnData, IdxInsertFlags,
             Insn, RegisterOrLiteral, SetColumnData,
@@ -3128,7 +3128,7 @@ fn emit_rewrite_table_rows(
             key_reg: no_rowid,
             record_reg: record,
             flag: crate::vdbe::insn::InsertFlags::new().require_seek(),
-            table_name: table_name.clone(),
+            table_name: table_name.as_str().into(),
         });
         Ok(())
     })?;

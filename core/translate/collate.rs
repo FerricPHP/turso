@@ -5,6 +5,7 @@ use crate::dialect::{DialectOrdering, KeyRequirement};
 use icu_collator::{options::CollatorOptions, Collator, CollatorBorrowed};
 use icu_locale::Locale;
 
+use crate::raw_text;
 use crate::{
     function::ExternalCollation,
     sync::{Arc, LazyLock, RwLock, Weak},
@@ -277,12 +278,22 @@ fn custom_collation(number: u32) -> Arc<ExternalCollation> {
 
 #[inline(always)]
 fn binary_cmp(lhs: &str, rhs: &str) -> Ordering {
-    lhs.cmp(rhs)
+    raw_text::compare(lhs, rhs)
 }
 
 #[inline(always)]
 fn nocase_cmp(lhs: &str, rhs: &str) -> Ordering {
-    for (left, right) in lhs.bytes().zip(rhs.bytes()) {
+    if raw_text::enabled() && !(lhs.is_ascii() && rhs.is_ascii()) {
+        if let Some([lhs, rhs]) = raw_text::decode_both(lhs, rhs) {
+            return nocase_cmp_bytes(&lhs, &rhs);
+        }
+    }
+    nocase_cmp_bytes(lhs.as_bytes(), rhs.as_bytes())
+}
+
+#[inline(always)]
+fn nocase_cmp_bytes(lhs: &[u8], rhs: &[u8]) -> Ordering {
+    for (left, right) in lhs.iter().zip(rhs) {
         let left = left.to_ascii_lowercase();
         let right = right.to_ascii_lowercase();
         if left != right {
@@ -297,7 +308,7 @@ fn nocase_cmp(lhs: &str, rhs: &str) -> Ordering {
 
 #[inline(always)]
 fn rtrim_cmp(lhs: &str, rhs: &str) -> Ordering {
-    lhs.trim_end_matches(' ').cmp(rhs.trim_end_matches(' '))
+    raw_text::compare(lhs.trim_end_matches(' '), rhs.trim_end_matches(' '))
 }
 
 impl std::fmt::Display for TextCollation {

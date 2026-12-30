@@ -99,8 +99,8 @@ fn normalized_first_key(values: &[ValueRef<'_>], key_info: &[KeyInfo]) -> (u64, 
                 // Non-binary collation: constant key, always full comparison.
                 (2u64 << NORM_CLASS_SHIFT, false)
             } else {
-                let bytes = t.value.as_bytes();
-                (normalized_prefix(2, bytes), bytes.len() <= 7)
+                let bytes = crate::raw_text::bytes_of(t.value);
+                (normalized_prefix(2, &bytes), bytes.len() <= 7)
             }
         }
         ValueRef::Blob(b) => (normalized_prefix(3, b), b.len() <= 7),

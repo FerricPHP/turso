@@ -1015,6 +1015,9 @@ pub struct BTreeCursor {
     stack: PageStack,
     /// Reusable immutable record, used to allow better allocation strategy.
     reusable_immutable_record: Option<ImmutableRecord>,
+    /// The record that `record` gave last, if a register holds it in another
+    /// form than the cell: see [crate::raw_text].
+    shown_record: Option<ImmutableRecord>,
     /// Where the payload of the cell under the cursor starts and how big it
     /// is, noted by the rowid read and by a column read of a payload without
     /// overflow, so that the next column read on the same row does not parse
@@ -1434,6 +1437,7 @@ impl BTreeCursor {
                 stack: std::mem::ManuallyDrop::new([const { None }; BTCURSOR_MAX_DEPTH + 1]),
             },
             reusable_immutable_record: None,
+            shown_record: None,
             noted_payload: NotedPayload::NONE,
             index_info,
             count: 0,
@@ -2951,6 +2955,8 @@ impl BTreeCursor {
         if header.header_size != LEAF_PAGE_HEADER_SIZE_BYTES
             || !contents.overflow_cells.is_empty()
             || payload.len() > max_local
+            // The cell holds other bytes than the record: see [crate::raw_text].
+            || crate::raw_text::stored_record(payload).is_some()
         {
             return Ok(false);
         }
@@ -3077,8 +3083,9 @@ impl BTreeCursor {
                                 return_if_io!(self.record());
                                 let cmp = compare_immutable_iter(
                                     record.iter()?,
-                                    self.get_immutable_record()
+                                    self.shown_record
                                         .as_ref()
+                                        .or_else(|| self.get_immutable_record())
                                         .unwrap()
                                         .iter()?,
                                         &self.index_info.as_ref().unwrap().key_info,
@@ -3089,11 +3096,13 @@ impl BTreeCursor {
                                     let CursorState::Write(write_state) = &mut self.state else {
                                         panic!("expected write state");
                                     };
+                                    let stored =
+                                        crate::raw_text::stored_record(record.get_payload());
                                     if Self::overwrite_payload_of_same_size(
                                         &page,
                                         cell_idx,
                                         self.payload_limits,
-                                        record.get_payload(),
+                                        stored.as_deref().unwrap_or(record.get_payload()),
                                     )? {
                                         *write_state = WriteState::Finish;
                                         continue;
@@ -7087,39 +7096,19 @@ impl CursorTrait for BTreeCursor {
         Ok(IOResult::Done(seek_result))
     }
 
-    #[cfg_attr(debug_assertions, instrument(skip(self), level = Level::DEBUG))]
     fn record(&mut self) -> IOResultOr<Option<&ImmutableRecord>> {
-        // Mirrors sqlite3BtreeRestoreCursorPosition called at btree read
-        // entry points (btree.c:5315, etc).
-        if self.needs_restore() {
-            return_if_io!(self.restore_context());
-        }
-        if !self.has_record() {
+        self.shown_record = None;
+        if return_if_io!(self.stored_record()).is_none() {
             return Ok(IOResult::Done(None));
         }
-        let invalidated = self
-            .reusable_immutable_record
-            .as_ref()
-            .is_none_or(|record| record.is_invalidated());
-        if !invalidated {
-            return Ok(IOResult::Done(self.reusable_immutable_record.as_ref()));
-        }
-
-        let page = self.stack.top_ref();
-        let contents = page.get_contents();
-        let cell_idx = self.stack.current_cell_index();
-        let (payload, payload_size, first_overflow_page) =
-            contents.cell_read_payload_ptr(cell_idx as usize, self.payload_limits)?;
-        if let Some(next_page) = first_overflow_page {
-            return_if_io!(self.process_overflow_read(payload, next_page, payload_size))
-        } else {
+        let stored = self.reusable_immutable_record.as_ref();
+        if let Some(payload) = stored.and_then(|r| crate::raw_text::shown_record(r.get_payload())) {
             let record = self
-                .get_immutable_record_or_create()?
-                .expect("record was allocated above");
-            record.invalidate();
-            crate::with_btree_allocation_site!(RecordPayload, record.start_serialization(payload))?;
-        };
-
+                .shown_record
+                .insert(ImmutableRecord::new(payload.len())?);
+            record.start_serialization(&payload)?;
+            return Ok(IOResult::Done(self.shown_record.as_ref()));
+        }
         Ok(IOResult::Done(self.reusable_immutable_record.as_ref()))
     }
 
@@ -7131,7 +7120,7 @@ impl CursorTrait for BTreeCursor {
         if local.len() == payload_size {
             return Ok(IOResult::Done(Some(local)));
         }
-        let record = return_if_io!(self.record());
+        let record = return_if_io!(self.stored_record());
         Ok(IOResult::Done(record.map(ImmutableRecord::get_payload)))
     }
 
@@ -8091,6 +8080,43 @@ impl BTreeCursor {
         self.set_has_record(cell_idx < cell_count);
         self.invalidate_record();
         self.skip_advance = true;
+    }
+
+    /// The record of the cell under the cursor, with the bytes that the cell has.
+    #[cfg_attr(debug_assertions, instrument(skip(self), level = Level::DEBUG))]
+    fn stored_record(&mut self) -> IOResultOr<Option<&ImmutableRecord>> {
+        // Mirrors sqlite3BtreeRestoreCursorPosition called at btree read
+        // entry points (btree.c:5315, etc).
+        if self.needs_restore() {
+            return_if_io!(self.restore_context());
+        }
+        if !self.has_record() {
+            return Ok(IOResult::Done(None));
+        }
+        let invalidated = self
+            .reusable_immutable_record
+            .as_ref()
+            .is_none_or(|record| record.is_invalidated());
+        if !invalidated {
+            return Ok(IOResult::Done(self.reusable_immutable_record.as_ref()));
+        }
+
+        let page = self.stack.top_ref();
+        let contents = page.get_contents();
+        let cell_idx = self.stack.current_cell_index();
+        let (payload, payload_size, first_overflow_page) =
+            contents.cell_read_payload_ptr(cell_idx as usize, self.payload_limits)?;
+        if let Some(next_page) = first_overflow_page {
+            return_if_io!(self.process_overflow_read(payload, next_page, payload_size))
+        } else {
+            let record = self
+                .get_immutable_record_or_create()?
+                .expect("record was allocated above");
+            record.invalidate();
+            crate::with_btree_allocation_site!(RecordPayload, record.start_serialization(payload))?;
+        };
+
+        Ok(IOResult::Done(self.reusable_immutable_record.as_ref()))
     }
 
     /// Index btree: yields IO for overflow chains. Allocates to the actual
@@ -11119,6 +11145,9 @@ enum FillCellPayloadState {
     /// If we can't fit all of the remaining data on the current page,
     /// move the internal state to [CopyDataState::AllocateOverflowPage]
     CopyData {
+        /// The record as the cell holds it, if that is another one than the
+        /// caller's: see [crate::raw_text].
+        stored: Option<Vec<u8>>,
         /// Internal state of the copy data operation.
         /// We can either be copying data or allocating an overflow page.
         state: CopyDataState,
@@ -11170,9 +11199,10 @@ fn fill_cell_payload(
     let overflow_page_pointer_size = 4;
     let overflow_page_data_size = usable_space - overflow_page_pointer_size;
     let result = loop {
-        let record_buf = record.as_ref();
         match fill_cell_payload_state {
             FillCellPayloadState::Start => {
+                let stored = crate::raw_text::stored_record(record.as_ref());
+                let record_buf = stored.as_deref().unwrap_or_else(|| record.as_ref());
                 let page_contents = page.get_contents();
 
                 let page_type = page_contents.page_type()?;
@@ -11220,6 +11250,7 @@ fn fill_cell_payload(
                 cell_payload.resize(new_total_local_size, 0);
 
                 *fill_cell_payload_state = FillCellPayloadState::CopyData {
+                    stored,
                     state: CopyDataState::Copy,
                     space_left_on_cur_page: local_payload_size - overflow_page_pointer_size,
                     src_data_offset: 0,
@@ -11229,12 +11260,14 @@ fn fill_cell_payload(
                 continue;
             }
             FillCellPayloadState::CopyData {
+                stored,
                 state,
                 src_data_offset,
                 space_left_on_cur_page,
                 dst_data_offset,
                 current_overflow_page,
             } => {
+                let record_buf = stored.as_deref().unwrap_or_else(|| record.as_ref());
                 match state {
                     CopyDataState::Copy => {
                         turso_assert!(*src_data_offset < record_buf.len(), "trying to read past end of record buffer", { "src_data_offset": src_data_offset, "record_buf_len": record_buf.len() });
@@ -12914,6 +12947,115 @@ mod tests {
                 prev = Some(cur);
             }
             pager.end_read_tx();
+        }
+    }
+
+    /// The cells of a table and of an index have the bytes of a text that is not
+    /// UTF-8, also where the text goes on in overflow pages, and a record that is
+    /// read has its escaped form.
+    #[test]
+    fn cells_have_the_bytes_of_a_text() {
+        use crate::raw_text::{self, tests::TEXTS};
+        use crate::storage::pager::CreateBTreeFlags;
+
+        raw_text::tests::ENABLED_HERE.set(true);
+        let mut texts: Vec<Vec<u8>> = TEXTS.iter().map(|text| text.to_vec()).collect();
+        // Around the sizes at which a cell of an index and of a table overflows,
+        // and at which it goes on in a second page.
+        for len in [
+            101, 990, 1000, 1001, 1002, 4050, 4055, 4060, 4061, 8145, 8150, 9000,
+        ] {
+            for n in 0..6 {
+                let mut text = vec![[b'a', 0xE9][n % 2]; len + n];
+                text.extend_from_slice(["\u{F00E9}".as_bytes(), b"\xF3\xB0\xFC", b"\xFC"][n / 2]);
+                texts.push(text);
+            }
+        }
+        let (pager, table_root) = empty_btree_after_first_write_tx();
+        let flags = CreateBTreeFlags::new_index();
+        let index_root = pager.io.block(|| pager.btree_create(&flags)).unwrap() as i64;
+        let index_def = Index {
+            name: Ident::internal("testindex".to_string()),
+            where_clause: None,
+            prefilter: None,
+            columns: IndexColumn::new_many(vec!["testcol"]),
+            table_name: "test".to_string(),
+            root_page: index_root,
+            unique: false,
+            ephemeral: false,
+            has_rowid: false,
+            primary_key: Default::default(),
+            index_method: None,
+            on_conflict: None,
+            constraint_name: None,
+            bound: None,
+        };
+        let record = |text: &[u8]| {
+            let values = [Value::build_text(raw_text::encode(text).into_owned())];
+            ImmutableRecord::from_values(&values, values.len()).unwrap()
+        };
+        let read = |cursor: &mut BTreeCursor| {
+            let io = &pager.io;
+            let cell = io.block(|| Ok(cursor.record_payload()?.map(|p| p.map(<[u8]>::to_vec))));
+            let shown = io.block(|| Ok(cursor.record()?.map(|r| r.cloned())));
+            (cell.unwrap().unwrap(), shown.unwrap().unwrap())
+        };
+        pager.begin_read_tx().unwrap();
+        pager
+            .io
+            .block(|| pager.begin_write_tx(WalAutoActions::all_enabled()))
+            .unwrap();
+        let mut table = BTreeCursor::new_table(pager.clone(), table_root, 1);
+        let mut index = BTreeCursor::new_index(pager.clone(), index_root, &index_def, 1).unwrap();
+        for (rowid, text) in (1..).zip(&texts) {
+            let record = record(text);
+            let key = SeekKey::TableRowId(rowid);
+            run_until_done(
+                || table.seek(key.clone(), SeekOp::GE { eq_only: true }),
+                &pager,
+            )
+            .unwrap();
+            let key = BTreeKey::new_table_rowid(rowid, Some(&record));
+            run_until_done(|| table.insert(&key), &pager).unwrap();
+            let seek = || {
+                index.seek(
+                    SeekKey::IndexKey(record.as_record_ref()),
+                    SeekOp::GE { eq_only: true },
+                )
+            };
+            run_until_done(seek, &pager).unwrap();
+            let key = BTreeKey::new_index_key(record.as_record_ref());
+            run_until_done(|| index.insert(&key), &pager).unwrap();
+        }
+        let mut sorted = texts.clone();
+        sorted.sort();
+        for (cursor, texts) in [(&mut table, &texts), (&mut index, &sorted)] {
+            run_until_done(|| cursor.rewind(), &pager).unwrap();
+            for text in texts {
+                let (cell, shown) = read(cursor);
+                assert!(cell.ends_with(text), "{text:x?}");
+                let (header_size, len) = read_varint(&cell).unwrap();
+                let (serial_type, _) = read_varint(&cell[len..]).unwrap();
+                assert_eq!(serial_type, text.len() as u64 * 2 + 13);
+                assert_eq!(cell.len(), header_size as usize + text.len());
+                assert_eq!(shown, record(text));
+                run_until_done(|| cursor.next(), &pager).unwrap();
+            }
+            assert!(!cursor.has_record());
+        }
+        for text in &texts {
+            let record = record(text);
+            let seek = || {
+                index.seek(
+                    SeekKey::IndexKey(record.as_record_ref()),
+                    SeekOp::GE { eq_only: true },
+                )
+            };
+            let found = run_until_done(seek, &pager).unwrap();
+            if matches!(found, SeekResult::TryAdvance) {
+                run_until_done(|| index.next(), &pager).unwrap();
+            }
+            assert_eq!(read(&mut index).1, record);
         }
     }
 
