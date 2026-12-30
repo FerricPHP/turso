@@ -1153,6 +1153,7 @@ pub fn translate_insert(
             has_upsert,
             has_upsert_do_update,
             btree_table.has_autoincrement,
+            is_mvcc,
             notnull_col_exists,
             has_unique,
         );

@@ -165,6 +165,7 @@ pub(crate) fn set_insert_stmt_journal_flags(
     has_upsert: bool,
     has_upsert_do_update: bool,
     has_autoincrement: bool,
+    is_mvcc: bool,
     notnull_col_exists: bool,
     has_unique: bool,
 ) {
@@ -232,7 +233,9 @@ pub(crate) fn set_insert_stmt_journal_flags(
         );
 
     // UPSERT is multi-write because DO UPDATE modifies an existing row.
-    // AUTOINCREMENT is multi-write because sqlite_sequence is updated before constraint checks.
+    // AUTOINCREMENT is multi-write only with MVCC, whose sequence is updated
+    // before the constraint checks. Otherwise the checks come first, then the
+    // row, and sqlite_sequence is written last, as in SQLite.
     if !inserting_multiple_rows
         && !has_triggers
         && !has_returning
@@ -241,7 +244,7 @@ pub(crate) fn set_insert_stmt_journal_flags(
         && !has_late_expressions
         && !any_replace
         && !has_upsert
-        && !has_autoincrement
+        && !(has_autoincrement && is_mvcc)
     {
         program.set_multi_write(false);
     }
