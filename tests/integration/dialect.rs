@@ -3176,3 +3176,82 @@ fn a_declared_parameter_of_an_unregistered_type_is_refused() {
         );
     }
 }
+
+/// SQLite without the engine's own table for the counter of an AUTOINCREMENT.
+struct NoBackingTableDialect;
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl Dialect for NoBackingTableDialect {
+    fn name(&self) -> &'static str {
+        "no-backing-table"
+    }
+
+    fn autoincrement_has_backing_table(&self) -> bool {
+        false
+    }
+}
+
+/// The schema of a database, attached or not, then has the rows of SQLite's in
+/// its order, and the counter goes on in sqlite_sequence.
+#[test]
+fn autoincrement_without_the_backing_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.db");
+    let other = dir.path().join("other.db");
+    let open = |dialect: Arc<dyn Dialect>| {
+        crate::common::TempDatabase::builder()
+            .with_db_path(&path)
+            .with_opts(DatabaseOpts::new().with_attach(true).with_vacuum(true))
+            .with_dialect(dialect)
+            .build()
+    };
+    let names = |conn: &Arc<Connection>, schema: &str| {
+        first_column(conn, &format!("SELECT name FROM {schema}.sqlite_schema"))
+    };
+    let sqlite: Vec<Value> = ["t", "sqlite_autoindex_t_1", "sqlite_sequence"]
+        .into_iter()
+        .map(Value::build_text)
+        .collect();
+    {
+        let db = open(Arc::new(NoBackingTableDialect));
+        let conn = db.connect_limbo();
+        conn.execute(format!("ATTACH '{}' AS other", other.display()))
+            .unwrap();
+        for schema in ["main", "other", "temp"] {
+            conn.execute(format!(
+                "CREATE TABLE {schema}.t(id INTEGER PRIMARY KEY AUTOINCREMENT, x UNIQUE)"
+            ))
+            .unwrap();
+            conn.execute(format!("INSERT INTO {schema}.t(x) VALUES (1), (2)"))
+                .unwrap();
+            conn.execute(format!("DELETE FROM {schema}.t")).unwrap();
+            conn.execute(format!("INSERT INTO {schema}.t(x) VALUES (3)"))
+                .unwrap();
+            assert_eq!(names(&conn, schema), sqlite, "{schema}");
+            let ids = first_column(&conn, &format!("SELECT id FROM {schema}.t"));
+            assert_eq!(ids, [Value::from_i64(3)], "{schema}");
+        }
+        conn.execute("ALTER TABLE other.t RENAME TO u").unwrap();
+        conn.execute("INSERT INTO other.u(x) VALUES (4)").unwrap();
+        let ids = first_column(&conn, "SELECT id FROM other.u");
+        assert_eq!(ids, [3, 4].map(Value::from_i64));
+        conn.execute("DROP TABLE main.t").unwrap();
+        conn.execute("DROP TABLE other.u").unwrap();
+    }
+    // A file that has the backing table, written with another dialect.
+    {
+        let db = open(Arc::new(SqliteDialect));
+        let conn = db.connect_limbo();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, x UNIQUE)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (7, 1)").unwrap();
+        assert_eq!(names(&conn, "main").len(), 4);
+    }
+    let db = open(Arc::new(NoBackingTableDialect));
+    let conn = db.connect_limbo();
+    conn.execute("VACUUM").unwrap();
+    assert_eq!(names(&conn, "main"), sqlite);
+    conn.execute("INSERT INTO t(x) VALUES (2)").unwrap();
+    let ids = first_column(&conn, "SELECT id FROM t");
+    assert_eq!(ids, [7, 8].map(Value::from_i64));
+}

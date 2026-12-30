@@ -612,6 +612,10 @@ impl Dialect for PostgresDialect {
         relation_dependents(schema, namespace, name)
     }
 
+    fn autoincrement_has_backing_table(&self) -> bool {
+        true
+    }
+
     fn supports_namespaces(&self) -> bool {
         true
     }

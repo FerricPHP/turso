@@ -239,6 +239,10 @@ impl Dialect for SqliteDialect {
         Vec::new()
     }
 
+    fn autoincrement_has_backing_table(&self) -> bool {
+        true
+    }
+
     fn supports_namespaces(&self) -> bool {
         false
     }

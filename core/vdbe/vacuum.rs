@@ -836,16 +836,14 @@ pub(crate) fn vacuum_target_build_step(
                 // sqlite_sequence: only copy data if the target has it
                 // (auto-created when an AUTOINCREMENT table was created in
                 // phase 1). If not present, skip — no AUTOINCREMENT tables
-                // means no counters to preserve.
-                if entry.is_sqlite_sequence() {
+                // means no counters to preserve. The same goes for the backing
+                // table of an AUTOINCREMENT, which not every dialect creates.
+                if entry.is_sqlite_sequence() || entry.is_autoinc_sequence_backing_table() {
                     let target_has_sequence = state
                         .target_conn
                         .schema
                         .read()
-                        .get_btree_table(
-                            NamespaceId::ROOT,
-                            crate::schema::SQLITE_SEQUENCE_TABLE_NAME,
-                        )
+                        .get_btree_table(NamespaceId::ROOT, table_name)
                         .is_some();
                     if !target_has_sequence {
                         state.phase = VacuumTargetBuildPhase::StartCopyTable {

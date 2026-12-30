@@ -494,6 +494,13 @@ pub trait Dialect: Send + Sync + 'static {
     /// a name that looks like a mangled name is an ordinary name.
     fn supports_namespaces(&self) -> bool;
 
+    /// Whether CREATE TABLE with AUTOINCREMENT also creates the engine's own
+    /// table for the counter, beside sqlite_sequence. Only MVCC mode reads it.
+    ///
+    /// A frontend that never uses MVCC mode answers false: then the schema of
+    /// a database, also of an attached one, holds what SQLite's would.
+    fn autoincrement_has_backing_table(&self) -> bool;
+
     /// Whether a relation name is unique within its schema across kinds, so
     /// that a table and a sequence cannot share one. PostgreSQL's are.
     /// SQLite lets a sequence take a table's name, and keeps its own rules
