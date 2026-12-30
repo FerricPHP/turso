@@ -1897,6 +1897,7 @@ mod immutable_record {
     /// [RecordBuf::alloc]. The wrapped buffer is always empty; only its capacity carries
     /// over.
     #[must_use = "dropping a RecordBuf discards a reusable allocation"]
+    #[derive(Debug)]
     pub struct RecordBuf(ValueBlob);
 
     impl RecordBuf {

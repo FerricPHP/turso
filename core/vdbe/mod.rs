@@ -5112,6 +5112,9 @@ fn record_column_type(payload: &[u8], column: usize) -> Result<Option<crate::typ
 fn start_text_register(dest: &mut Register, text_data: &[u8], stored: bool) -> Result<()> {
     use crate::types::Text;
     let text_str = crate::types::text_of_bytes(text_data, stored)?;
+    if let Register::Value(Value::Text(text)) = dest {
+        return text.do_extend(&&*text_str);
+    }
     dest.set_text(Text::new(text_str.to_string()))
 }
 
