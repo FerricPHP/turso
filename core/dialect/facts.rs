@@ -246,6 +246,12 @@ pub struct SchemaFacts {
     // FIXME(pg-schema-load): bind stored expressions last in every load. Then delete
     // `StoredBindFailure::of_load` and the `StoredExpressions` load step.
     pub binds_names_at_create: bool,
+
+    /// Whether CREATE TABLE with AUTOINCREMENT also creates the engine's own table for the
+    /// counter, beside sqlite_sequence. Only MVCC mode reads it. A frontend that never uses MVCC
+    /// mode answers false: then the schema of a database, also of an attached one, holds what
+    /// SQLite's would.
+    pub autoincrement_has_backing_table: bool,
 }
 
 /// The answers of SQLite.
@@ -294,6 +300,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         fires_triggers_in_name_order: false,
     },
     schema: SchemaFacts {
+        autoincrement_has_backing_table: true,
         supports_namespaces: false,
         catalog_namespace_name: None,
         default_namespaces: &[],
