@@ -112,8 +112,7 @@ fn insert_or_replace_single_row(tmp_db: TempDatabase) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// AUTOINCREMENT is multi-write (writes to sqlite_sequence).
-/// No constraints → may_abort=false. needs_stmt = true && false = false.
+/// AUTOINCREMENT writes sqlite_sequence after the row → not multi-write.
 #[turso_macros::test(init_sql = "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v);")]
 fn insert_autoincrement_single_row(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
@@ -121,13 +120,78 @@ fn insert_autoincrement_single_row(tmp_db: TempDatabase) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// AUTOINCREMENT + NOT NULL → multi-write AND may-abort.
+/// AUTOINCREMENT + NOT NULL → the checks come before the first write, as without it.
 #[turso_macros::test(
     init_sql = "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v NOT NULL);"
 )]
 fn insert_autoincrement_notnull(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
-    assert!(needs_stmt_journal(&conn, "INSERT INTO t (v) VALUES (1)"));
+    assert!(!needs_stmt_journal(&conn, "INSERT INTO t (v) VALUES (1)"));
+    assert!(needs_stmt_journal(
+        &conn,
+        "INSERT INTO t (v) VALUES (1), (2)"
+    ));
+    assert!(needs_stmt_journal(
+        &conn,
+        "INSERT INTO t (v) VALUES (1) RETURNING id"
+    ));
+    Ok(())
+}
+
+/// What is left of a transaction in which INSERTs into AUTOINCREMENT tables
+/// fail after sqlite_sequence was read; the expected rows are SQLite's.
+#[turso_macros::test]
+fn insert_autoincrement_failures_in_a_transaction(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, a UNIQUE, b CHECK (b < 10))",
+        "CREATE TABLE l (id INTEGER PRIMARY KEY AUTOINCREMENT, a)",
+        "CREATE TABLE o (x)",
+        "CREATE TRIGGER lt AFTER INSERT ON l WHEN NEW.a = 'bad' BEGIN
+           INSERT INTO o VALUES (NEW.id); SELECT RAISE(ABORT, 'no'); END",
+    ] {
+        conn.execute(sql)?;
+    }
+    conn.execute("BEGIN")?;
+    for (sql, works) in [
+        ("INSERT INTO o VALUES (1)", true),
+        ("INSERT INTO t (a, b) VALUES ('x', 1)", true),
+        ("INSERT INTO t (a, b) VALUES ('x', 2)", false),
+        ("INSERT INTO t (a, b) VALUES ('y', 20)", false),
+        ("INSERT OR IGNORE INTO t (a, b) VALUES ('x', 3)", true),
+        (
+            "INSERT OR IGNORE INTO t (id, a, b) VALUES (50, 'z', 30)",
+            true,
+        ),
+        ("INSERT OR FAIL INTO t (a, b) VALUES ('x', 4)", false),
+        ("INSERT INTO t (a, b) VALUES ('w', 5)", true),
+        ("INSERT INTO l (a) VALUES ('good')", true),
+        ("INSERT INTO l (a) VALUES ('bad')", false),
+        ("INSERT INTO l (a) VALUES ('[') RETURNING json(a)", false),
+        ("INSERT INTO l (a) VALUES ('good')", true),
+        ("COMMIT", true),
+    ] {
+        assert_eq!(conn.execute(sql).is_ok(), works, "{sql}");
+    }
+    let sequence = "SELECT * FROM sqlite_sequence ORDER BY name";
+    assert_eq!(query_rows(&conn, "SELECT * FROM t"), ["1|x|1", "51|w|5"]);
+    assert_eq!(query_rows(&conn, "SELECT * FROM l"), ["1|good", "2|good"]);
+    assert_eq!(query_rows(&conn, "SELECT * FROM o"), ["1"]);
+    assert_eq!(query_rows(&conn, sequence), ["l|2", "t|51"]);
+
+    // A full table fails its statement where that has a journal, as with a
+    // trigger; without one the transaction is rolled back.
+    conn.execute("INSERT INTO l VALUES (9223372036854775807, 'last')")?;
+    for has_trigger in [true, false] {
+        conn.execute("BEGIN")?;
+        conn.execute("INSERT INTO o VALUES (2)")?;
+        assert!(conn.execute("INSERT INTO l (a) VALUES ('full')").is_err());
+        assert_eq!(conn.execute("COMMIT").is_ok(), has_trigger);
+        assert_eq!(query_rows(&conn, "SELECT * FROM o"), ["1", "2"]);
+        if has_trigger {
+            conn.execute("DROP TRIGGER lt")?;
+        }
+    }
     Ok(())
 }
 

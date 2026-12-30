@@ -652,3 +652,38 @@ expect {
 	1|t1|1
 	2||1
 }
+
+# Test: rows that are skipped in a transaction leave its other rows, and the
+# sequence goes on after the key that was asked for.
+@cross-check-integrity
+test autoinc-skipped-rows-in-a-transaction {
+    CREATE TABLE t1(x INTEGER PRIMARY KEY AUTOINCREMENT, y UNIQUE, z CHECK(z < 10));
+    BEGIN;
+    INSERT INTO t1(y, z) VALUES('a', 1);
+    INSERT OR IGNORE INTO t1(y, z) VALUES('a', 2);
+    INSERT OR IGNORE INTO t1(x, y, z) VALUES(50, 'b', 20);
+    SELECT 'seq', seq FROM sqlite_sequence;
+    INSERT INTO t1(y, z) VALUES('c', 3);
+    COMMIT;
+    SELECT * FROM t1;
+    SELECT 'seq', seq FROM sqlite_sequence;
+}
+expect {
+    seq|50
+    1|a|1
+    51|c|3
+    seq|51
+}
+
+# Test: a full table fails; without a statement journal nothing is left of the
+# transaction.
+@cross-check-integrity
+test autoinc-full-in-a-transaction {
+    CREATE TABLE t1(x INTEGER PRIMARY KEY AUTOINCREMENT, y);
+    INSERT INTO t1 VALUES(9223372036854775807, 'last');
+    BEGIN;
+    INSERT INTO t1(y) VALUES('full');
+}
+expect error {
+    database or disk is full
+}
