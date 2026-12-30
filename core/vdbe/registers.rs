@@ -12,13 +12,23 @@ use crate::{Numeric, Value};
 pub(crate) struct Registers {
     values: Box<[Register]>,
     nan_policy: NanPolicy,
+    /// Buffers of short texts and records that [Registers::clear] took out of
+    /// the registers. A statement that runs again fills them again.
+    spare_texts: Vec<String>,
+    spare_records: Vec<RecordBuf>,
 }
+
+/// How many buffers of each kind [Registers] keeps, and how large they can be.
+const SPARE_BUFFERS: usize = 16;
+const SPARE_BUFFER_SIZE: usize = 1024;
 
 impl Registers {
     pub(crate) fn new(count: usize, nan_policy: NanPolicy) -> Self {
         Self {
             values: (0..count).map(|_| Register::Value(Value::Null)).collect(),
             nan_policy,
+            spare_texts: Vec::new(),
+            spare_records: Vec::new(),
         }
     }
 
@@ -88,9 +98,62 @@ impl Registers {
     {
         for register in &mut self.values[range] {
             // Most registers hold a NULL or a number at the end of a program.
-            if !matches!(register, Register::Value(Value::Null)) {
-                register.set_null();
+            match register {
+                Register::Value(Value::Null) => {}
+                // A number has nothing to drop: see [Register::set_null].
+                Register::Value(number @ Value::Numeric(_)) => {
+                    std::mem::forget(std::mem::replace(number, Value::Null));
+                }
+                Register::Value(Value::Text(Text {
+                    value: std::borrow::Cow::Owned(text),
+                    ..
+                })) if text.capacity() <= SPARE_BUFFER_SIZE
+                    && self.spare_texts.len() < SPARE_BUFFERS =>
+                {
+                    self.spare_texts.push(std::mem::take(text));
+                    register.set_null();
+                }
+                Register::Record(_) if self.spare_records.len() < SPARE_BUFFERS => {
+                    let buf = register.take_buf();
+                    if buf.capacity() <= SPARE_BUFFER_SIZE {
+                        self.spare_records.push(buf);
+                    }
+                }
+                _ => register.set_null(),
             }
+        }
+    }
+
+    /// Copies `value` into register `index`.
+    #[inline]
+    pub(crate) fn copy_value(
+        &mut self,
+        index: usize,
+        value: &Value,
+    ) -> Result<(), TryReserveError> {
+        if let Value::Text(_) = value {
+            // A text is never NaN, so this write needs no guard.
+            self.lend_text_buffer(index);
+            let Register::Value(register) = &mut self.values[index] else {
+                self.values[index] = Register::Value(value.try_clone()?);
+                return Ok(());
+            };
+            return register.try_clone_from(value);
+        }
+        self.set_value(index, value.try_clone()?);
+        Ok(())
+    }
+
+    /// Puts an empty text with a spare buffer into register `index`, which is
+    /// about to get a text, unless it has a text whose buffer can be used.
+    #[inline]
+    fn lend_text_buffer(&mut self, index: usize) {
+        if matches!(self.values[index], Register::Value(Value::Text(_))) {
+            return;
+        }
+        if let Some(mut text) = self.spare_texts.pop() {
+            text.clear();
+            self.values[index] = Register::Value(Value::Text(Text::new(text)));
         }
     }
 
@@ -332,6 +395,9 @@ impl Registers {
             }
             return Ok(());
         }
+        if matches!(self.values[src], Register::Value(Value::Text(_))) {
+            self.lend_text_buffer(dst);
+        }
         let [src, dst] = self
             .values
             .get_disjoint_mut([src, dst])
@@ -384,7 +450,12 @@ impl Registers {
     /// write needs no guard.
     #[inline]
     pub(crate) fn take_record_buf(&mut self, index: usize) -> RecordBuf {
-        self.values[index].take_buf()
+        match &self.values[index] {
+            Register::Value(Value::Null) => {
+                self.spare_records.pop().unwrap_or_else(RecordBuf::alloc)
+            }
+            _ => self.values[index].take_buf(),
+        }
     }
 
     /// Puts `record` into register `index`, which must hold NULL. See
@@ -523,6 +594,54 @@ mod tests {
     fn record_with_nan(bits: u64) -> crate::types::ImmutableRecord {
         let values = [Value::from_i64(7), Value::from_f64(f64::from_bits(bits))];
         crate::types::ImmutableRecord::from_values(&values, values.len()).unwrap()
+    }
+
+    fn text(registers: &Registers, index: usize) -> (&str, usize) {
+        match &registers[index] {
+            Register::Value(Value::Text(Text {
+                value: std::borrow::Cow::Owned(text),
+                ..
+            })) => (text, text.capacity()),
+            other => panic!("no text of its own: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_cleared_register_leaves_its_buffer_to_the_next_text() {
+        let mut registers = Registers::new(3, NanPolicy::Null);
+        let long = Value::build_text("a text of thirty-two characters.");
+        registers.copy_value(0, &long).unwrap();
+        registers.clear(..);
+        assert!(matches!(registers[0], Register::Value(Value::Null)));
+
+        // The buffer is empty when it is used again, and is used once.
+        registers
+            .copy_value(1, &Value::build_text("short"))
+            .unwrap();
+        assert_eq!(text(&registers, 1).0, "short");
+        assert!(text(&registers, 1).1 >= 32);
+        registers.copy(1, 2).unwrap();
+        assert_eq!(text(&registers, 2).0, "short");
+        assert!(text(&registers, 2).1 < 32);
+    }
+
+    #[test]
+    fn a_long_text_and_a_long_record_leave_no_buffer() {
+        let mut registers = Registers::new(2, NanPolicy::Null);
+        let long = Value::build_text("x".repeat(SPARE_BUFFER_SIZE + 1));
+        registers.copy_value(0, &long).unwrap();
+        let buf = registers.take_record_buf(1);
+        let record = ImmutableRecord::build_from_registers(&registers[..1], buf).unwrap();
+        registers.put_record(1, record);
+        registers.clear(..);
+        assert!(registers.spare_texts.is_empty() && registers.spare_records.is_empty());
+    }
+
+    #[test]
+    fn a_nan_that_is_copied_becomes_null() {
+        let mut registers = Registers::new(1, NanPolicy::Null);
+        registers.copy_value(0, &Value::from_f64(f64::NAN)).unwrap();
+        assert!(matches!(registers[0], Register::Value(Value::Null)));
     }
 
     #[test]

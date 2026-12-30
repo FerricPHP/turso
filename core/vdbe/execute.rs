@@ -16190,9 +16190,10 @@ pub fn op_variable(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Variable { index, dest }, insn);
-    state
-        .registers
-        .set_value(*dest, state.get_parameter(*index));
+    match state.parameters.get(index.get() - 1) {
+        Some(value) => state.registers.copy_value(*dest, value)?,
+        None => state.registers.set_null(*dest),
+    }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
