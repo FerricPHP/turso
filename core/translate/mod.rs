@@ -131,6 +131,7 @@ pub fn translate(
     program.prologue();
     let qualifiers = connection.qualifiers(schema);
     let mut resolver = new_resolver(schema, &connection, &qualifiers, syms, origin);
+    resolver.replayed_sql = connection.take_replayed_sql();
 
     walk_stmt_expressions(&stmt, &mut |expr| {
         if let ast::Expr::Parameter(parameter) = expr {

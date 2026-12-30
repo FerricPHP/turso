@@ -594,6 +594,8 @@ pub struct Connection {
     /// The state is integer as we may want to spawn deep nested programs (e.g. Root -[run]-> S1 -[run]-> S2 -[run]-> ...)
     /// and we need to track current nestedness depth in order to properly understand when we will reach the root back again
     nestedness: AtomicI32,
+    /// See [Self::keep_sql_of_next_object].
+    replayed_sql: RwLock<Option<String>>,
     /// Stack of currently compiling triggers to prevent recursive trigger subprogram compilation
     pub(super) compiling_triggers: TriggerStack,
     /// Stack of currently executing triggers to prevent recursive trigger execution
@@ -850,6 +852,7 @@ impl Connection {
                 crate::incremental::vdbe_maintenance::MaintenanceProgramCache::new(),
             metrics: RwLock::new(ConnectionMetrics::new()),
             nestedness: AtomicI32::new(0),
+            replayed_sql: RwLock::new(None),
             compiling_triggers: crate::connection::TriggerStack::new("compilation"),
             executing_triggers: crate::connection::TriggerStack::new("execution"),
             encryption_key,
@@ -1191,6 +1194,18 @@ impl Connection {
     /// ends nested program execution
     pub fn end_nested(&self) {
         self.nestedness.fetch_add(-1, Ordering::SeqCst);
+    }
+
+    /// The object that the next prepared statement makes keeps `sql` as its
+    /// text, as SQLite's VACUUM copies it, and not one written anew from the
+    /// syntax tree.
+    pub(crate) fn keep_sql_of_next_object(&self, sql: &str) {
+        *self.replayed_sql.write() = Some(sql.to_string());
+    }
+
+    /// See [Self::keep_sql_of_next_object].
+    pub(crate) fn take_replayed_sql(&self) -> Option<String> {
+        self.replayed_sql.write().take()
     }
 
     fn should_retry_cross_process_schema_lookup(

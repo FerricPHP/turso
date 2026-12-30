@@ -801,6 +801,11 @@ pub(crate) fn vacuum_target_build_step(
                 // order. The guard is only for prepare: keeping it during step()
                 // would make this CREATE TABLE look nested, so its Transaction
                 // opcode would skip write setup.
+                if sql == entry.sql {
+                    // Else the dialect has a form of its own for the text to
+                    // store, or the text names the source database.
+                    state.target_conn.keep_sql_of_next_object(&sql);
+                }
                 state.target_conn.start_nested();
                 let target_stmt = state.target_conn.prepare(&sql);
                 state.target_conn.end_nested();
@@ -1033,6 +1038,7 @@ pub(crate) fn vacuum_target_build_step(
                 // check and the one rejecting qualified columns, do not reject
                 // an index the database already has. As for system tables, the
                 // guard is only for prepare.
+                state.target_conn.keep_sql_of_next_object(&entry.sql);
                 state.target_conn.start_nested();
                 let target_stmt = state.target_conn.prepare(&entry.sql);
                 state.target_conn.end_nested();
@@ -1054,6 +1060,7 @@ pub(crate) fn vacuum_target_build_step(
 
                 let entry_ordinal = state.post_data_entries[idx];
                 let entry = &state.schema_entries[entry_ordinal];
+                state.target_conn.keep_sql_of_next_object(&entry.sql);
                 let target_stmt = prepare_on_target(&state.target_conn, &entry.name, &entry.sql)?;
                 state.phase = VacuumTargetBuildPhase::RunOnTarget {
                     stmt: Box::new(target_stmt),

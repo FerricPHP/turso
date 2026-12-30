@@ -7764,6 +7764,52 @@ fn test_vacuum_into_encryption_page_layout_per_cipher(tmp_db: TempDatabase) -> a
     Ok(())
 }
 
+/// SQLite's VACUUM copies the text of each object. The engine makes the objects
+/// again, but must not write their texts anew.
+#[turso_macros::test]
+fn vacuum_keeps_the_texts_of_objects_made_by_sqlite(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("sqlite.db");
+    let copy = dir.path().join("copy.db");
+    drop(tmp_db);
+    SqliteConnection::open(&path)?.execute_batch(
+        "PRAGMA journal_mode=wal;
+         CREATE TABLE a(k,v);
+         create table  b ( x INTEGER  PRIMARY KEY , y TEXT /* why */ , z );
+         CREATE INDEX ak ON a(k);
+         create unique index  bx on b(y  COLLATE  NOCASE desc) where  y>'a';
+         CREATE VIEW va AS SELECT k,v FROM a WHERE k=1;
+         create view if not exists  vb(m,n) as select  x , y  from b -- all;
+         ;
+         CREATE TRIGGER ta AFTER INSERT ON a BEGIN INSERT INTO b(y) VALUES(new.k);END;
+         create trigger tb  before  update of y on b when new.y<>old.y begin select  1; end;
+         INSERT INTO a VALUES(1,2),(3,4);",
+    )?;
+    let texts = |path: &Path| -> anyhow::Result<Vec<(String, Option<String>)>> {
+        let conn = SqliteConnection::open(path)?;
+        let mut stmt = conn.prepare("SELECT name, sql FROM sqlite_schema ORDER BY name")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    };
+    let before = texts(&path)?;
+    assert_eq!(before.len(), 8);
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    conn.execute(format!("VACUUM INTO '{}'", copy.display()))?;
+    conn.execute("VACUUM")?;
+    assert_eq!(run_integrity_check(&conn), "ok");
+    do_flush(&conn, &db)?;
+    drop((conn, db));
+    assert_eq!(texts(&copy)?, before);
+    assert_eq!(texts(&path)?, before);
+    // The objects work as before.
+    let conn = SqliteConnection::open(&path)?;
+    conn.execute("INSERT INTO a VALUES('b', 0)", [])?;
+    assert_eq!(sqlite_scalar_i64(&conn, "SELECT count(*) FROM vb"), 3);
+    Ok(())
+}
+
 fn file_contains(path: &Path, needle: &str) -> bool {
     let bytes = std::fs::read(path).unwrap_or_default();
     bytes

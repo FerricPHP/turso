@@ -110,7 +110,7 @@ fn emit_create_table_rows(
     };
     // SQLite stores the name with the case that the statement gave it.
     let stored_name = resolver.mangle_name(namespace, table.written_name.as_str());
-    let sql = table_sql(resolver, namespace, table)?;
+    let sql = sql_to_store(resolver, table_sql(resolver, namespace, table)?);
 
     let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
     let cdc_table = prepare_cdc_if_necessary(
@@ -235,7 +235,7 @@ fn emit_create_index_row(
         &stored_name,
         &resolver.mangle_name(namespace, index.declared_table),
         index.root_reg,
-        Some(sql),
+        Some(sql_to_store(resolver, sql)),
     )?;
 
     Ok(())
@@ -745,7 +745,7 @@ fn emit_create_view_row(
         &stored_name,
         // A view has no B-tree.
         0,
-        Some(sql),
+        Some(sql_to_store(resolver, sql)),
     )?;
 
     Ok(())
@@ -780,7 +780,7 @@ fn emit_create_materialized_view_row(
         &stored_name,
         &stored_name,
         view.root_reg,
-        Some(sql),
+        Some(sql_to_store(resolver, sql)),
     )?;
 
     Ok(())
@@ -869,6 +869,12 @@ fn emit_drop_view_row(
     Ok(())
 }
 
+/// The SQL text to store for an object: the text that a replayed statement has
+/// to keep, or `written`, made from the syntax tree.
+fn sql_to_store(resolver: &Resolver, written: String) -> String {
+    resolver.replayed_sql.clone().unwrap_or(written)
+}
+
 /// The SQL text to store for a new view or materialized view.
 fn create_view_sql(
     view_kind: &str,
@@ -911,7 +917,7 @@ fn emit_create_trigger_row(
         &resolver.mangle_name(trigger.table_namespace, trigger.table),
         // A trigger has no B-tree.
         0,
-        Some(trigger.sql.to_string()),
+        Some(sql_to_store(resolver, trigger.sql.to_string())),
     )
 }
 
