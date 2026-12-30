@@ -1641,11 +1641,17 @@ impl Name {
         if matches!(bytes[0], b'"' | b'\'' | b'`') {
             assert!(s.len() >= 2);
             assert!(bytes[bytes.len() - 1] == bytes[0]);
-            let s = match bytes[0] {
-                b'"' => s[1..s.len() - 1].replace("\"\"", "\""),
-                b'\'' => s[1..s.len() - 1].replace("''", "'"),
-                b'`' => s[1..s.len() - 1].replace("``", "`"),
-                _ => unreachable!(),
+            let inner = &s[1..s.len() - 1];
+            // Hardly any name has a quote in it.
+            let s = if !inner.as_bytes().contains(&bytes[0]) {
+                inner.to_string()
+            } else {
+                match bytes[0] {
+                    b'"' => inner.replace("\"\"", "\""),
+                    b'\'' => inner.replace("''", "'"),
+                    b'`' => inner.replace("``", "`"),
+                    _ => unreachable!(),
+                }
             };
             Name {
                 value: s,
