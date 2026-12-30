@@ -101,6 +101,7 @@ pub fn translate(
         ast::Stmt::Delete { .. } | ast::Stmt::Insert { .. } | ast::Stmt::Update { .. }
     );
 
+    let replayed_sql = connection.take_replayed_sql();
     let qualifiers = connection.qualifiers(schema);
     let AnalyzedStatement {
         stmt,
@@ -117,6 +118,7 @@ pub fn translate(
         query_mode,
         origin,
     )?;
+    resolver.replayed_sql = replayed_sql;
 
     let capture_data_changes_info = if connection.is_mvcc_bootstrap_connection() {
         None

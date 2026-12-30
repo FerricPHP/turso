@@ -183,6 +183,9 @@ pub struct Resolver<'a> {
     /// when it starts to run. Forks share them, because they compile parts
     /// of the same statement.
     pub(super) required_permissions: RequiredPermissions,
+    /// The text that the object made by the statement has to keep: see
+    /// [Connection::keep_sql_of_next_object].
+    pub(crate) replayed_sql: Option<String>,
     /// The role whose access row-level security limits in the statement being
     /// compiled. Every caller of [`Resolver::new`] says which role it is, so
     /// that compiling a statement as the superuser is a visible choice: the
@@ -443,6 +446,7 @@ impl<'a> Resolver<'a> {
             fork_shared: Rc::default(),
             role_is_not_superuser: false,
             required_permissions: RequiredPermissions::default(),
+            replayed_sql: None,
             row_security_role,
             origin,
             typing,
@@ -535,6 +539,7 @@ impl<'a> Resolver<'a> {
             fork_shared: Rc::clone(&self.fork_shared),
             role_is_not_superuser: self.role_is_not_superuser,
             required_permissions: self.required_permissions.clone(),
+            replayed_sql: None,
             row_security_role: self.row_security_role,
             origin: self.origin,
             typing: self.typing.clone(),
@@ -558,6 +563,7 @@ impl<'a> Resolver<'a> {
             fork_shared: Rc::clone(&self.fork_shared),
             role_is_not_superuser: self.role_is_not_superuser,
             required_permissions: self.required_permissions.clone(),
+            replayed_sql: None,
             row_security_role: self.row_security_role,
             origin: self.origin,
             typing: self.typing.clone(),
