@@ -2345,23 +2345,31 @@ pub fn checksum_wal(
     native_endian: bool, // Sqlite interprets big endian as "native"
 ) -> (u32, u32) {
     turso_assert_eq!(buf.len() % 8, 0, "buffer must be a multiple of 8");
-    let mut s0: u32 = input.0;
-    let mut s1: u32 = input.1;
-    if native_endian {
-        for words in buf.chunks_exact(8) {
-            let v0 = u32::from_ne_bytes([words[0], words[1], words[2], words[3]]);
-            let v1 = u32::from_ne_bytes([words[4], words[5], words[6], words[7]]);
-            s0 = s0.wrapping_add(v0.wrapping_add(s1));
-            s1 = s1.wrapping_add(v1.wrapping_add(s0));
+    /// Adds the words of `buf`, 64 bytes a round: a page has 512 pairs of
+    /// words, and a loop over the pairs would count and compare for each.
+    #[inline(always)]
+    fn add_words(buf: &[u8], mut sums: (u32, u32), word: impl Fn([u8; 4]) -> u32) -> (u32, u32) {
+        let mut add = |words: &[u8]| {
+            let v0 = word([words[0], words[1], words[2], words[3]]);
+            let v1 = word([words[4], words[5], words[6], words[7]]);
+            sums.0 = sums.0.wrapping_add(v0).wrapping_add(sums.1);
+            sums.1 = sums.1.wrapping_add(v1).wrapping_add(sums.0);
+        };
+        let blocks = buf.chunks_exact(64);
+        let rest = blocks.remainder();
+        for block in blocks {
+            for pair in 0..8 {
+                add(&block[pair * 8..pair * 8 + 8]);
+            }
         }
-    } else {
-        for words in buf.chunks_exact(8) {
-            let v0 = u32::from_ne_bytes([words[0], words[1], words[2], words[3]]).swap_bytes();
-            let v1 = u32::from_ne_bytes([words[4], words[5], words[6], words[7]]).swap_bytes();
-            s0 = s0.wrapping_add(v0.wrapping_add(s1));
-            s1 = s1.wrapping_add(v1.wrapping_add(s0));
-        }
+        rest.chunks_exact(8).for_each(add);
+        sums
     }
+    let (s0, s1) = if native_endian {
+        add_words(buf, input, u32::from_ne_bytes)
+    } else {
+        add_words(buf, input, |word| u32::from_ne_bytes(word).swap_bytes())
+    };
     (s0, s1)
 }
 
@@ -2489,6 +2497,30 @@ mod tests {
             result.0.to_owned().expect(crate::alloc::ALLOC_ERR_MSG),
             expected
         );
+    }
+
+    #[test]
+    fn checksum_wal_adds_pair_by_pair() {
+        let bytes: Vec<u8> = (0..4096u32).map(|i| ((i * 31) >> 3) as u8).collect();
+        for len in [0, 8, 56, 64, 72, 1024, 4096] {
+            for native in [true, false] {
+                let word = |at: usize| {
+                    let word = u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+                    if native {
+                        word
+                    } else {
+                        word.swap_bytes()
+                    }
+                };
+                let (mut s0, mut s1) = (7u32, 11u32);
+                for at in (0..len).step_by(8) {
+                    s0 = s0.wrapping_add(word(at)).wrapping_add(s1);
+                    s1 = s1.wrapping_add(word(at + 4)).wrapping_add(s0);
+                }
+                let sums = checksum_wal(&bytes[..len], &WalHeader::new(), (7, 11), native);
+                assert_eq!(sums, (s0, s1), "{len} bytes, native {native}");
+            }
+        }
     }
 
     #[test]
