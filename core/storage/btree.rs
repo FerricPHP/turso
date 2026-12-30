@@ -1476,14 +1476,16 @@ impl BTreeCursor {
         num_columns: usize,
         index_info: Option<Arc<IndexInfo>>,
     ) -> Box<Self> {
-        let allocation = pager
-            .cursors()
-            .take_cursor_allocation()
-            .unwrap_or_else(Box::new_uninit);
-        Box::write(
+        let (allocation, cell) = match pager.cursors().take_cursor_allocation() {
+            Some(allocation) => (allocation.cursor, allocation.cell),
+            None => (Box::new_uninit(), crate::alloc::vec![]),
+        };
+        let mut cursor = Box::write(
             allocation,
             Self::new_with_index_info(pager, root_page, num_columns, index_info),
-        )
+        );
+        cursor.reusable_cell_payload = cell;
+        cursor
     }
 
     /// Resets the cached count state so the next `count()` call re-traverses the
@@ -8030,18 +8032,21 @@ impl CursorTrait for BTreeCursor {
         self.pager.cursors().register(self);
     }
 
-    fn recycle(self: Box<Self>) {
+    fn recycle(mut self: Box<Self>) {
         let pager = self.pager.clone();
+        let cell = take_vec(&mut self.reusable_cell_payload);
         let raw = Box::into_raw(self);
         // SAFETY: `raw` came from a Box of a live cursor. Its contents are
         // dropped exactly once here (Drop unregisters the cursor and retires
         // its record buffer), and the allocation goes on as uninitialized
         // memory of the same layout.
-        let allocation = unsafe {
+        let cursor = unsafe {
             std::ptr::drop_in_place(raw);
             Box::from_raw(raw.cast::<std::mem::MaybeUninit<BTreeCursor>>())
         };
-        pager.cursors().recycle_cursor_allocation(allocation);
+        pager.cursors().recycle_cursor_allocation(
+            crate::storage::cursor_registry::CursorAllocation { cursor, cell },
+        );
     }
 
     fn set_has_peers_for_external_writes(&self, has_peers: bool) {

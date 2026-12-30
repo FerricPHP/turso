@@ -21,9 +21,15 @@ pub(crate) struct CursorRegistry {
     record_pool: Mutex<Vec<RecordBuf>>,
     /// Heap allocations of closed b-tree cursors, kept for the next cursor so
     /// each statement execution does not allocate and free one per cursor.
-    /// The boxes are the point: each one is a cursor-sized allocation.
-    #[allow(clippy::vec_box)]
-    cursor_allocations: Mutex<Vec<Box<std::mem::MaybeUninit<BTreeCursor>>>>,
+    cursor_allocations: Mutex<Vec<CursorAllocation>>,
+}
+
+/// What a closed b-tree cursor leaves for the next one.
+pub(crate) struct CursorAllocation {
+    /// The memory of the cursor itself.
+    pub(crate) cursor: Box<std::mem::MaybeUninit<BTreeCursor>>,
+    /// The buffer it built its cells in.
+    pub(crate) cell: crate::alloc::Vec<u8>,
 }
 
 impl CursorRegistry {
@@ -36,16 +42,17 @@ impl CursorRegistry {
     }
 
     /// An allocation retired by an earlier b-tree cursor on this pager, if any.
-    pub(crate) fn take_cursor_allocation(&self) -> Option<Box<std::mem::MaybeUninit<BTreeCursor>>> {
+    pub(crate) fn take_cursor_allocation(&self) -> Option<CursorAllocation> {
         self.cursor_allocations.lock().pop()
     }
 
     /// Keep the allocation of a closed b-tree cursor for the next cursor on
-    /// this pager. Extra allocations beyond the pool size are freed.
-    pub(crate) fn recycle_cursor_allocation(
-        &self,
-        allocation: Box<std::mem::MaybeUninit<BTreeCursor>>,
-    ) {
+    /// this pager. Extra allocations beyond the pool size are freed, and so is
+    /// a cell buffer larger than the largest page.
+    pub(crate) fn recycle_cursor_allocation(&self, mut allocation: CursorAllocation) {
+        if allocation.cell.capacity() > PageSize::MAX as usize {
+            allocation.cell = crate::alloc::vec![];
+        }
         let mut pool = self.cursor_allocations.lock();
         if pool.len() < CURSOR_POOL_SIZE {
             pool.push(allocation);
