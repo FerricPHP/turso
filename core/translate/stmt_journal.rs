@@ -168,16 +168,23 @@ pub(crate) fn set_insert_stmt_journal_flags(
     notnull_col_exists: bool,
     has_unique: bool,
 ) {
-    let (index_modes, has_index_method): (Vec<(Option<ResolveType>, bool)>, bool) = resolver
-        .with_schema(namespace.database_id, |s| {
-            (
-                s.get_indices(namespace.id, table.name.as_str())
-                    .map(|idx| (idx.on_conflict, idx.unique))
-                    .collect(),
-                s.get_indices(namespace.id, table.name.as_str())
-                    .any(|idx| idx.index_method.is_some()),
-            )
-        });
+    let (index_modes, has_index_method, has_late_expressions): (
+        Vec<(Option<ResolveType>, bool)>,
+        bool,
+        bool,
+    ) = resolver.with_schema(namespace.database_id, |s| {
+        (
+            s.get_indices(namespace.id, table.name.as_str())
+                .map(|idx| (idx.on_conflict, idx.unique))
+                .collect(),
+            s.get_indices(namespace.id, table.name.as_str())
+                .any(|idx| idx.index_method.is_some()),
+            // They are evaluated after the foreign key counter and the
+            // entries of the indexes before them were written.
+            s.get_indices(namespace.id, table.name.as_str())
+                .any(|idx| idx.where_clause.is_some() || idx.is_expression_index()),
+        )
+    });
     let any_replace = any_effective_replace(
         has_statement_conflict,
         statement_conflict,
@@ -231,6 +238,7 @@ pub(crate) fn set_insert_stmt_journal_flags(
         && !has_returning
         && !has_materialized_views
         && !has_index_method
+        && !has_late_expressions
         && !any_replace
         && !has_upsert
         && !has_autoincrement
