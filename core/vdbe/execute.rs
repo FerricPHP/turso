@@ -837,7 +837,7 @@ pub fn op_compare(
             if let (Register::Value(Value::Text(a)), Register::Value(Value::Text(b))) =
                 (&state.registers[start_reg_a], &state.registers[start_reg_b])
             {
-                let cmp = a.as_str().cmp(b.as_str());
+                let cmp = crate::raw_text::compare(a.as_str(), b.as_str());
                 state.last_compare = Some(match key_info[0].sort_order {
                     crate::ast::SortOrder::Asc => cmp,
                     crate::ast::SortOrder::Desc => cmp.reverse(),
@@ -1044,7 +1044,10 @@ macro_rules! comparison_opcode {
             ) = (&state.registers[*lhs], &state.registers[*rhs])
             {
                 if texts_compare_as_bytes(lhs_value, rhs_value, *flags, collation) {
-                    state.pc = if comparison_matches_order($op, l.as_str().cmp(r.as_str())) {
+                    state.pc = if comparison_matches_order(
+                        $op,
+                        crate::raw_text::compare(l.as_str(), r.as_str()),
+                    ) {
                         target_pc
                     } else {
                         state.pc + 1
@@ -2221,7 +2224,7 @@ fn op_column_fetch(
             std::slice::from_ref(default),
         );
     }
-    if !state.registers.decode_column(payload, column, dest)? {
+    if !state.registers.decode_cell_column(payload, column, dest)? {
         branches::mark_unlikely();
         // The record has fewer columns than expected.
         apply_column_default(default, &mut state.registers.write(dest))?;
@@ -2418,7 +2421,7 @@ fn op_column_range_fetch(
     }
     let filled = state
         .registers
-        .decode_columns(payload, start_column, dest..dest + count)?;
+        .decode_cell_columns(payload, start_column, dest..dest + count)?;
     if filled < count {
         branches::mark_unlikely();
         // The record has fewer columns than expected.
@@ -2510,7 +2513,10 @@ fn op_column_fetch_overflowing(
             let is_text = serial_type >= 13 && serial_type & 1 == 1;
             if is_text
                 && bytes.len() as u64 == (serial_type - 13) / 2
-                && crate::types::validate_utf8(bytes).is_some()
+                && matches!(
+                    crate::types::text_of_bytes(bytes, true)?,
+                    std::borrow::Cow::Borrowed(_)
+                )
             {
                 let reg = &mut *state.registers.write(dest + i);
                 let old_text = match reg {
@@ -2521,7 +2527,7 @@ fn op_column_fetch_overflowing(
                     _ => crate::alloc::vec![],
                 };
                 let bytes = cursor.take_kept_values(old_text);
-                // SAFETY: `validate_utf8` found that these bytes are UTF-8.
+                // SAFETY: `text_of_bytes` found that these bytes are UTF-8.
                 let text = Text::new(unsafe { String::from_utf8_unchecked(bytes) });
                 match reg {
                     Register::Value(value) => *value = Value::Text(text),
@@ -12457,7 +12463,10 @@ pub fn op_insert(
                             }
                         };
                         let existing_payload = return_if_io!(state, cursor.record_payload());
-                        if existing_payload.is_some_and(|p| p == record.as_ref().get_payload()) {
+                        let payload = record.as_ref().get_payload();
+                        let payload = crate::raw_text::stored_record(payload)
+                            .map_or(std::borrow::Cow::Borrowed(payload), Into::into);
+                        if existing_payload.is_some_and(|p| p == &*payload) {
                             state.active_op_state.insert().is_noop_update = true;
                         }
                     }

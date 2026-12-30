@@ -4732,7 +4732,9 @@ impl<'a> ValueIteratorExt for crate::types::ValueIterator<'a> {
         };
         // Update iterator state
         self.set_header_section(header);
-        let result = decode_serial_type_into_register(serial_type, &mut data, dest, nan_policy);
+        let stored = self.is_stored();
+        let result =
+            decode_serial_type_into_register(serial_type, &mut data, dest, nan_policy, stored);
         self.set_data_section(data);
         Some(result)
     }
@@ -4756,7 +4758,8 @@ impl<'a> ValueIteratorExt for crate::types::ValueIterator<'a> {
                 break;
             }
             let serial_type = read_serial_type(&mut header)?;
-            decode_serial_type_into_register(serial_type, &mut data, dest, nan_policy)?;
+            let stored = self.is_stored();
+            decode_serial_type_into_register(serial_type, &mut data, dest, nan_policy, stored)?;
             decoded += 1;
         }
         self.set_header_section(header);
@@ -4842,9 +4845,9 @@ pub(crate) fn record_column_type(
 /// Puts a TEXT value in a register that does not hold text yet.
 #[cold]
 #[inline(never)]
-fn start_text_register(dest: &mut Register, text_data: &[u8]) -> Result<()> {
+fn start_text_register(dest: &mut Register, text_data: &[u8], stored: bool) -> Result<()> {
     use crate::types::Text;
-    let text_str = crate::storage::sqlite3_ondisk::read_text(text_data)?;
+    let text_str = crate::types::text_of_bytes(text_data, stored)?;
     dest.set_text(Text::new(text_str.to_string()))
 }
 
@@ -4859,13 +4862,15 @@ fn start_blob_register(dest: &mut Register, blob_data: &[u8]) -> Result<()> {
 }
 
 /// Decodes the value of `serial_type` at the front of `data` into `dest`
-/// and moves `data` past it. A NaN follows `nan_policy`.
+/// and moves `data` past it. A NaN follows `nan_policy`. The bytes are those of
+/// a b-tree cell if they are `stored`, else those of a record in memory.
 #[inline(always)]
 pub(crate) fn decode_serial_type_into_register(
     serial_type: u64,
     data: &mut &[u8],
     dest: &mut Register,
     nan_policy: NanPolicy,
+    stored: bool,
 ) -> Result<()> {
     use crate::types::Extendable;
     match serial_type {
@@ -4990,9 +4995,9 @@ pub(crate) fn decode_serial_type_into_register(
             let text_data = &data[..content_size];
             match dest {
                 Register::Value(Value::Text(existing_text)) => {
-                    existing_text.replace_with_bytes(text_data)?;
+                    existing_text.replace_with_bytes(text_data, stored)?;
                 }
-                _ => start_text_register(dest, text_data)?,
+                _ => start_text_register(dest, text_data, stored)?,
             }
             *data = &data[content_size..];
         }

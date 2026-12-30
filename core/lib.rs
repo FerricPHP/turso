@@ -78,6 +78,7 @@ mod percentile;
 mod pragma;
 mod progress;
 mod pseudo;
+pub mod raw_text;
 mod regexp;
 #[cfg(feature = "series")]
 mod series;

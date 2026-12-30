@@ -12,6 +12,7 @@ use crate::numeric::double::Double;
 use crate::numeric::Numeric;
 use crate::numeric::{format_float, IntegerText};
 use crate::pseudo::PseudoCursor;
+use crate::raw_text;
 use crate::schema::Index;
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::storage::sqlite3_ondisk::{
@@ -229,6 +230,24 @@ impl Text {
     }
 }
 
+/// The text of `bytes`, which are those of a b-tree cell if they are `stored`,
+/// else those of a record in memory: see [crate::raw_text].
+#[inline]
+pub(crate) fn text_of_bytes(bytes: &[u8], stored: bool) -> Result<Cow<'_, str>> {
+    match validate_utf8(bytes) {
+        Some(text) if !stored || !raw_text::enabled() || !raw_text::has_escapes(bytes) => {
+            Ok(Cow::Borrowed(text))
+        }
+        None if !raw_text::enabled() => {
+            mark_unlikely();
+            Err(LimboError::Corrupt(
+                "TEXT value contains invalid UTF-8".into(),
+            ))
+        }
+        _ => Ok(raw_text::encode(bytes)),
+    }
+}
+
 /// UTF-8 validation tuned for record decoding. TEXT values are usually short
 /// ASCII read at arbitrary offsets inside a b-tree page: simdutf8 only uses
 /// SIMD from 64 bytes up, and core's `from_utf8` word-at-a-time path is
@@ -400,7 +419,9 @@ unsafe fn copy_and_fold(src: *const u8, dst: *mut u8, len: usize) -> u64 {
 
 impl Text {
     #[inline(always)]
-    pub(crate) fn replace_with_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+    /// `bytes` are those of a b-tree cell if they are `stored`, else those of a
+    /// record in memory: see [crate::raw_text].
+    pub(crate) fn replace_with_bytes(&mut self, bytes: &[u8], stored: bool) -> Result<()> {
         const FUSED_LIMIT: usize = 64;
         const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
         let len = bytes.len();
@@ -411,10 +432,10 @@ impl Text {
         };
         if let Some(is_ascii) = copied_ascii {
             if !is_ascii {
-                simdutf8::basic::from_utf8(bytes).ok().ok_or_else(|| {
-                    mark_unlikely();
-                    LimboError::Corrupt("TEXT value contains invalid UTF-8".into())
-                })?;
+                if let Cow::Owned(text) = text_of_bytes(bytes, stored)? {
+                    *self = Text::new(text);
+                    return Ok(());
+                }
             }
             let Cow::Owned(string) = &mut self.value else {
                 unreachable!("record bytes were copied into an owned string")
@@ -423,11 +444,7 @@ impl Text {
             unsafe { string.as_mut_vec().set_len(len) };
             self.subtype = TextSubtype::Text;
         } else {
-            let text = validate_utf8(bytes).ok_or_else(|| {
-                mark_unlikely();
-                LimboError::Corrupt("TEXT value contains invalid UTF-8".into())
-            })?;
-            self.do_extend(&text)?;
+            self.do_extend(&&*text_of_bytes(bytes, stored)?)?;
         }
         return Ok(());
 
@@ -2275,6 +2292,8 @@ pub struct ValueIterator<'a> {
     header_section: Cell<&'a [u8]>,
     /// Reference to data section only
     data_section: Cell<&'a [u8]>,
+    /// Whether the record is that of a b-tree cell: see [crate::raw_text].
+    stored: bool,
 }
 
 impl<'a> ValueIterator<'a> {
@@ -2305,7 +2324,22 @@ impl<'a> ValueIterator<'a> {
         Ok(Self {
             header_section: Cell::new(&payload[header_varint_len..header_size]),
             data_section: Cell::new(&payload[header_size..]),
+            stored: false,
         })
+    }
+
+    /// [Self::new] for the payload of a b-tree cell, to decode its values into
+    /// registers.
+    #[inline(always)]
+    pub(crate) fn of_cell(payload: &'a [u8]) -> Result<Self> {
+        let mut iter = Self::new(payload)?;
+        iter.stored = true;
+        Ok(iter)
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_stored(&self) -> bool {
+        self.stored
     }
 
     /// Returns `true` if the payload is empty or the record has no columns.
@@ -2552,6 +2586,7 @@ impl<'a> Clone for ValueIterator<'a> {
         Self {
             header_section: Cell::new(self.header_section.get()),
             data_section: Cell::new(self.data_section.get()),
+            stored: self.stored,
         }
     }
 }
@@ -2709,7 +2744,7 @@ impl<'a> Ord for ValueRef<'a> {
             (_, Self::Numeric(_)) => std::cmp::Ordering::Greater,
 
             (Self::Text(text_left), Self::Text(text_right)) => {
-                text_left.value.as_bytes().cmp(text_right.value.as_bytes())
+                raw_text::compare(text_left.value, text_right.value)
             }
             (Self::Text(_), Self::Blob(_)) => std::cmp::Ordering::Less,
             (Self::Blob(_), Self::Text(_)) => std::cmp::Ordering::Greater,
@@ -3327,12 +3362,8 @@ where
 
     turso_debug_assert!(data_start + string_len <= left_packed.len());
 
-    let serial_type = SerialType::try_from(first_serial_type)?;
-    let (lhs_value, _) = read_value(&left_packed[data_start..], serial_type)?;
-
-    let ValueRef::Text(lhs_text) = lhs_value else {
-        return compare_payload_generic(left_packed, right_unpacked, index_info, 0, tie_breaker);
-    };
+    let lhs_text = stored_text(left_packed, data_start, string_len)?;
+    let lhs_text = TextRef::new(&lhs_text, TextSubtype::Text);
 
     let collation = &index_info.key_info[0].collation;
     let comparison = collation.compare(ValueRef::Text(lhs_text), ValueRef::Text(rhs_text));
@@ -3439,6 +3470,7 @@ where
     }
 
     let mut field_idx = skip;
+    let mut lhs_text;
     let field_limit = right_unpacked.len().min(index_info.key_info.len());
 
     // assumes that that the `unpacked' iterator was not skipped outside this function call`
@@ -3456,6 +3488,11 @@ where
             SerialTypeKind::ConstInt0 => ValueRef::Numeric(Numeric::Integer(0)),
             SerialTypeKind::ConstInt1 => ValueRef::Numeric(Numeric::Integer(1)),
             SerialTypeKind::Null => ValueRef::Null,
+            SerialTypeKind::Text => {
+                lhs_text = stored_text(left_packed, data_pos, serial_type.size())?;
+                data_pos += serial_type.size();
+                ValueRef::Text(TextRef::new(&lhs_text, TextSubtype::Text))
+            }
             _ => {
                 let (value, field_size) = read_value(&left_packed[data_pos..], serial_type)?;
                 data_pos += field_size;
@@ -3478,6 +3515,19 @@ where
     }
 
     Ok(tie_breaker)
+}
+
+/// The TEXT value of `size` bytes at `start` of the b-tree cell's `payload`.
+#[inline]
+fn stored_text(payload: &[u8], start: usize, size: usize) -> Result<Cow<'_, str>> {
+    let bytes = start
+        .checked_add(size)
+        .and_then(|end| payload.get(start..end))
+        .ok_or_else(|| {
+            mark_unlikely();
+            LimboError::Corrupt("Invalid Text value".into())
+        })?;
+    text_of_bytes(bytes, true)
 }
 
 const I8_LOW: i64 = -128;

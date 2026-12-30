@@ -124,7 +124,39 @@ impl Registers {
         )
     }
 
-    /// Decode a value whose serial type was read separately from its data.
+    /// [Self::decode_column] for the payload of a b-tree cell.
+    #[inline(always)]
+    pub(crate) fn decode_cell_column(
+        &mut self,
+        payload: &[u8],
+        column: usize,
+        dest: usize,
+    ) -> crate::Result<bool> {
+        let nan_policy = self.nan_policy;
+        Ok(ValueIterator::of_cell(payload)?
+            .nth_into_register(column, &mut self.values[dest], nan_policy)
+            .transpose()?
+            .is_some())
+    }
+
+    /// [Self::decode_columns] for the payload of a b-tree cell.
+    #[inline]
+    pub(crate) fn decode_cell_columns(
+        &mut self,
+        payload: &[u8],
+        column: usize,
+        dests: std::ops::Range<usize>,
+    ) -> crate::Result<usize> {
+        let nan_policy = self.nan_policy;
+        ValueIterator::of_cell(payload)?.decode_into_registers_after(
+            column,
+            &mut self.values[dests],
+            nan_policy,
+        )
+    }
+
+    /// Decode a value of a b-tree cell whose serial type was read separately
+    /// from its data.
     #[inline]
     pub(crate) fn decode_serial(
         &mut self,
@@ -133,7 +165,8 @@ impl Registers {
         dest: usize,
     ) -> crate::Result<()> {
         let nan_policy = self.nan_policy;
-        decode_serial_type_into_register(serial_type, data, &mut self.values[dest], nan_policy)
+        let dest = &mut self.values[dest];
+        decode_serial_type_into_register(serial_type, data, dest, nan_policy, true)
     }
 
     /// Decode one column of a record held in a register into a distinct
