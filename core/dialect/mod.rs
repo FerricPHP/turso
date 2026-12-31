@@ -430,6 +430,10 @@ pub trait Dialect: Send + Sync + 'static {
     /// comma: the condition only sees `b` and `c`.
     fn join_condition_reads_only_tables_since_comma(&self) -> bool;
 
+    /// Whether an AND with the literal 0 is 0 before any name in it is looked
+    /// up, as SQLite's parser has it.
+    fn drops_and_with_zero(&self) -> bool;
+
     /// Whether a qualified name such as `x.y`, where no table in scope is
     /// named `x`, is reported as a missing table instead of a missing column.
     ///

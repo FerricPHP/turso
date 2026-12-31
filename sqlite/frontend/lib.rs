@@ -208,6 +208,10 @@ impl Dialect for SqliteDialect {
         false
     }
 
+    fn drops_and_with_zero(&self) -> bool {
+        true
+    }
+
     fn unknown_qualifier_is_missing_table(&self) -> bool {
         false
     }

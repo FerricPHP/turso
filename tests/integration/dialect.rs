@@ -971,6 +971,11 @@ impl Dialect for NoMinusForTextDialect {
         true
     }
 
+    // (An operand that is never computed is checked all the same.)
+    fn drops_and_with_zero(&self) -> bool {
+        false
+    }
+
     fn schema_builder(
         &self,
         enable_custom_types: bool,

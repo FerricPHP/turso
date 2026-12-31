@@ -192,6 +192,10 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
+    fn drops_and_with_zero(&self) -> bool {
+        false
+    }
+
     fn unknown_qualifier_is_missing_table(&self) -> bool {
         false
     }

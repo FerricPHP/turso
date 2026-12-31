@@ -530,6 +530,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn drops_and_with_zero(&self) -> bool {
+        false
+    }
+
     fn unknown_qualifier_is_missing_table(&self) -> bool {
         true
     }

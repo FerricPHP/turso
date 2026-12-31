@@ -1,0 +1,39 @@
+@database :memory:
+
+# SQLite's parser puts 0 in the place of an AND that has the literal 0 as an
+# operand (expr.c, sqlite3ExprAnd), before it looks at the names in the other.
+# With a function in the other operand that depends on the version of SQLite.
+
+setup rows {
+    CREATE TABLE t(k INTEGER PRIMARY KEY, v);
+    INSERT INTO t VALUES (1, 1), (2, 2), (3, 3);
+}
+
+@setup rows
+test and-with-zero-has-no-names {
+    SELECT k, nosuch AND 0, 0x0 AND t.nosuch, (00) AND (SELECT a FROM nosuch) FROM t WHERE k < 3;
+    SELECT count(*) FROM t WHERE v AND (nosuch AND 0);
+    SELECT NOT (v AND 0 AND nosuch) FROM t WHERE k = 1;
+}
+expect {
+    1|0|0|0
+    2|0|0|0
+    0
+    1
+}
+
+@setup rows
+test and-with-a-negative-zero-is-an-expression {
+    SELECT -0 AND nosuch FROM t;
+}
+expect error {
+    no such column: nosuch
+}
+
+@setup rows
+test or-with-one-is-an-expression {
+    SELECT 1 OR nosuch FROM t;
+}
+expect error {
+    no such column: nosuch
+}
