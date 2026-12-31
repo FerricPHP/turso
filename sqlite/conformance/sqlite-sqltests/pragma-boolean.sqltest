@@ -1,0 +1,31 @@
+@database :memory:
+
+# sqlite3GetBoolean(): ON, YES, TRUE and numbers, of which it takes one byte.
+
+test pragma-query-only-reads-a-boolean {
+    PRAGMA query_only = ON; PRAGMA query_only; PRAGMA query_only = no; PRAGMA query_only;
+    PRAGMA query_only = 'yes'; PRAGMA query_only; PRAGMA query_only = 256; PRAGMA query_only;
+    PRAGMA query_only = +1; PRAGMA query_only; PRAGMA query_only = 0.5; PRAGMA query_only;
+    PRAGMA query_only(0x1); PRAGMA query_only; PRAGMA query_only(-1); PRAGMA query_only;
+    PRAGMA query_only = '1x'; PRAGMA query_only; PRAGMA query_only = full; PRAGMA query_only;
+}
+expect {
+    1
+    0
+    1
+    0
+    1
+    0
+    1
+    0
+    1
+    0
+}
+
+test pragma-foreign-keys-reads-a-boolean {
+    PRAGMA foreign_keys = '0x1'; PRAGMA foreign_keys; PRAGMA foreign_keys = 256; PRAGMA foreign_keys;
+}
+expect {
+    1
+    0
+}

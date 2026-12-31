@@ -1567,6 +1567,38 @@ pub fn parse_string(expr: &Expr) -> Result<String> {
     }
 }
 
+/// The value of a PRAGMA that is on or off, as SQLite's sqlite3GetBoolean()
+/// reads it: ON, YES and TRUE, quoted or not, or a text that begins with a
+/// number whose lowest byte isn't 0. Anything else is off.
+pub fn pragma_boolean(expr: &Expr) -> bool {
+    let text = match expr {
+        Expr::Literal(ast::Literal::Numeric(text) | ast::Literal::Keyword(text)) => text.as_str(),
+        Expr::Name(name) | Expr::Id(name) => name.as_str(),
+        Expr::Unary(ast::UnaryOperator::Positive, number) => return pragma_boolean(number),
+        _ => return false,
+    };
+    if text.starts_with(|first: char| first.is_ascii_digit()) {
+        return leading_int32(text) & 0xff != 0;
+    }
+    ["on", "yes", "true"]
+        .iter()
+        .any(|word| text.eq_ignore_ascii_case(word))
+}
+
+/// The number that `text` begins with, or 0 when it doesn't fit in 32 bits
+/// (sqlite3GetInt32).
+fn leading_int32(text: &str) -> i32 {
+    let hex = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .filter(|digits| digits.starts_with(|first: char| first.is_ascii_hexdigit()));
+    let (digits, radix) = hex.map_or((text, 10), |digits| (digits, 16));
+    let end = digits
+        .find(|digit: char| !digit.is_digit(radix))
+        .unwrap_or(digits.len());
+    i32::from_str_radix(&digits[..end], radix).unwrap_or(0)
+}
+
 #[allow(unused)]
 pub fn parse_pragma_bool(expr: &Expr) -> Result<bool> {
     const TRUE_VALUES: &[&str] = &["yes", "true", "on"];
