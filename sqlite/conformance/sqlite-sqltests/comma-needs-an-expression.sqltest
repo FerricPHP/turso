@@ -1,0 +1,15 @@
+@database :memory:
+
+test comma-at-the-end-of-arguments {
+    SELECT max(1, 2, );
+}
+expect error {
+    near "\)": syntax error
+}
+
+test comma-at-the-end-of-an-in-list {
+    SELECT 1 IN (1, 2, );
+}
+expect error {
+    near "\)": syntax error
+}
