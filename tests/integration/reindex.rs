@@ -202,6 +202,99 @@ fn reindex_by_index_name_repairs_even_when_the_name_is_a_locale() {
     );
 }
 
+/// A WITHOUT ROWID table with rows whose order is the one of another collation.
+fn unsorted_without_rowid_table(rows: &[(&str, i64)]) -> crate::common::TempDatabase {
+    use crate::common::TempDatabase;
+
+    let db = TempDatabase::new_empty();
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(a TEXT PRIMARY KEY, b, c) WITHOUT ROWID")
+        .unwrap();
+    conn.execute("CREATE INDEX i ON t(b)").unwrap();
+    for (a, b) in rows {
+        conn.execute(format!(
+            "INSERT INTO t VALUES ('{a}', {b}, zeroblob(3 * length('{a}') * {b}))"
+        ))
+        .unwrap();
+    }
+    conn.start_nested();
+    let stmt = conn.prepare(
+        "UPDATE sqlite_schema SET sql = 'CREATE TABLE t(a TEXT COLLATE NOCASE PRIMARY KEY, b, c) WITHOUT ROWID' WHERE name = 't'",
+    );
+    conn.end_nested();
+    stmt.unwrap().run_ignore_rows().unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let path = db.path.clone();
+    drop(conn);
+    drop(db);
+    TempDatabase::new_with_existent(&path)
+}
+
+/// A WITHOUT ROWID table is the index of its PRIMARY KEY, so REINDEX sorts its
+/// rows too, and COLLATE of the key counts for every index of the table.
+#[test]
+fn reindex_sorts_the_rows_of_a_without_rowid_table() -> anyhow::Result<()> {
+    let keys: Vec<String> = (0..400)
+        .map(|i| {
+            let letter = char::from(if i % 2 == 0 { b'a' } else { b'A' } + (i * 7 % 26) as u8);
+            format!("{letter}{i:03}{}", "x".repeat(i % 90))
+        })
+        .collect();
+    let rows: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| (key.as_str(), i as i64 % 3))
+        .collect();
+    let mut sorted: Vec<_> = keys.iter().map(|key| key.to_lowercase()).collect();
+    sorted.sort();
+    for reindex in [
+        "REINDEX",
+        "REINDEX t",
+        "REINDEX main.t",
+        "REINDEX nocase",
+        "REINDEX sqlite_autoindex_t_1; REINDEX i",
+    ] {
+        let db = unsorted_without_rowid_table(&rows);
+        let conn = db.connect_limbo();
+        assert_ne!(query_rows(&conn, "PRAGMA integrity_check")?, vec!["ok"]);
+        conn.execute(reindex)?;
+        assert_eq!(
+            query_rows(&conn, "PRAGMA integrity_check")?,
+            vec!["ok"],
+            "{reindex}"
+        );
+        // With a column that the index doesn't have, so from the table.
+        assert_eq!(
+            query_rows(&conn, "SELECT lower(a) FROM t WHERE c IS NOT NULL")?,
+            sorted
+        );
+        assert_eq!(
+            query_rows(&conn, "SELECT count(*) FROM t WHERE a = 'A000'")?,
+            vec!["1"]
+        );
+    }
+    Ok(())
+}
+
+/// Two rows that have the same key in the new order end the statement, and the
+/// table keeps its rows.
+#[test]
+fn reindex_of_a_without_rowid_table_finds_equal_keys() -> anyhow::Result<()> {
+    let db = unsorted_without_rowid_table(&[("a", 1), ("B", 2), ("A", 3)]);
+    let conn = db.connect_limbo();
+    conn.execute("BEGIN")?;
+    conn.execute("CREATE TABLE u(a)")?;
+    let error = conn.execute("REINDEX t").unwrap_err();
+    assert_eq!(error.to_string(), "UNIQUE constraint failed: t.a");
+    conn.execute("COMMIT")?;
+    assert_eq!(
+        query_rows(&conn, "SELECT a FROM t WHERE c IS NOT NULL")?,
+        vec!["A", "B", "a"]
+    );
+    assert_eq!(query_rows(&conn, "SELECT count(*) FROM u")?, vec!["0"]);
+    Ok(())
+}
+
 /// If a WAL write fails after several B-tree clears, the statement must restore the table,
 /// indexes, and freelist.
 #[test]

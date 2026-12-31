@@ -7301,6 +7301,22 @@ impl BTreeTable {
         Ok(index)
     }
 
+    /// The WITHOUT ROWID table as the index of its PRIMARY KEY with the whole
+    /// rows, as REINDEX builds it again: the other stored columns follow the key
+    /// like [Index::primary_key]. As in SQLite they are BINARY there, whatever
+    /// the collation of the column is.
+    pub fn primary_key_index_with_rows(&self) -> Result<Index> {
+        let mut index = self.as_index()?;
+        for column in index.columns.drain(self.stored_key_columns().count()..) {
+            index.primary_key.try_reserve(1)?;
+            index.primary_key.push(IndexColumn {
+                collation: CollationSeq::Text(TextCollation::Binary),
+                ..column
+            });
+        }
+        Ok(index)
+    }
+
     /// The [Index::primary_key] of an index of this table with the key `columns`.
     /// Only CREATE INDEX keeps the order of a DESC column. The index of a UNIQUE
     /// constraint has it in ascending order, which SQLite's file format fixed.
