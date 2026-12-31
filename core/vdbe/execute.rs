@@ -15964,7 +15964,7 @@ pub fn op_read_cookie(
                 },
                 Cookie::DefaultPageCacheSize => header.default_page_cache_size.get() as i64,
                 Cookie::UserVersion => header.user_version.get().into(),
-                Cookie::SchemaVersion => header.schema_cookie.get().into(),
+                Cookie::SchemaVersion => i64::from(header.schema_cookie.get() as i32),
                 Cookie::LargestRootPageNumber => header.vacuum_mode_largest_root_page.get().into(),
                 Cookie::PageSize => header.page_size.get().into(),
                 Cookie::FreePageCount => header.freelist_pages.get().into(),
@@ -15993,7 +15993,7 @@ pub fn op_set_cookie(
             db,
             cookie,
             value,
-            p5: _,
+            p5,
         },
         insn
     );
@@ -16075,8 +16075,10 @@ pub fn op_set_cookie(
                     // snapshot on the connection. Flag that it needs updating.
                     connection.mark_temp_schema_did_change();
                 }
+                // The schemas of the other databases can't be read again in here.
+                let behind = u32::from(*p5) * u32::from(*db == crate::MAIN_DB_ID);
                 connection.with_database_schema_mut(*db, |schema| {
-                    schema.schema_version = *value as u32
+                    schema.schema_version = (*value as u32).wrapping_sub(behind)
                 })?;
                 header.schema_cookie = (*value as u32).into();
             }

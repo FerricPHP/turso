@@ -93,3 +93,47 @@ test pragma-cache-size-float-reads-leading-digits {
 expect {
     1000
 }
+
+test pragma-schema-version-is-written {
+    CREATE TABLE t(a);
+    PRAGMA schema_version = 70;
+    PRAGMA schema_version;
+    CREATE TABLE u(a);
+    PRAGMA schema_version;
+    PRAGMA schema_version = -1;
+    PRAGMA schema_version;
+    PRAGMA schema_version = 3;
+    PRAGMA schema_version;
+    SELECT count(*) FROM u;
+}
+expect {
+    70
+    71
+    -1
+    3
+    0
+}
+
+test pragma-schema-version-in-a-transaction {
+    CREATE TABLE t(a);
+    BEGIN;
+    CREATE TABLE u(a);
+    PRAGMA schema_version = 1;
+    SELECT count(*) FROM u;
+    ROLLBACK;
+    PRAGMA schema_version;
+    SELECT count(*) FROM sqlite_schema;
+    BEGIN;
+    PRAGMA schema_version = 9;
+    CREATE TABLE v(a);
+    COMMIT;
+    PRAGMA schema_version;
+    SELECT count(*) FROM v;
+}
+expect {
+    0
+    1
+    1
+    10
+    0
+}
