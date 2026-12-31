@@ -1739,7 +1739,7 @@ impl Connection {
         reparse_result?;
 
         let schema = self.schema.read().clone();
-        self.db.update_schema_if_newer(schema);
+        self.db.publish_schema_read(db_schema_version, schema);
         Ok(())
     }
 
@@ -2279,14 +2279,19 @@ impl Connection {
     }
 
     pub(crate) fn refresh_schema_for_reprepare(self: &Arc<Self>) -> Result<()> {
-        let in_snapshot_without_ddl = matches!(
-            self.get_tx_state(),
-            TransactionState::Read
-                | TransactionState::Write {
-                    schema_did_change: false
-                }
+        let tx_state = self.get_tx_state();
+        // This transaction's own changes are in no schema but this connection's and the file's.
+        let schema_did_change = matches!(
+            tx_state,
+            TransactionState::Write {
+                schema_did_change: true
+            }
         );
-        if self.mv_store().is_none() && in_snapshot_without_ddl {
+        let in_snapshot = matches!(
+            tx_state,
+            TransactionState::Read | TransactionState::Write { .. }
+        );
+        if self.mv_store().is_none() && in_snapshot {
             // Compile against the schema cookie in this connection's read snapshot. The schema
             // cache shared by all connections can be older (a writer's commit is visible before
             // it calls `publish_schema_if_newer`) or newer (another connection committed after
@@ -2303,7 +2308,7 @@ impl Connection {
             // Copy the shared schema when it matches the snapshot. Reparse only if neither the
             // connection's schema nor the shared one does.
             let shared_schema = self.db.schema.lock().clone();
-            if shared_schema.schema_version == cookie {
+            if shared_schema.schema_version == cookie && !schema_did_change {
                 *self.schema.write() = shared_schema;
             } else {
                 self.reparse_schema()?;

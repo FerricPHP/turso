@@ -4037,6 +4037,15 @@ impl Database {
         schema.clone()
     }
 
+    /// Publishes a schema read from the file because `seen`, the version published until then, is
+    /// not the one in the file. `PRAGMA schema_version = N` can make that a lower one.
+    pub(crate) fn publish_schema_read(&self, seen: u32, another: Arc<Schema>) {
+        let mut schema = self.schema.lock();
+        if schema.schema_version == seen || schema.schema_version < another.schema_version {
+            *schema = another;
+        }
+    }
+
     pub(crate) fn update_schema_if_newer(&self, another: Arc<Schema>) {
         let mut schema = self.schema.lock();
         if schema.schema_version < another.schema_version {

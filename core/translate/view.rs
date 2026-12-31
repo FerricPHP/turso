@@ -815,7 +815,7 @@ pub(super) fn translate_drop_view(
         db: database_id,
         cookie: Cookie::SchemaVersion,
         value: (schema_version + 1) as i32,
-        p5: 1, // update version
+        p5: 0,
     });
 
     program.epilogue(resolver.schema());

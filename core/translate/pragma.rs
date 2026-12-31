@@ -515,10 +515,20 @@ fn update_pragma(
             Ok(TransactionMode::Write)
         }
         PragmaName::SchemaVersion => {
-            // SQLite allowing this to be set is an incredibly stupid idea in my view.
-            // In "defensive mode", this is a silent nop. So let's emulate that always.
-            program.emit_insn(Insn::Noop {});
-            Ok(TransactionMode::None)
+            let data = parse_signed_number(&value)?;
+            let Some(version_value) = pragma_int_value(&value, &data) else {
+                bail_parse_error!("expected integer, got {:?}", data);
+            };
+
+            // `p5` leaves this connection's schema one version behind the file,
+            // so that the next statement reads it again.
+            program.emit_insn(Insn::SetCookie {
+                db: database_id,
+                cookie: Cookie::SchemaVersion,
+                value: version_value,
+                p5: 1,
+            });
+            Ok(TransactionMode::Write)
         }
         PragmaName::TableInfo => {
             // because we need control over the write parameter for the transaction,
