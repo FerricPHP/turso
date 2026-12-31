@@ -3586,6 +3586,15 @@ impl Connection {
         self.db.initialized()
     }
 
+    /// Has the cursors that are open on a database note their places. A query
+    /// goes on from there if something is rolled back next, as SQLite has it
+    /// (sqlite3BtreeSavepoint and sqlite3BtreeRollback call saveAllCursors).
+    /// Nothing is written for that, and no lock is taken.
+    pub fn save_open_cursors(&self, database_id: usize) -> Result<()> {
+        let pager = self.get_pager_from_database_index(&database_id)?;
+        pager.io.block(|| pager.cursors().save_all())
+    }
+
     pub fn get_pager_from_database_index(&self, index: &usize) -> Result<Arc<Pager>> {
         match *index {
             crate::MAIN_DB_ID => Ok(self.pager.load().clone()),

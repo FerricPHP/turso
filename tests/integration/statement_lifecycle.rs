@@ -316,6 +316,73 @@ fn trigger_program_reads_new_after_a_yield_inside_it() {
     );
 }
 
+/// A rollback replaces the pages under the cursors of an open query, which ends
+/// there. It goes on if the cursors have noted their places before, as SQLite
+/// has them do by itself (saveAllCursors).
+#[test]
+fn open_query_goes_on_after_a_rollback_if_its_place_was_noted() {
+    let io = Arc::new(MemoryIO::new());
+    let db = Database::open_file_with_flags(
+        io.clone(),
+        ":memory:places-of-an-open-query",
+        OpenFlags::default(),
+        DatabaseOpts::new().with_without_rowid(true),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    for sql in [
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b)",
+        "CREATE INDEX i ON t(b)",
+        "CREATE TABLE w(a TEXT PRIMARY KEY, b) WITHOUT ROWID",
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
+        "INSERT INTO w SELECT b, a FROM t",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for query in [
+        "SELECT a FROM t NOT INDEXED",
+        "SELECT a FROM t INDEXED BY i WHERE b > ''",
+        "SELECT b FROM w",
+    ] {
+        conn.execute("SAVEPOINT x").unwrap();
+        conn.execute("UPDATE t SET b = 'z' WHERE a = 1").unwrap();
+        conn.execute("DELETE FROM w WHERE b = 3").unwrap();
+        let mut stmt = conn.prepare(query).unwrap();
+        let mut rows = Vec::new();
+        loop {
+            match stmt.step().unwrap() {
+                turso_core::StepResult::IO => io.step().unwrap(),
+                turso_core::StepResult::Row => {
+                    rows.push(stmt.row().unwrap().get::<i64>(0).unwrap());
+                    if rows.len() == 1 {
+                        conn.save_open_cursors(turso_core::MAIN_DB_ID).unwrap();
+                        conn.execute("ROLLBACK TO x").unwrap();
+                    }
+                }
+                turso_core::StepResult::Done => break,
+                other => panic!("unexpected step result: {other:?}"),
+            }
+        }
+        drop(stmt);
+        conn.execute("RELEASE x").unwrap();
+        let expected = if query.contains("INDEXED BY") {
+            // The row under the cursor was the second one before the UPDATE.
+            vec![2, 3, 4]
+        } else {
+            vec![1, 2, 3, 4]
+        };
+        assert_eq!(rows, expected, "{query}");
+    }
+    assert_eq!(
+        get_rows(&conn, "PRAGMA integrity_check"),
+        vec![vec![Value::build_text("ok")]]
+    );
+}
+
 /// Delegates to `MemoryIO` and counts every `step` / `wait_for_completion`
 /// made while the test is inside `Statement::step`: that is the engine
 /// pumping I/O synchronously instead of yielding it to the caller.

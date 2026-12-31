@@ -1,10 +1,11 @@
 //! The b-tree cursors that are open on one pager, and the allocations that
 //! closed cursors leave for later cursors on the pager.
 
-use crate::storage::btree::{BTreeCursor, CursorTrait};
+use crate::return_if_io;
+use crate::storage::btree::{BTreeCursor, CursorTrait, SavePositionResult};
 use crate::storage::sqlite3_ondisk::PageSize;
 use crate::sync::Mutex;
-use crate::types::RecordBuf;
+use crate::types::{IOResult, IOResultOr, RecordBuf};
 
 /// The b-tree cursors that are open on one pager, by root page, and the
 /// allocations that closed cursors leave for later cursors on the pager.
@@ -156,6 +157,26 @@ impl CursorRegistry {
             .copied()
             .filter(|c| *c != except_handle)
             .collect()
+    }
+
+    /// saveAllCursors in btree.c, for all b-trees: every cursor notes its
+    /// place, and seeks it when it is used next. A cursor that has done so
+    /// stays as it is, so this can be called again after an IO yield.
+    pub(crate) fn save_all(&self) -> IOResultOr<()> {
+        let snapshot: smallvec::SmallVec<[RegisteredCursor; 8]> = {
+            let registry = self.cursors.lock();
+            registry.values().flat_map(|b| b.iter().copied()).collect()
+        };
+        for cursor in snapshot {
+            // SAFETY: see RegisteredCursor's invariant.
+            let outcome =
+                unsafe { return_if_io!(cursor.as_mut().try_save_position_for_external_balance()) };
+            if outcome == SavePositionResult::MustInvalidate {
+                // SAFETY: see RegisteredCursor's invariant.
+                unsafe { cursor.as_mut().invalidate_btree_cache() };
+            }
+        }
+        Ok(IOResult::Done(()))
     }
 
     /// Invalidate every cursor's page stack. Called from rollback — pinned
