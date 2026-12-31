@@ -1124,7 +1124,7 @@ fn find_reindex_index_in_db(
     resolver.with_schema(database_id, |schema| {
         for id in schema.namespace_ids() {
             let namespace = NamespaceRef { database_id, id };
-            if let Some(index) = find_index_by_name(schema, id, index_name)? {
+            if let Some(index) = find_index_by_name(schema, id, index_name, resolver.catalog.typer_if_any())? {
                 let Some(table) = schema.get_btree_table(id, &index.table_name) else {
                     return Ok(None);
                 };

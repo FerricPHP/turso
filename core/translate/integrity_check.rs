@@ -22,7 +22,10 @@ use crate::{
     },
     HashSet,
 };
-use crate::{types::StrictType, Result};
+use crate::{
+    types::{KeyInfo, StrictType},
+    Result,
+};
 use compact_str::CompactString;
 
 /// Maximum number of errors to report with integrity check. If we exceed this number we will
@@ -336,6 +339,8 @@ fn translate_integrity_check_for_schema(
 
         let table_empty_label = program.allocate_label();
         let loop_start_label = program.allocate_label();
+        let key_registers =
+            (!quick && !btree_table.has_rowid).then(|| emit_no_previous_key(program, btree_table));
 
         program.emit_insn(Insn::Rewind {
             cursor_id: table_cursor_id,
@@ -347,6 +352,17 @@ fn translate_integrity_check_for_schema(
             register: row_number_reg,
             value: 1,
         });
+
+        if let Some(key_registers) = key_registers {
+            emit_key_order_check(
+                program,
+                resolver,
+                &registers,
+                btree_table,
+                table_cursor_id,
+                key_registers,
+            )?;
+        }
 
         // check for NOT NULL columns, plus all non-IPK columns in strict tables
         let checked_columns = btree_table
@@ -725,6 +741,69 @@ impl Registers {
             remaining_errors,
         }
     }
+}
+
+/// Makes registers for the PRIMARY KEY of the current row of a WITHOUT ROWID
+/// table and, after them, for the one of the row before it, which is NULL.
+fn emit_no_previous_key(program: &mut ProgramBuilder, table: &BTreeTable) -> usize {
+    let count = table.stored_key_columns().count();
+    let key = program.alloc_registers(2 * count);
+    program.emit_null(key + count, Some(key + 2 * count - 1));
+    key
+}
+
+/// Reports a row of a WITHOUT ROWID table whose PRIMARY KEY isn't greater than
+/// the one of the row before it. `key` is what [emit_no_previous_key] made.
+fn emit_key_order_check(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    registers: &Registers,
+    table: &BTreeTable,
+    table_cursor_id: CursorID,
+    key: usize,
+) -> Result<()> {
+    let mut key_info = Vec::new();
+    for (i, column) in table.stored_key_columns().enumerate() {
+        emit_stored_column(program, table_cursor_id, column.position, key + i);
+        key_info.push(KeyInfo {
+            sort_order: column.order,
+            collation: column.collation,
+            nulls_order: None,
+        });
+    }
+    let count = key_info.len();
+    let previous = key + count;
+    let in_order = program.allocate_label();
+    let out_of_order = program.allocate_label();
+    // No column of the key is NULL.
+    program.emit_insn(Insn::IsNull {
+        reg: previous,
+        target_pc: in_order,
+    });
+    program.emit_insn(Insn::Compare {
+        start_reg_a: key,
+        start_reg_b: previous,
+        count,
+        key_info,
+    });
+    program.emit_insn(Insn::Jump {
+        target_pc_lt: out_of_order,
+        target_pc_eq: out_of_order,
+        target_pc_gt: in_order,
+    });
+    program.preassign_label_to_next_insn(out_of_order);
+    program.emit_string8(
+        format!("row not in PRIMARY KEY order for {}", table.name.as_str()),
+        registers.message,
+    );
+    emit_integrity_result_row(program, registers);
+    program.preassign_label_to_next_insn(in_order);
+    program.emit_insn(Insn::Copy {
+        src_reg: key,
+        dst_reg: previous,
+        extra_amount: count - 1,
+    });
+    Ok(())
 }
 
 fn emit_strict_type_check(
