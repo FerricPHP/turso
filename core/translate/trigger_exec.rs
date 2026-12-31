@@ -10,7 +10,7 @@ use crate::translate::expr::WalkControl;
 use crate::translate::plan::{ColumnMask, QueryDestination};
 use crate::translate::select::translate_select;
 use crate::translate::subquery::{
-    emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause,
+    emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause, SubqueryRun,
 };
 use crate::translate::{
     build_program,
@@ -1118,6 +1118,7 @@ fn emit_trigger_when_clause(
             *plan,
             &subquery.query_type,
             true, // always re-evaluate: trigger WHEN is checked per-row
+            SubqueryRun::WhenRead,
         )?;
     }
 

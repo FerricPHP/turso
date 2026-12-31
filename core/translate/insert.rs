@@ -53,7 +53,7 @@ use crate::{
         stmt_journal::{any_index_or_ipk_has_replace, set_insert_stmt_journal_flags},
         subquery::{
             emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery,
-            plan_subqueries_from_returning,
+            plan_subqueries_from_returning, SubqueryRun,
         },
         trigger_exec::{
             columns_modified_by_triggers, fire_trigger, get_triggers_including_temp,
@@ -1288,6 +1288,7 @@ pub(crate) fn emit_returning_subqueries(
                 *subquery_plan,
                 &subquery.query_type,
                 subquery.correlated || rerun_for_target_scan,
+                SubqueryRun::WhenRead,
             )?;
         }
         Ok(())

@@ -46,7 +46,9 @@ use crate::{
             Operation, OuterQueryReference, QueryDestination, ResultSetColumn, Scan, Search,
             SubqueryEvalPhase, TableReferences, UpdatePlan, UpdateSetClause,
         },
-        subquery::{emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery},
+        subquery::{
+            emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery, SubqueryRun,
+        },
         trigger_exec::{
             fire_trigger, get_triggers_including_temp, has_triggers_including_temp, TriggerContext,
         },
@@ -1314,6 +1316,7 @@ fn emit_update_insns<'a>(
             *subquery_plan,
             &subquery.query_type,
             subquery.correlated,
+            SubqueryRun::WhenRead,
         )?;
     }
 
@@ -2272,6 +2275,7 @@ fn emit_update_insns<'a>(
                             *subquery_plan,
                             &subquery.query_type,
                             subquery.correlated || rerun_for_target_scan,
+                            SubqueryRun::WhenRead,
                         )?;
                     }
                     Ok(())

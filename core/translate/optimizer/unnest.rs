@@ -305,14 +305,8 @@ fn try_rewrite_in(
     // any inner WHERE expression can fail. JSON is only one example; the same
     // rule applies to any function or operator that can return an error.
     if inner_plan.result_columns.len() != 1
-        || expression_can_fail_on_input(
-            &left,
-            &TypeEnv::new(Some(&plan.table_references), resolver),
-        )
-        || expression_can_fail_on_input(
-            &right,
-            &TypeEnv::new(Some(&inner_plan.table_references), resolver),
-        )
+        || expression_or_its_subquery_can_fail(&left, plan, resolver)
+        || expression_or_its_subquery_can_fail(&right, inner_plan, resolver)
     {
         return Ok(false);
     }
@@ -1015,10 +1009,111 @@ fn aggregate_can_run_for_unused_rows(plan: &SelectPlan, resolver: &Resolver<'_>)
         .iter()
         .flat_map(|aggregate| aggregate.input_exprs());
     let filter_expressions = plan.where_clause.iter().map(|term| &term.expr);
-    let env = TypeEnv::new(Some(&plan.table_references), resolver);
     !aggregate_expressions
         .chain(filter_expressions)
-        .any(|expr| expression_can_fail_on_input(expr, &env))
+        .any(|expr| expression_or_its_subquery_can_fail(expr, plan, resolver))
+}
+
+/// Whether `expr`, an expression of `plan`, can be an error for some rows, or
+/// a subquery in it can. A subquery runs when it is read, so its error depends
+/// on which rows are looked at, as that of a function does.
+fn expression_or_its_subquery_can_fail(
+    expr: &Expr,
+    plan: &SelectPlan,
+    resolver: &Resolver<'_>,
+) -> bool {
+    expression_can_fail_on_input(expr, &TypeEnv::new(Some(&plan.table_references), resolver))
+        || plan.non_from_clause_subqueries.iter().any(|subquery| {
+            expr_references_subquery_id(expr, subquery.internal_id)
+                && match &subquery.state {
+                    SubqueryState::Unevaluated {
+                        plan: Some(subquery_plan),
+                    } => plan_can_fail(subquery_plan, resolver),
+                    _ => true,
+                }
+        })
+}
+
+/// Whether running `plan` can be an error, for the rows that are in its tables.
+pub(crate) fn plan_can_fail(plan: &Plan, resolver: &Resolver<'_>) -> bool {
+    match plan {
+        Plan::Select(select) => select_can_fail(select, resolver),
+        Plan::CompoundSelect {
+            left, right_most, ..
+        } => {
+            select_can_fail(right_most, resolver)
+                || left
+                    .iter()
+                    .any(|(select, _)| select_can_fail(select, resolver))
+        }
+        Plan::RecursiveCte(_) | Plan::Delete(_) | Plan::Update(_) => true,
+    }
+}
+
+fn select_can_fail(plan: &SelectPlan, resolver: &Resolver<'_>) -> bool {
+    let env = TypeEnv::new(Some(&plan.table_references), resolver);
+    let mut expressions = plan
+        .result_columns
+        .iter()
+        .map(|column| &column.expr)
+        .chain(plan.where_clause.iter().map(|term| &term.expr))
+        .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
+        .chain(
+            plan.limit
+                .iter()
+                .chain(&plan.offset)
+                .map(|expr| expr.as_ref()),
+        )
+        .chain(plan.values.iter().flatten().map(|expr| expr.as_ref()))
+        .chain(plan.group_by.iter().flat_map(|group_by| {
+            group_by
+                .exprs
+                .iter()
+                .chain(group_by.having.iter().flatten())
+        }));
+    // An aggregate such as sum() can overflow, and its call is a function in
+    // `expressions`, too. count(), min() and max() of columns can't fail.
+    let is_aggregate_that_cannot_fail = |expr: &Expr| {
+        plan.aggregates.iter().any(|aggregate| {
+            exprs_are_equivalent(expr, &aggregate.original_expr)
+                && matches!(
+                    aggregate.func,
+                    AggFunc::Avg
+                        | AggFunc::Count
+                        | AggFunc::Count0
+                        | AggFunc::Max
+                        | AggFunc::Min
+                        | AggFunc::Total
+                )
+                && !aggregate
+                    .input_exprs()
+                    .any(|input| expression_can_fail_on_input(input, &env))
+        })
+    };
+    plan.window.is_some()
+        || expressions.any(|expr| {
+            expression_can_fail_on_input(expr, &env) && !is_aggregate_that_cannot_fail(expr)
+        })
+        || plan
+            .non_from_clause_subqueries
+            .iter()
+            .any(|subquery| match &subquery.state {
+                SubqueryState::Unevaluated {
+                    plan: Some(subquery_plan),
+                } => plan_can_fail(subquery_plan, resolver),
+                _ => true,
+            })
+        || plan
+            .table_references
+            .joined_tables()
+            .iter()
+            .any(|table| match &table.table {
+                crate::schema::Table::FromClauseSubquery(subquery) => {
+                    plan_can_fail(&subquery.plan, resolver)
+                }
+                crate::schema::Table::Virtual(_) => true,
+                _ => false,
+            })
 }
 
 /// Return the result for no input rows, if it is known.
@@ -1315,9 +1410,8 @@ fn can_rewrite_as_semi_join(plan: &SelectPlan, resolver: &Resolver<'_>) -> Resul
         return Ok(false);
     }
 
-    let env = TypeEnv::new(Some(&plan.table_references), resolver);
     for term in &plan.where_clause {
-        if expression_can_fail_on_input(&term.expr, &env)
+        if expression_or_its_subquery_can_fail(&term.expr, plan, resolver)
             || expr_is_nondeterministic(&term.expr, resolver)?
         {
             return Ok(false);

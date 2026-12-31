@@ -10,6 +10,7 @@ use crate::translate::catalog::{AggregateClauses, CatalogContext, WrittenCall};
 use crate::translate::expand::{append_table_star, expand_star, CteScope};
 use crate::translate::expr::custom_type_operators::argument_types;
 use crate::translate::expr::walk::for_each_child_mut;
+use crate::translate::optimizer::unnest::plan_can_fail;
 use crate::translate::plan::{
     alias_or_stored_name, is_schema_table, merge_columns, resolve_unqualified_column_except,
     unqualified_column_sources, ColumnLookup, ColumnUsedMask, NonFromClauseSubquery,
@@ -2602,6 +2603,7 @@ fn bind_subquery(
         not_in,
         query_type: query_type.clone(),
     };
+    let can_fail = plan_can_fail(&plan, resolver);
     query.subqueries.borrow_mut().push(NonFromClauseSubquery {
         internal_id: subquery_id,
         same_query,
@@ -2614,6 +2616,8 @@ fn bind_subquery(
         eval_phase: scope.clause.phase_floor(),
         reads_aggregate: reads.into_inner().aggregate_owner,
         preferred_eval_after_table: None,
+        is_read_for_each_input_row: false,
+        can_fail,
     });
     Ok(())
 }

@@ -5,7 +5,7 @@ use crate::translate::emitter::Resolver;
 use crate::translate::expr::{expr_vector_size, translate_expr, BindScope};
 use crate::translate::plan::EvalAt;
 use crate::translate::subquery::{
-    emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause,
+    emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause, SubqueryRun,
 };
 use crate::vdbe::builder::ProgramBuilder;
 use crate::vdbe::insn::Insn;
@@ -70,6 +70,7 @@ pub fn translate_vacuum(
                     *plan,
                     &subquery.query_type,
                     false,
+                    SubqueryRun::WhenRead,
                 )?;
             }
             let dest_reg = program.alloc_register();

@@ -394,6 +394,7 @@ fn translate_subquery_result_expr(
     else {
         unreachable!("translate_subquery_result_expr expects Expr::SubqueryResult");
     };
+    program.emit_run_subquery_before_read(query_type);
     match query_type {
         SubqueryType::Exists { result_reg } => {
             program.emit_insn(Insn::Copy {

@@ -20,7 +20,7 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode          p1  p2  p3  p4                 p5  comment
-   0  Init             0  53   0                      0  Start at 53
+   0  Init             0  57   0                      0  Start at 57
    1  OpenEphemeral    1   1   0                      0  cursor=1 is_table=true
    2  OpenEphemeral    0   1   0                      0  cursor=0 is_table=true
    3  OpenRead         2   2   0  k(3,B,B,B)          0  table=t, root=2, iDb=0
@@ -33,48 +33,52 @@ addr  opcode          p1  p2  p3  p4                 p5  comment
   10    Insert         0   5   2  ephemeral_scratch   6  intkey=r[2] data=r[5]
   11  Next             2   6   0                      0
   12  OpenWrite        2   2   0                      0  root=2; iDb=0
-  13  Rewind           0  47   0                      0  Rewind table ephemeral(ephemeral_scratch)
+  13  Rewind           0  51   0                      0  Rewind table ephemeral(ephemeral_scratch)
   14    RowId          0   6   0                      0  r[6]=ephemeral(ephemeral_scratch).rowid
-  15    NotExists      2  46   6                      0
+  15    NotExists      2  50   6                      0
   16    Null           0   7   0                      0  r[7]=NULL
   17    Column         2   1   8                      0  r[8]=t.grp
   18    Column         2   2  10                      0  r[10]=t.val
   19    Add           10  11   9                      0  r[9]=r[10]+r[11]
   20    Affinity       7   3   0                      0  r[7..10] = D, D, D
   21    MakeRecord     7   3  12                      0  r[12]=mkrec(r[7..9])
-  22    NotExists      2  46   6                      0
+  22    NotExists      2  50   6                      0
   23    Delete         2   0   0  t                   0
   24    Insert         2  12   6  t                   3  intkey=r[6] data=r[12]
-  25    BeginSubrtn   13   0   0                      0  r[13]=NULL
-  26    Null           0   1   0                      0  r[1]=NULL
-  27    Null           0  15   0                      0  r[15]=NULL
-  28    Integer        1  16   0                      0  r[16]=1; LIMIT counter
-  29    IfNot         16  40   0                      0  if !r[16] goto 40
-  30    OpenRead       3   2   0  k(3,B,B,B)          0  table=t, root=2, iDb=0
-  31    Rewind         3  36   0                      0  Rewind table t
-  32      Column       3   2  18                      0  r[18]=t.val
-  33      Lt          18  19  35  Binary              0  if r[18]<r[19] goto 35
-  34      AggStep      0  20  15  count               0  accum=r[15] step(r[20])
-  35    Next           3  32   0                      1
-  36    AggFinal       0  15   0  count               0  accum=r[15]
-  37    Copy          15  14   0                      0  r[14]=r[15]
-  38    Copy          14   1   0                      0  r[1]=r[14]
-  39    DecrJumpZero  16  40   0                      0  if (--r[16]==0) goto 40
-  40    Return        13   0   1                      0
-  41    RowId          2  21   0                      0  r[21]=t.rowid
-  42    Copy           1  22   0                      0  r[22]=r[1]
-  43    MakeRecord    21   2  23                      0  r[23]=mkrec(r[21..22])
-  44    NewRowid       1  24   0                      0  r[24]=rowid
-  45    Insert         1  23  24                      4  intkey=r[24] data=r[23]
-  46  Next             0  14   0                      1
-  47  FkCheck          0   0   0                      0
-  48  Rewind           1  52   0                      0  Rewind  ephemeral(t)
-  49    ColumnRange    1   0  25  2                   0  r[25..26]=ephemeral(t).id..(SELECT count(*) FROM t WHERE val >= 21)
-  50    ResultRow     25   2   0                      0  output=r[25..26]
-  51  Next             1  49   0                      0
-  52  Halt             0   0   0                      0
-  53  Transaction      0   2   1                      0  iDb=0 tx_mode=Write
-  54  Integer          1  11   0                      0  r[11]=1
-  55  Integer         21  19   0                      0  r[19]=21
-  56  Integer          1  20   0                      0  r[20]=1
-  57  Goto             0   1   0                      0
+  25    Integer        0  14   0                      0  r[14]=0
+  26    Goto           0  43   0                      0
+  27    Null           0   1   0                      0  r[1]=NULL
+  28    Null           0  16   0                      0  r[16]=NULL
+  29    Integer        1  17   0                      0  r[17]=1; LIMIT counter
+  30    IfNot         17  41   0                      0  if !r[17] goto 41
+  31    OpenRead       3   2   0  k(3,B,B,B)          0  table=t, root=2, iDb=0
+  32    Rewind         3  37   0                      0  Rewind table t
+  33      Column       3   2  19                      0  r[19]=t.val
+  34      Lt          19  20  36  Binary              0  if r[19]<r[20] goto 36
+  35      AggStep      0  21  16  count               0  accum=r[16] step(r[21])
+  36    Next           3  33   0                      1
+  37    AggFinal       0  16   0  count               0  accum=r[16]
+  38    Copy          16  15   0                      0  r[15]=r[16]
+  39    Copy          15   1   0                      0  r[1]=r[15]
+  40    DecrJumpZero  17  41   0                      0  if (--r[17]==0) goto 41
+  41    Integer        1  14   0                      0  r[14]=1
+  42    Return        13   0   0                      0
+  43    RowId          2  22   0                      0  r[22]=t.rowid
+  44    If            14  46   0                      0  if r[14] goto 46
+  45    Gosub         13  27   0                      0
+  46    Copy           1  23   0                      0  r[23]=r[1]
+  47    MakeRecord    22   2  24                      0  r[24]=mkrec(r[22..23])
+  48    NewRowid       1  25   0                      0  r[25]=rowid
+  49    Insert         1  24  25                      4  intkey=r[25] data=r[24]
+  50  Next             0  14   0                      1
+  51  FkCheck          0   0   0                      0
+  52  Rewind           1  56   0                      0  Rewind  ephemeral(t)
+  53    ColumnRange    1   0  26  2                   0  r[26..27]=ephemeral(t).id..(SELECT count(*) FROM t WHERE val >= 21)
+  54    ResultRow     26   2   0                      0  output=r[26..27]
+  55  Next             1  53   0                      0
+  56  Halt             0   0   0                      0
+  57  Transaction      0   2   1                      0  iDb=0 tx_mode=Write
+  58  Integer          1  11   0                      0  r[11]=1
+  59  Integer         21  20   0                      0  r[20]=21
+  60  Integer          1  21   0                      0  r[21]=1
+  61  Goto             0   1   0                      0

@@ -567,15 +567,20 @@ pub(super) fn emit_unmatched_row_conditions_and_loop<'a>(
     for subquery in plan.non_from_clause_subqueries.iter() {
         if let SubqueryState::Evaluated {
             evaluated_at: EvalAt::Loop(loop_index),
-            subroutine: Some(subroutine),
+            subroutine,
             ..
         } = &subquery.state
         {
-            if *loop_index == probe_join_index {
+            if *loop_index != probe_join_index {
+                continue;
+            }
+            if let Some(subroutine) = subroutine {
                 program.emit_insn(Insn::Gosub {
                     target_pc: subroutine.label,
                     return_reg: subroutine.return_reg,
                 });
+            } else {
+                program.emit_run_subquery_again(&subquery.query_type);
             }
         }
     }

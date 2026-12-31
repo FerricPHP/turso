@@ -32,78 +32,82 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode            p1  p2  p3  p4              p5  comment
-   0  Init               0  73   0                   0  Start at 73
+   0  Init               0  77   0                   0  Start at 77
    1  OpenRead           0   7   0  k(5,B,B,B,B,B)   0  table=employees, root=7, iDb=0
-   2  Rewind             0  72   0                   0  Rewind table employees
-   3    BeginSubrtn      5   0   0                   0  r[5]=NULL
-   4    Null             0   1   0                   0  r[1]=NULL
-   5    Once            52   0   0                   0  goto 52
-   6    OpenEphemeral    1   0   0                   0  cursor=1 is_table=false
-   7    Null             0  13   0                   0  r[13]=NULL
-   8    SorterOpen       2   2   0  k(1,B)           0  cursor=2
-   9    Integer          0  10   0                   0  r[10]=0; clear group by abort flag
-  10    Null             0  11   0                   0  r[11]=NULL; initialize group by comparison registers to NULL
-  11    Gosub           17  49   0                   0  ; go to clear accumulator subroutine
-  12    OpenRead         4   7   0  k(5,B,B,B,B,B)   0  table=employees, root=7, iDb=0
-  13    Rewind           4  19   0                   0  Rewind table employees
-  14      ColumnRange    4   3  15  2                0  r[15..16]=employees.department..salary
-  15      RealAffinity  16   0   0                   0
-  16      MakeRecord    15   2  14                   0  r[14]=mkrec(r[15..16])
-  17      SorterInsert   2  14   0  0                0  key=r[14]
-  18    Next             4  14   0                   1
-  19    OpenPseudo       3  14   2                   0  2 columns in r[14]
-  20    SorterSort       2  35   0                   0
-  21      SorterData     2  14   3                   0  r[14]=data
-  22      Column         3   0  18                   0  r[18]=pseudo.column 0
-  23      Compare       11  18   1  k(1, Binary)     0  r[11..11]==r[18..18]
-  24      Jump          25  29  25                   0  ; start new group if comparison is not equal
-  25      Gosub          8  39   0                   0  ; check if ended group had data, and output if so
-  26      Move          18  11   1                   0  r[11..11]=r[18..18]
-  27      IfPos         10  52   0                   0  r[10]>0 -> r[10]-=0, goto 52; check abort flag
-  28      Gosub         17  49   0                   0  ; goto clear accumulator subroutine
-  29      Column         3   1  19                   0  r[19]=pseudo.column 1
-  30      AggStep        0  19  13  avg              0  accum=r[13] step(r[19])
-  31      If             9  33   0                   0  if r[9] goto 33; don't emit group columns if continuing existing group
-  32      Column         3   0  12                   0  r[12]=pseudo.column 0
-  33      Integer        1   9   0                   0  r[9]=1; indicate data in accumulator
-  34    SorterNext       2  21   0                   0
-  35    Gosub            8  39   0                   0  ; emit row for final group
-  36    Goto             0  52   0                   0  ; group by finished
-  37    Integer          1  10   0                   0  r[10]=1
-  38    Return           8   0   0                   0
-  39    IfPos            9  41   0                   0  r[9]>0 -> r[9]-=0, goto 41; output group by row subroutine start
-  40    Return           8   0   0                   0
-  41    AggFinal         0  13   0  avg              0  accum=r[13]
-  42    Copy            12   6   0                   0  r[6]=r[12]
+   2  Rewind             0  76   0                   0  Rewind table employees
+   3    Integer          0   6   0                   0  r[6]=0
+   4    Goto             0  65   0                   0
+   5    Null             0   1   0                   0  r[1]=NULL
+   6    Once            53   0   0                   0  goto 53
+   7    OpenEphemeral    1   0   0                   0  cursor=1 is_table=false
+   8    Null             0  14   0                   0  r[14]=NULL
+   9    SorterOpen       2   2   0  k(1,B)           0  cursor=2
+  10    Integer          0  11   0                   0  r[11]=0; clear group by abort flag
+  11    Null             0  12   0                   0  r[12]=NULL; initialize group by comparison registers to NULL
+  12    Gosub           18  50   0                   0  ; go to clear accumulator subroutine
+  13    OpenRead         4   7   0  k(5,B,B,B,B,B)   0  table=employees, root=7, iDb=0
+  14    Rewind           4  20   0                   0  Rewind table employees
+  15      ColumnRange    4   3  16  2                0  r[16..17]=employees.department..salary
+  16      RealAffinity  17   0   0                   0
+  17      MakeRecord    16   2  15                   0  r[15]=mkrec(r[16..17])
+  18      SorterInsert   2  15   0  0                0  key=r[15]
+  19    Next             4  15   0                   1
+  20    OpenPseudo       3  15   2                   0  2 columns in r[15]
+  21    SorterSort       2  36   0                   0
+  22      SorterData     2  15   3                   0  r[15]=data
+  23      Column         3   0  19                   0  r[19]=pseudo.column 0
+  24      Compare       12  19   1  k(1, Binary)     0  r[12..12]==r[19..19]
+  25      Jump          26  30  26                   0  ; start new group if comparison is not equal
+  26      Gosub          9  40   0                   0  ; check if ended group had data, and output if so
+  27      Move          19  12   1                   0  r[12..12]=r[19..19]
+  28      IfPos         11  53   0                   0  r[11]>0 -> r[11]-=0, goto 53; check abort flag
+  29      Gosub         18  50   0                   0  ; goto clear accumulator subroutine
+  30      Column         3   1  20                   0  r[20]=pseudo.column 1
+  31      AggStep        0  20  14  avg              0  accum=r[14] step(r[20])
+  32      If            10  34   0                   0  if r[10] goto 34; don't emit group columns if continuing existing group
+  33      Column         3   0  13                   0  r[13]=pseudo.column 0
+  34      Integer        1  10   0                   0  r[10]=1; indicate data in accumulator
+  35    SorterNext       2  22   0                   0
+  36    Gosub            9  40   0                   0  ; emit row for final group
+  37    Goto             0  53   0                   0  ; group by finished
+  38    Integer          1  11   0                   0  r[11]=1
+  39    Return           9   0   0                   0
+  40    IfPos           10  42   0                   0  r[10]>0 -> r[10]-=0, goto 42; output group by row subroutine start
+  41    Return           9   0   0                   0
+  42    AggFinal         0  14   0  avg              0  accum=r[14]
   43    Copy            13   7   0                   0  r[7]=r[13]
-  44    Copy             6  21   1                   0  r[21]=r[6]
-  45    Sequence         1  23   0                   0
-  46    MakeRecord      21   3  20                   0  r[20]=mkrec(r[21..23]); for ephemeral_subquery_t4
-  47    IdxInsert        1  20   0                   8  key=r[20]
-  48    Return           8   0   0                   0
-  49    Null             0  12  13                   0  r[12..13]=NULL; clear accumulator subroutine start
-  50    Integer          0   9   0                   0  r[9]=0
-  51    Return          17   0   0                   0
-  52    Integer          1  25   0                   0  r[25]=1; LIMIT counter
-  53    IfNot           25  62   0                   0  if !r[25] goto 62
-  54    Column           0   3  26                   0  r[26]=employees.department
-  55    IsNull          26  62   0                   0  if (r[26]==NULL) goto 62
-  56    SeekGE           1  62  26                   0  key=[26..26]
-  57      IdxGT          1  62  26                   0  key=[26..26]
-  58      Column         1   1  24                   0  r[24]=ephemeral(ephemeral_subquery_t4).avg_salary
-  59      Copy          24   1   0                   0  r[1]=r[24]
-  60      DecrJumpZero  25  62   0                   0  if (--r[25]==0) goto 62
-  61    Next             1  57   0                   0
-  62    Return           5   0   1                   0
-  63    Column           0   4  28                   0  r[28]=employees.salary
-  64    RealAffinity    28   0   0                   0
-  65    Copy             1  29   0                   0  r[29]=r[1]
-  66    Le              28  29  71  Binary           0  if r[28]<=r[29] goto 71
-  67    Column           0   1   2                   0  r[2]=employees.name
-  68    ColumnRange      0   3   3  2                0  r[3..4]=employees.department..salary
-  69    RealAffinity     4   0   0                   0
-  70    ResultRow        2   3   0                   0  output=r[2..4]
-  71  Next               0   3   0                   1
-  72  Halt               0   0   0                   0
-  73  Transaction        0   1  11                   0  iDb=0 tx_mode=Read
-  74  Goto               0   1   0                   0
+  44    Copy            14   8   0                   0  r[8]=r[14]
+  45    Copy             7  22   1                   0  r[22]=r[7]
+  46    Sequence         1  24   0                   0
+  47    MakeRecord      22   3  21                   0  r[21]=mkrec(r[22..24]); for ephemeral_subquery_t4
+  48    IdxInsert        1  21   0                   8  key=r[21]
+  49    Return           9   0   0                   0
+  50    Null             0  13  14                   0  r[13..14]=NULL; clear accumulator subroutine start
+  51    Integer          0  10   0                   0  r[10]=0
+  52    Return          18   0   0                   0
+  53    Integer          1  26   0                   0  r[26]=1; LIMIT counter
+  54    IfNot           26  63   0                   0  if !r[26] goto 63
+  55    Column           0   3  27                   0  r[27]=employees.department
+  56    IsNull          27  63   0                   0  if (r[27]==NULL) goto 63
+  57    SeekGE           1  63  27                   0  key=[27..27]
+  58      IdxGT          1  63  27                   0  key=[27..27]
+  59      Column         1   1  25                   0  r[25]=ephemeral(ephemeral_subquery_t4).avg_salary
+  60      Copy          25   1   0                   0  r[1]=r[25]
+  61      DecrJumpZero  26  63   0                   0  if (--r[26]==0) goto 63
+  62    Next             1  58   0                   0
+  63    Integer          1   6   0                   0  r[6]=1
+  64    Return           5   0   0                   0
+  65    Column           0   4  29                   0  r[29]=employees.salary
+  66    RealAffinity    29   0   0                   0
+  67    If               6  69   0                   0  if r[6] goto 69
+  68    Gosub            5   5   0                   0
+  69    Copy             1  30   0                   0  r[30]=r[1]
+  70    Le              29  30  75  Binary           0  if r[29]<=r[30] goto 75
+  71    Column           0   1   2                   0  r[2]=employees.name
+  72    ColumnRange      0   3   3  2                0  r[3..4]=employees.department..salary
+  73    RealAffinity     4   0   0                   0
+  74    ResultRow        2   3   0                   0  output=r[2..4]
+  75  Next               0   3   0                   1
+  76  Halt               0   0   0                   0
+  77  Transaction        0   1  11                   0  iDb=0 tx_mode=Read
+  78  Goto               0   1   0                   0

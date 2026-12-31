@@ -402,6 +402,11 @@ pub struct ProgramBuilder {
     emitted_abort: bool,
     next_free_register: usize,
     free_register_ranges: Vec<Range<usize>>,
+    /// The subqueries that run when an expression reads their result.
+    subqueries_when_read: Vec<(SubqueryResultStorage, SubqueryWhenRead)>,
+    /// How many of these subqueries are being emitted, one in another. Their
+    /// registers are not used again: the code runs later than it is emitted.
+    subquery_when_read_depth: usize,
     next_free_cursor_id: usize,
     free_cursor_ids: Vec<usize>,
     next_hash_table_id: usize,
@@ -721,6 +726,34 @@ pub struct Subroutine {
     pub return_reg: usize,
 }
 
+/// The code of a subquery that runs when an expression reads its result, see
+/// [ProgramBuilder::emit_subquery_when_read].
+#[derive(Debug, Clone, Copy)]
+struct SubqueryWhenRead {
+    subroutine: Subroutine,
+    /// 1 when the result is there, 0 when the subquery has to run first.
+    has_run_reg: usize,
+}
+
+/// Where a subquery has its result: a cursor for `IN`, else the first register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubqueryResultStorage {
+    Cursor(CursorID),
+    Register(usize),
+}
+
+impl SubqueryResultStorage {
+    fn of(query_type: &ast::SubqueryType) -> Self {
+        match query_type {
+            ast::SubqueryType::Exists { result_reg } => Self::Register(*result_reg),
+            ast::SubqueryType::RowValue {
+                result_reg_start, ..
+            } => Self::Register(*result_reg_start),
+            ast::SubqueryType::In { cursor_id, .. } => Self::Cursor(*cursor_id),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum CursorType {
     BTreeTable(Arc<BTreeTable>),
@@ -983,6 +1016,8 @@ impl ProgramBuilder {
             table_reference_counter: TableRefIdCounter::new(),
             next_free_register: 1,
             free_register_ranges: Vec::new(),
+            subqueries_when_read: Vec::new(),
+            subquery_when_read_depth: 0,
             next_free_cursor_id: 0,
             free_cursor_ids: Vec::new(),
             next_hash_table_id: HASH_TABLE_ID_BASE,
@@ -1509,7 +1544,7 @@ impl ProgramBuilder {
 
     /// Allow later code to use registers that a removed plan had reserved.
     pub(crate) fn release_registers(&mut self, start: usize, amount: usize) {
-        if amount == 0 {
+        if amount == 0 || self.subquery_when_read_depth > 0 {
             return;
         }
         let end = start.checked_add(amount).expect("register range overflow");
@@ -1542,6 +1577,121 @@ impl ProgramBuilder {
                 .expect("last register range was present");
             self.next_free_register = range.start;
         }
+    }
+
+    /// Emits the code of a subquery, `body`, as a subroutine that
+    /// [Self::emit_run_subquery_before_read] calls: so it runs when an
+    /// expression needs the result for the first time, and never when a CASE,
+    /// a coalesce(), an AND or an earlier WHERE term decides without it. As in
+    /// SQLite, which emits a subquery inside the expression, that shows: in the
+    /// rows that an UPDATE has written by then, in errors, in RAISE(), and in
+    /// the calls of the application's functions.
+    ///
+    /// The subquery runs once in a statement, or, `again_when_passed`, once
+    /// after each time that the program comes here.
+    pub(crate) fn emit_subquery_when_read<T>(
+        &mut self,
+        query_type: &ast::SubqueryType,
+        again_when_passed: bool,
+        body: impl FnOnce(&mut Self) -> crate::Result<T>,
+    ) -> crate::Result<T> {
+        let subroutine = Subroutine {
+            label: self.allocate_label(),
+            return_reg: self.alloc_register(),
+        };
+        let has_run_reg = self.alloc_register();
+        let after = self.allocate_label();
+        if !again_when_passed {
+            self.emit_insn(Insn::Once {
+                target_pc_when_reentered: after,
+            });
+        }
+        self.emit_insn(Insn::Integer {
+            value: 0,
+            dest: has_run_reg,
+        });
+        self.emit_insn(Insn::Goto { target_pc: after });
+        self.preassign_label_to_next_insn(subroutine.label);
+        self.subquery_when_read_depth += 1;
+        let result = body(self);
+        self.subquery_when_read_depth -= 1;
+        let result = result?;
+        self.emit_insn(Insn::Integer {
+            value: 1,
+            dest: has_run_reg,
+        });
+        self.emit_insn(Insn::Return {
+            return_reg: subroutine.return_reg,
+            can_fallthrough: false,
+        });
+        self.preassign_label_to_next_insn(after);
+        self.forget_subquery_when_read(query_type);
+        self.subqueries_when_read.push((
+            SubqueryResultStorage::of(query_type),
+            SubqueryWhenRead {
+                subroutine,
+                has_run_reg,
+            },
+        ));
+        Ok(result)
+    }
+
+    /// The code that follows has its result in the storage of `query_type`
+    /// without a call.
+    pub(crate) fn forget_subquery_when_read(&mut self, query_type: &ast::SubqueryType) {
+        let storage = SubqueryResultStorage::of(query_type);
+        self.subqueries_when_read.retain(|(s, _)| *s != storage);
+    }
+
+    /// Emits what makes a subquery of [Self::emit_subquery_when_read] run again
+    /// when it is read next, for a row that didn't pass its code. Returns false
+    /// for any other subquery.
+    pub(crate) fn emit_run_subquery_again(&mut self, query_type: &ast::SubqueryType) -> bool {
+        let storage = SubqueryResultStorage::of(query_type);
+        let Some(&(_, subquery)) = self
+            .subqueries_when_read
+            .iter()
+            .find(|(s, _)| *s == storage)
+        else {
+            return false;
+        };
+        self.emit_insn(Insn::Integer {
+            value: 0,
+            dest: subquery.has_run_reg,
+        });
+        true
+    }
+
+    /// Emits what has to come before each read of the result of a subquery:
+    /// nothing, or a call when the subquery runs only when it is read.
+    pub(crate) fn emit_run_subquery_before_read(&mut self, query_type: &ast::SubqueryType) {
+        self.emit_run_before_read_of(SubqueryResultStorage::of(query_type));
+    }
+
+    /// The same before a loop over the rows of an `IN` subquery.
+    pub(crate) fn emit_run_in_subquery_before_read(&mut self, cursor_id: CursorID) {
+        self.emit_run_before_read_of(SubqueryResultStorage::Cursor(cursor_id));
+    }
+
+    fn emit_run_before_read_of(&mut self, storage: SubqueryResultStorage) {
+        let Some(&(_, subquery)) = self
+            .subqueries_when_read
+            .iter()
+            .find(|(s, _)| *s == storage)
+        else {
+            return;
+        };
+        let has_run = self.allocate_label();
+        self.emit_insn(Insn::If {
+            reg: subquery.has_run_reg,
+            target_pc: has_run,
+            jump_if_null: false,
+        });
+        self.emit_insn(Insn::Gosub {
+            target_pc: subquery.subroutine.label,
+            return_reg: subquery.subroutine.return_reg,
+        });
+        self.preassign_label_to_next_insn(has_run);
     }
 
     /// Returns the next register that will be allocated by alloc_register/alloc_registers.
