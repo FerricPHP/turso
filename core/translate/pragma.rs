@@ -515,10 +515,7 @@ fn update_pragma(
             Ok(TransactionMode::Write)
         }
         PragmaName::SchemaVersion => {
-            let data = parse_signed_number(&value)?;
-            let Some(version_value) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("expected integer, got {:?}", data);
-            };
+            let version_value = pragma_int_value(&value);
 
             // `p5` leaves this connection's schema one version behind the file,
             // so that the next statement reads it again.

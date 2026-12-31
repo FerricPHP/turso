@@ -14,7 +14,7 @@ use crate::numeric::Numeric;
 use crate::stats::StatAccum;
 use crate::translate::roles;
 use crate::types::AsValueRef;
-use crate::vdbe::value::{sqlite_bytes_prefix, SqliteUtf8Chars};
+use crate::vdbe::value::{check_like_pattern_length, sqlite_bytes_prefix, SqliteUtf8Chars};
 use crate::vdbe::{registers_to_ref_values, Register};
 use crate::{LimboError, Value, ValueRef};
 use branches::{mark_unlikely, unlikely};
@@ -431,6 +431,7 @@ pub fn call_builtin_scalar(
             let pattern_value = args[0].get_value();
             let match_value = args[1].get_value();
             if matches!(pattern_value, Value::Null) || matches!(match_value, Value::Null) {
+                check_pattern_beside_null(pattern_value)?;
                 return Ok(Value::Null);
             }
             let matches = match (pattern_value, match_value) {
@@ -449,8 +450,10 @@ pub fn call_builtin_scalar(
         ScalarFunc::Like => {
             let pattern_value = args[0].get_value();
             let match_value = args[1].get_value();
-            if matches!(pattern_value, Value::Null) || matches!(match_value, Value::Null) {
-                return Ok(Value::Null);
+            let any_null =
+                matches!(pattern_value, Value::Null) || matches!(match_value, Value::Null);
+            if any_null {
+                check_pattern_beside_null(pattern_value)?;
             }
             let mut escape_char = None;
             if args.len() == 3 {
@@ -468,6 +471,9 @@ pub fn call_builtin_scalar(
                     ));
                 }
                 escape_char = c;
+            }
+            if any_null {
+                return Ok(Value::Null);
             }
             let matches = match (pattern_value, match_value) {
                 (Value::Text(pattern), Value::Text(text)) => {
@@ -1045,6 +1051,17 @@ fn exec_boolean_to_int(value: &Value) -> crate::Result<Value> {
             )));
         }
     })
+}
+
+/// SQLite's likeFunc looks at the length of the pattern and at the ESCAPE
+/// character before it looks for NULL.
+#[cold]
+fn check_pattern_beside_null(pattern: &Value) -> crate::Result<()> {
+    match pattern {
+        Value::Text(pattern) => check_like_pattern_length(pattern.as_str().as_bytes()),
+        Value::Blob(pattern) => check_like_pattern_length(pattern),
+        _ => Ok(()),
+    }
 }
 
 /// LIKE with an operand that is not TEXT: both are converted to TEXT first.
