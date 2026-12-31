@@ -1952,7 +1952,8 @@ fn find_index_or_without_rowid_primary_key(
     Ok(without_rowid_primary_key_index(&table, typer)?.map(Arc::new))
 }
 
-fn find_index_by_name(
+/// The index called `index_name`, also the one that a WITHOUT ROWID table is.
+pub(super) fn find_index_by_name(
     schema: &Schema,
     namespace: NamespaceId,
     index_name: &str,

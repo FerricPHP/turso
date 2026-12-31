@@ -330,3 +330,39 @@ expect {
     t|t|4 2 1
     p|p|3 1
 }
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-reindex-by-name {
+    CREATE TABLE t(a TEXT, b, c, d COLLATE NOCASE UNIQUE, PRIMARY KEY(a, b DESC)) WITHOUT ROWID;
+    CREATE TABLE u(a INTEGER PRIMARY KEY, b UNIQUE) WITHOUT ROWID;
+    INSERT INTO t VALUES ('b', 1, zeroblob(5000), 'x'), ('a', 1, 2, 'y'), ('a', 2, 3, 'z');
+    INSERT INTO u VALUES (2, 1), (1, 2);
+    REINDEX sqlite_autoindex_t_2;
+    REINDEX main.SQLITE_AUTOINDEX_T_2;
+    REINDEX sqlite_autoindex_t_1;
+    REINDEX sqlite_autoindex_u_2;
+    REINDEX t;
+    REINDEX nocase;
+    REINDEX binary;
+    SELECT a, b, length(c), d FROM t;
+    SELECT * FROM u;
+    PRAGMA integrity_check;
+}
+expect {
+    a|2|1|z
+    a|1|1|y
+    b|1|5000|x
+    1|2
+    2|1
+    ok
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-reindex-unknown-name {
+    CREATE TABLE t(a PRIMARY KEY, b UNIQUE) WITHOUT ROWID;
+    REINDEX sqlite_autoindex_t_3;
+}
+expect error {
+    unable to identify the object to be reindexed
+}

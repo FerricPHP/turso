@@ -1,7 +1,7 @@
 use crate::alloc::{TryClone, TursoIteratorExt, TursoVecExt};
 use crate::ast::{self, Expr, QualifiedName, SortOrder, SortedColumn, TableInternalId};
 use crate::dialect::{CatalogCmd, CmdContext, CreateIndex, Dialect, DropIndex};
-use crate::error::SQLITE_CONSTRAINT_UNIQUE;
+use crate::error::{SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_UNIQUE};
 use crate::index_method::IndexMethodConfiguration;
 use crate::namespace::{is_reserved_object_name, NamespaceRef};
 use crate::numeric::Numeric;
@@ -22,6 +22,7 @@ use crate::translate::{
     },
     insert::format_unique_violation_desc,
     plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
+    pragma::find_index_by_name,
     stored_names::statement_with_call_schemas,
 };
 use crate::util::escape_sql_string_literal;
@@ -832,7 +833,11 @@ pub(super) fn emit_refill_index(
             };
             program.emit_insn(Insn::Halt {
                 constraint_info,
-                err_code: SQLITE_CONSTRAINT_UNIQUE,
+                err_code: if idx.root_page == tbl.root_page {
+                    SQLITE_CONSTRAINT_PRIMARYKEY
+                } else {
+                    SQLITE_CONSTRAINT_UNIQUE
+                },
                 description: format_unique_violation_desc(tbl, idx),
                 on_error: crate::vdbe::insn::HaltAction::ABORT,
                 description_reg: None,
@@ -876,8 +881,8 @@ type ReindexTarget = (NamespaceRef, Arc<BTreeTable>, Arc<Index>);
 
 /// Translates a SQLite-compatible `REINDEX` statement into bytecode.
 ///
-/// The supported scope is rowid b-tree indexes in non-MVCC mode. Target
-/// resolution accepts SQLite's all-index, collation-name, table-name, and
+/// The supported scope is b-tree indexes in non-MVCC mode, and WITHOUT ROWID
+/// tables, which are the index of their PRIMARY KEY. Target resolution accepts SQLite's all-index, collation-name, table-name, and
 /// index-name forms, then emits a destructive clear-plus-refill program for
 /// each resolved index.
 pub(super) fn translate_reindex(
@@ -943,24 +948,24 @@ fn resolve_reindex_targets(
     connection: &Arc<crate::Connection>,
 ) -> crate::Result<Vec<ReindexTarget>> {
     let Some(name) = name else {
-        return Ok(collect_all_reindex_targets(resolver, connection));
+        return collect_all_reindex_targets(resolver, connection);
     };
 
     let normalized_name = normalize_ident(connection.ident_rules(), name.name.as_str());
     if name.namespace.is_none() {
         let collation = CollationSeq::new(&normalized_name).ok();
         if let Some(collation) = &collation {
-            let targets = collect_reindex_targets_by_collation(resolver, connection, collation);
+            let targets = collect_reindex_targets_by_collation(resolver, connection, collation)?;
             if !targets.is_empty()
                 || !matches!(collation, CollationSeq::Text(TextCollation::Locale(_)))
             {
                 return Ok(targets);
             }
         }
-        if let Some(targets) = find_reindex_table(&normalized_name, resolver, connection) {
+        if let Some(targets) = find_reindex_table(&normalized_name, resolver, connection)? {
             return Ok(targets);
         }
-        if let Some(target) = find_reindex_index(&normalized_name, resolver, connection) {
+        if let Some(target) = find_reindex_index(&normalized_name, resolver, connection)? {
             return Ok(vec![target]);
         }
         if collation.is_some() {
@@ -970,11 +975,11 @@ fn resolve_reindex_targets(
     }
 
     let namespace = resolver.resolve_namespace(name)?;
-    if let Some(targets) = find_reindex_table_in_namespace(&normalized_name, namespace, resolver) {
+    if let Some(targets) = find_reindex_table_in_namespace(&normalized_name, namespace, resolver)? {
         return Ok(targets);
     }
     if let Some(target) =
-        find_reindex_index_in_db(&normalized_name, namespace.database_id, resolver)
+        find_reindex_index_in_db(&normalized_name, namespace.database_id, resolver)?
     {
         return Ok(vec![target]);
     }
@@ -985,12 +990,12 @@ fn resolve_reindex_targets(
 fn collect_all_reindex_targets(
     resolver: &CatalogContext,
     connection: &Arc<crate::Connection>,
-) -> Vec<ReindexTarget> {
+) -> crate::Result<Vec<ReindexTarget>> {
     let mut targets = Vec::new();
     for (database_id, _, _) in connection.list_all_databases() {
-        targets.extend(collect_all_reindex_targets_in_db(database_id, resolver));
+        targets.extend(collect_all_reindex_targets_in_db(database_id, resolver)?);
     }
-    targets
+    Ok(targets)
 }
 
 /// Returns every index across all schemas that contains at least one column using `collation`.
@@ -998,46 +1003,48 @@ fn collect_reindex_targets_by_collation(
     resolver: &CatalogContext,
     connection: &Arc<crate::Connection>,
     collation: &CollationSeq,
-) -> Vec<ReindexTarget> {
+) -> crate::Result<Vec<ReindexTarget>> {
     let mut targets = Vec::new();
     for (database_id, _, _) in connection.list_all_databases() {
         targets.extend(
-            collect_all_reindex_targets_in_db(database_id, resolver)
+            collect_all_reindex_targets_in_db(database_id, resolver)?
                 .into_iter()
                 .filter(|(_, _, index)| index_matches_collation(index, collation)),
         );
     }
-    targets
+    Ok(targets)
+}
+
+/// The WITHOUT ROWID table `table` as a target: the schema doesn't list the index
+/// of its PRIMARY KEY, which is the table itself.
+fn reindex_target_of_primary_key(
+    namespace: NamespaceRef,
+    table: Arc<BTreeTable>,
+) -> crate::Result<ReindexTarget> {
+    let index = Arc::new(table.primary_key_index_with_rows()?);
+    Ok((namespace, table, index))
 }
 
 /// Returns every reindexable index in one schema database.
 fn collect_all_reindex_targets_in_db(
     database_id: usize,
     resolver: &CatalogContext,
-) -> Vec<ReindexTarget> {
+) -> crate::Result<Vec<ReindexTarget>> {
     resolver.with_schema(database_id, |schema| {
-        schema
-            .namespace_ids()
-            .flat_map(|namespace| {
-                schema
-                    .indexes(namespace)
-                    .map(move |index| (namespace, index))
-            })
-            .filter_map(|(namespace, index)| {
-                schema
-                    .get_btree_table(namespace, &index.table_name)
-                    .map(|table| {
-                        (
-                            NamespaceRef {
-                                database_id,
-                                id: namespace,
-                            },
-                            table,
-                            index.clone(),
-                        )
-                    })
-            })
-            .collect()
+        let mut targets = Vec::new();
+        for id in schema.namespace_ids() {
+            let namespace = NamespaceRef { database_id, id };
+            targets.extend(schema.indexes(id).filter_map(|index| {
+                let table = schema.get_btree_table(id, &index.table_name)?;
+                Some((namespace, table, index.clone()))
+            }));
+            for table in schema.tables(id).filter_map(|table| table.btree()) {
+                if !table.has_rowid {
+                    targets.push(reindex_target_of_primary_key(namespace, table)?);
+                }
+            }
+        }
+        Ok(targets)
     })
 }
 
@@ -1049,17 +1056,17 @@ fn find_reindex_table(
     table_name: &str,
     resolver: &CatalogContext,
     connection: &Arc<crate::Connection>,
-) -> Option<Vec<ReindexTarget>> {
+) -> crate::Result<Option<Vec<ReindexTarget>>> {
     for database_id in reindex_unqualified_search_database_ids(connection) {
         if let Some(targets) = find_reindex_table_in_namespace(
             table_name,
             NamespaceRef::root_of(database_id),
             resolver,
-        ) {
-            return Some(targets);
+        )? {
+            return Ok(Some(targets));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Returns all indexes belonging to `table_name` inside a single database.
@@ -1070,25 +1077,25 @@ fn find_reindex_table_in_namespace(
     table_name: &str,
     namespace: NamespaceRef,
     resolver: &CatalogContext,
-) -> Option<Vec<ReindexTarget>> {
+) -> crate::Result<Option<Vec<ReindexTarget>>> {
     resolver.with_schema(namespace.database_id, |schema| {
-        let object_type = schema.get_object_type(namespace.id, table_name)?;
-        if object_type == SchemaObjectType::View {
-            return Some(Vec::new());
+        match schema.get_object_type(namespace.id, table_name) {
+            Some(SchemaObjectType::Table) => {}
+            Some(SchemaObjectType::View) => return Ok(Some(Vec::new())),
+            _ => return Ok(None),
         }
-        let SchemaObjectType::Table = object_type else {
-            return None;
-        };
         let Some(table) = schema.get_btree_table(namespace.id, table_name) else {
-            return Some(Vec::new());
+            return Ok(Some(Vec::new()));
         };
-        Some(
-            schema
-                .indices_including_backing(namespace.id, &table.name.key())
-                .cloned()
-                .map(|index| (namespace, table.clone(), index))
-                .collect(),
-        )
+        let mut targets: Vec<_> = schema
+            .indices_including_backing(namespace.id, &table.name.key())
+            .cloned()
+            .map(|index| (namespace, table.clone(), index))
+            .collect();
+        if !table.has_rowid {
+            targets.push(reindex_target_of_primary_key(namespace, table)?);
+        }
+        Ok(Some(targets))
     })
 }
 
@@ -1099,13 +1106,13 @@ fn find_reindex_index(
     index_name: &str,
     resolver: &CatalogContext,
     connection: &Arc<crate::Connection>,
-) -> Option<ReindexTarget> {
+) -> crate::Result<Option<ReindexTarget>> {
     for database_id in reindex_unqualified_search_database_ids(connection) {
-        if let Some(target) = find_reindex_index_in_db(index_name, database_id, resolver) {
-            return Some(target);
+        if let Some(target) = find_reindex_index_in_db(index_name, database_id, resolver)? {
+            return Ok(Some(target));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Finds one index by name inside a single database and returns its owning table.
@@ -1113,22 +1120,21 @@ fn find_reindex_index_in_db(
     index_name: &str,
     database_id: usize,
     resolver: &CatalogContext,
-) -> Option<ReindexTarget> {
+) -> crate::Result<Option<ReindexTarget>> {
     resolver.with_schema(database_id, |schema| {
-        for namespace in schema.namespace_ids() {
-            if let Some(index) = schema.get_index_by_name(namespace, index_name) {
-                let table = schema.get_btree_table(namespace, &index.table_name)?;
-                return Some((
-                    NamespaceRef {
-                        database_id,
-                        id: namespace,
-                    },
-                    table,
-                    index.clone(),
-                ));
+        for id in schema.namespace_ids() {
+            let namespace = NamespaceRef { database_id, id };
+            if let Some(index) = find_index_by_name(schema, id, index_name)? {
+                let Some(table) = schema.get_btree_table(id, &index.table_name) else {
+                    return Ok(None);
+                };
+                if index.root_page == table.root_page {
+                    return reindex_target_of_primary_key(namespace, table).map(Some);
+                }
+                return Ok(Some((namespace, table, index)));
             }
         }
-        None
+        Ok(None)
     })
 }
 
@@ -1147,11 +1153,10 @@ fn reindex_unqualified_search_database_ids(connection: &Arc<crate::Connection>) 
     database_ids
 }
 
-/// Returns whether any indexed term explicitly uses `collation`.
+/// Returns whether any value of an entry compares with `collation`.
 fn index_matches_collation(index: &Index, collation: &CollationSeq) -> bool {
     index
-        .columns
-        .iter()
+        .entry_columns()
         .any(|column| column.collation == *collation)
 }
 
