@@ -52,7 +52,7 @@ use crate::{
         stmt_journal::{any_index_or_ipk_has_replace, set_insert_stmt_journal_flags},
         subquery::{
             bind_returning, emit_non_from_clause_subqueries_for_eval_at,
-            emit_non_from_clause_subquery, plan_clause_subqueries, BoundReturning,
+            emit_non_from_clause_subquery, plan_clause_subqueries, BoundReturning, SubqueryRun,
         },
         trigger_exec::{
             fire_triggers, has_triggers_including_temp, FiringEvent, FiringRow, FiringStatement,
@@ -1416,6 +1416,7 @@ fn emit_returning_subqueries(
                 *subquery_plan,
                 &subquery.query_type,
                 subquery.correlated || rerun_for_target_scan,
+                SubqueryRun::WhenRead,
             )?;
         }
         Ok(())

@@ -28,7 +28,9 @@ use crate::{
             DeletePlan, EvalAt, JoinOrderMember, JoinedTable, NonFromClauseSubquery, Operation,
             QueryDestination, ResultSetColumn, Search, TableReferences,
         },
-        subquery::{emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery},
+        subquery::{
+            emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery, SubqueryRun,
+        },
         trigger_exec::{fire_triggers, FiringEvent, FiringRow, FiringStatement},
     },
     vdbe::{
@@ -1027,6 +1029,7 @@ fn emit_delete_row_common(
                     *subquery_plan,
                     &subquery.query_type,
                     subquery.correlated || rerun_for_target_scan,
+                    SubqueryRun::WhenRead,
                 )?;
             }
             Ok(())

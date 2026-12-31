@@ -5,7 +5,9 @@ use crate::translate::main_loop::hash::{
 use crate::translate::main_loop::open::{
     emit_right_join_key, emit_row_filter, emit_table_read_start, TableReadCursors,
 };
-use crate::translate::subquery::{emit_non_from_clause_subquery, read_subquery_output};
+use crate::translate::subquery::{
+    emit_non_from_clause_subquery, read_subquery_output, SubqueryRun,
+};
 use compact_str::CompactString;
 
 /// Represents final step of Loop emission
@@ -1064,6 +1066,7 @@ fn emit_unmatched_rows_subquery(
             *subquery_plan,
             &subquery.query_type,
             subquery.correlated,
+            SubqueryRun::Here,
         )
     })?;
     Ok(())

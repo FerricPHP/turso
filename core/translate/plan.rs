@@ -5228,9 +5228,31 @@ pub struct NonFromClauseSubquery {
     /// Run after this table, either because a later loop needs fewer calls or
     /// because this table's hash join loads columns the subquery reads.
     pub(super) preferred_eval_after_table: Option<TableInternalId>,
+    /// All expressions that read it do so while the loop is at the row that it
+    /// is for. See [assign_select_subquery_eval_phases], and
+    /// [Self::reads_are_in_loop].
+    ///
+    /// [assign_select_subquery_eval_phases]: super::subquery::assign_select_subquery_eval_phases
+    pub(super) is_read_for_each_input_row: bool,
+    /// Running it can be an error, or calls a function that the application
+    /// can see running. A WHERE term that reads such a subquery stays in the
+    /// loop, see [determine_where_to_eval_term].
+    ///
+    /// [determine_where_to_eval_term]: super::planner::determine_where_to_eval_term
+    pub(super) can_fail: bool,
 }
 
 impl NonFromClauseSubquery {
+    /// Whether a correlated subquery can run when it is read: a WHERE or ON
+    /// term is part of the loop, an expression after the loop finds other rows.
+    pub fn reads_are_in_loop(&self) -> bool {
+        self.is_read_for_each_input_row
+            || matches!(
+                self.origin,
+                SubqueryOrigin::SelectWhere | SubqueryOrigin::DmlWhere
+            )
+    }
+
     /// Returns true if the subquery has been evaluated (translated into bytecode).
     pub(super) fn has_been_evaluated(&self) -> bool {
         matches!(self.state, SubqueryState::Evaluated { .. })

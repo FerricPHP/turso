@@ -2347,6 +2347,17 @@ fn fork_resolver_boxed<'a>(resolver: &Resolver<'a>) -> Box<Resolver<'a>> {
     Box::new(resolver.fork_with_expr_cache())
 }
 
+/// When a subquery outside the FROM clause runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubqueryRun {
+    /// Where it is emitted. A correlated one that is read after the loop has
+    /// left its row has to.
+    Here,
+    /// When an expression reads it, see
+    /// [ProgramBuilder::emit_subquery_when_read].
+    WhenRead,
+}
+
 /// Translate a subquery that is not part of the FROM clause.
 /// If a subquery is uncorrelated (i.e. does not reference columns from the outer query),
 /// it will be executed only once.
@@ -2368,6 +2379,7 @@ pub(super) fn emit_non_from_clause_subquery(
     plan: Plan,
     query_type: &SubqueryType,
     is_correlated: bool,
+    run: SubqueryRun,
 ) -> Result<Option<Subroutine>> {
     // A typed IN comparison can convert a subquery column. The rows then go through the
     // conversion before they go into the ephemeral index.
@@ -2409,16 +2421,6 @@ pub(super) fn emit_non_from_clause_subquery(
             }
         }
 
-        let label_skip_after_first_run = if !is_correlated {
-            let label = program.allocate_label();
-            program.emit_insn(Insn::Once {
-                target_pc_when_reentered: label,
-            });
-            Some(label)
-        } else {
-            None
-        };
-
         // AggFinal calls the dialect aggregate to build the array after the last row.
         let array_final = match plan.select_query_destination() {
             Some(QueryDestination::ArraySubqueryResult {
@@ -2459,6 +2461,75 @@ pub(super) fn emit_non_from_clause_subquery(
             }
         };
 
+        // Clears the result, and runs the plan, which writes it.
+        let emit_body = move |program: &mut ProgramBuilder| -> Result<()> {
+            match query_type {
+                SubqueryType::Exists { result_reg, .. } => {
+                    program.emit_insn(Insn::Integer {
+                        value: 0,
+                        dest: *result_reg,
+                    });
+                }
+                SubqueryType::In { cursor_id, .. } => {
+                    program.emit_insn(Insn::OpenEphemeral {
+                        cursor_id: *cursor_id,
+                        is_table: false,
+                    });
+                }
+                // Each evaluation starts empty. AggFinal of a NULL state returns an empty array.
+                SubqueryType::Array { result_reg } => {
+                    program.emit_insn(Insn::Null {
+                        dest: *result_reg,
+                        dest_end: None,
+                    });
+                }
+                SubqueryType::RowValue {
+                    result_reg_start,
+                    num_regs,
+                    row_count_reg,
+                    ..
+                } => {
+                    for result_reg in *result_reg_start..*result_reg_start + *num_regs {
+                        program.emit_insn(Insn::Null {
+                            dest: result_reg,
+                            dest_end: None,
+                        });
+                    }
+                    if let Some(row_count_reg) = *row_count_reg {
+                        program.emit_insn(Insn::Integer {
+                            value: 0,
+                            dest: row_count_reg,
+                        });
+                    }
+                }
+            }
+            emit_plan(program)?;
+            if let Some(array_final) = array_final {
+                program.emit_insn(array_final);
+            }
+            Ok(())
+        };
+
+        if run == SubqueryRun::WhenRead {
+            program.emit_subquery_when_read(query_type, is_correlated, emit_body)?;
+            // Pop the parent explain for LIST/SCALAR SUBQUERY annotations.
+            if !matches!(query_type, SubqueryType::Exists { .. }) {
+                program.pop_current_parent_explain();
+            }
+            return Ok(None);
+        }
+        program.forget_subquery_when_read(query_type);
+
+        let label_skip_after_first_run = if !is_correlated {
+            let label = program.allocate_label();
+            program.emit_insn(Insn::Once {
+                target_pc_when_reentered: label,
+            });
+            Some(label)
+        } else {
+            None
+        };
+
         let subroutine = if is_correlated || !matches!(query_type, SubqueryType::In { .. }) {
             let subroutine = Subroutine {
                 label: program.allocate_label(),
@@ -2473,50 +2544,7 @@ pub(super) fn emit_non_from_clause_subquery(
         } else {
             None
         };
-        match query_type {
-            SubqueryType::Exists { result_reg, .. } => {
-                program.emit_insn(Insn::Integer {
-                    value: 0,
-                    dest: *result_reg,
-                });
-            }
-            SubqueryType::In { cursor_id, .. } => {
-                program.emit_insn(Insn::OpenEphemeral {
-                    cursor_id: *cursor_id,
-                    is_table: false,
-                });
-            }
-            // Each evaluation starts empty. AggFinal of a NULL state returns an empty array.
-            SubqueryType::Array { result_reg } => {
-                program.emit_insn(Insn::Null {
-                    dest: *result_reg,
-                    dest_end: None,
-                });
-            }
-            SubqueryType::RowValue {
-                result_reg_start,
-                num_regs,
-                row_count_reg,
-                ..
-            } => {
-                for result_reg in *result_reg_start..*result_reg_start + *num_regs {
-                    program.emit_insn(Insn::Null {
-                        dest: result_reg,
-                        dest_end: None,
-                    });
-                }
-                if let Some(row_count_reg) = *row_count_reg {
-                    program.emit_insn(Insn::Integer {
-                        value: 0,
-                        dest: row_count_reg,
-                    });
-                }
-            }
-        }
-        emit_plan(program)?;
-        if let Some(array_final) = array_final {
-            program.emit_insn(array_final);
-        }
+        emit_body(program)?;
         if let Some(subroutine) = subroutine {
             program.emit_insn(Insn::Return {
                 return_reg: subroutine.return_reg,
@@ -2651,6 +2679,7 @@ pub(super) fn emit_non_from_clause_subqueries_for_phase(
             *subquery_plan,
             &subquery.query_type,
             subquery.correlated,
+            SubqueryRun::WhenRead,
         )?;
         subquery.set_subroutine(subroutine);
     }
@@ -2800,6 +2829,7 @@ pub(super) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Resul
             SubqueryOrigin::SelectGroupBy => true,
             _ => false,
         } || aggregate_subquery_ids.contains(&subquery.internal_id);
+        subquery.is_read_for_each_input_row = runs_once_per_input_row;
         subquery.eval_phase = match subquery.origin {
             // The unmatched-rows pass of a RIGHT or FULL JOIN enters the row
             // body directly, skipping the loops where a correlated subquery

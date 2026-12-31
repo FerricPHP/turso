@@ -224,7 +224,10 @@ pub(super) fn open_in_seek_source_cursor(
             }
             Ok(eph_cursor)
         }
-        InSeekSource::Subquery { cursor_id } => Ok(*cursor_id),
+        InSeekSource::Subquery { cursor_id } => {
+            program.emit_run_in_subquery_before_read(*cursor_id);
+            Ok(*cursor_id)
+        }
     }
 }
 

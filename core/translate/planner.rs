@@ -13,7 +13,10 @@ use crate::translate::plan::BitSet;
 use crate::translate::plan::{JoinedTable, OuterQueryReference, Window, WindowFunction};
 use crate::translate::{
     emitter::Resolver,
-    expr::{expr_is_nondeterministic, expr_is_volatile, expr_vector_size, BindScope, WalkControl},
+    expr::{
+        expr_is_nondeterministic, expr_is_volatile, expr_references_subquery_id, expr_vector_size,
+        BindScope, WalkControl,
+    },
     plan::{NonFromClauseSubquery, SubqueryOrigin, SubqueryState},
     select::{bare_name, clause_visibility},
 };
@@ -877,8 +880,16 @@ pub(super) fn determine_where_to_eval_term(
     // SQLite we run it once per row of the outermost loop instead of once before the loops.
     // A call with the wrong number of arguments fails to resolve here. Callers drop a term whose
     // placement fails, so leave that error to the normal translation of the term instead.
-    let changes_per_call = expr_is_volatile(&term.expr, resolver).unwrap_or(false);
-    if changes_per_call && !join_order.is_empty() {
+    // A term with a subquery stays in the loop, too (exprIsDeterministic). When it runs can be
+    // seen only if the subquery can fail or calls a function of the application, so any other
+    // term runs before the loops, where a false one saves the scan.
+    let runs_for_each_row = expr_is_volatile(&term.expr, resolver).unwrap_or(false)
+        || subqueries.iter().any(|subquery| {
+            subquery.can_fail
+                && !subquery.correlated
+                && expr_references_subquery_id(&term.expr, subquery.internal_id)
+        });
+    if runs_for_each_row && !join_order.is_empty() {
         eval_at = eval_at.max(EvalAt::Loop(0));
     }
     // Like SQLite, an inner join's ON term is placed like a WHERE term unless the
@@ -911,7 +922,7 @@ pub(super) fn determine_where_to_eval_term(
     if term.origin.join_origin().is_none() {
         // A WHERE condition that reads a table to the left of a RIGHT JOIN must
         // run in that join's row body. The unmatched scan enters the same body
-        // with every table on the left set to NULL. A term that changes per call
+        // with every table on the left set to NULL. A term that runs for each row
         // must also run there, so that unmatched rows check it too.
         for (right_table_index, right_table) in table_references.joined_tables().iter().enumerate()
         {
@@ -922,7 +933,7 @@ pub(super) fn determine_where_to_eval_term(
             {
                 continue;
             }
-            let reads_left_table = changes_per_call
+            let reads_left_table = runs_for_each_row
                 || referenced_tables
                     .iter()
                     .any(|table_index| table_index < right_table_index);

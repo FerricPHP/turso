@@ -1,10 +1,17 @@
 use super::*;
 use crate::translate::{
-    plan::IndexMethodQuery, planner::determine_where_to_eval_term,
-    subquery::emit_non_from_clause_subquery,
+    plan::IndexMethodQuery,
+    planner::determine_where_to_eval_term,
+    subquery::{emit_non_from_clause_subquery, SubqueryRun},
 };
 
-fn condition_references_subquery(expr: &Expr, subqueries: &[NonFromClauseSubquery]) -> bool {
+/// Whether the term reads a correlated subquery. SQLite puts these terms last
+/// in a loop (TERM_VARSELECT), and leaves one that reads other subqueries where
+/// it is.
+fn condition_references_correlated_subquery(
+    expr: &Expr,
+    subqueries: &[NonFromClauseSubquery],
+) -> bool {
     if subqueries.is_empty() {
         return false;
     }
@@ -14,7 +21,10 @@ fn condition_references_subquery(expr: &Expr, subqueries: &[NonFromClauseSubquer
     let mut found = false;
     let _ = walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
         if let Expr::SubqueryResult { subquery_id, .. } = e {
-            if subqueries.iter().any(|s| s.internal_id == *subquery_id) {
+            if subqueries
+                .iter()
+                .any(|s| s.internal_id == *subquery_id && s.correlated)
+            {
                 found = true;
                 return Ok(WalkControl::SkipChildren);
             }
@@ -44,11 +54,11 @@ pub(super) struct TermPlacements<'a> {
 /// The place of one WHERE term.
 #[derive(Clone, Copy)]
 struct TermPlacement {
-    /// Whether the term reads the result of a subquery of the query.
+    /// Whether the term reads the result of a correlated subquery of the query.
     references_subquery: bool,
-    /// The loop that evaluates a term that reads no subquery, or `None` when
+    /// The loop that evaluates a term that reads no such subquery, or `None` when
     /// the term is consumed or cannot be placed. The emitter places a term
-    /// that reads a subquery at each loop, because the subqueries are
+    /// that reads one at each loop, because the subqueries are
     /// evaluated between the loops.
     eval_at: Option<EvalAt>,
 }
@@ -66,7 +76,8 @@ pub(super) fn place_terms<'a>(
     let terms = predicates
         .iter()
         .map(|term| {
-            let references_subquery = condition_references_subquery(&term.expr, subqueries);
+            let references_subquery =
+                condition_references_correlated_subquery(&term.expr, subqueries);
             let eval_at = if term.consumed || references_subquery {
                 None
             } else {
@@ -299,7 +310,7 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
         self.emit_late_conditions()
     }
 
-    /// Emit predicates that do not depend on subquery result registers.
+    /// Emit predicates that do not depend on correlated subqueries.
     fn emit_early_conditions(&mut self) -> Result<()> {
         self.emit_conditions(SubqueryRefFilter::WithoutSubqueryRefs)
     }
@@ -363,6 +374,11 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
                 *subquery_plan,
                 &subquery.query_type,
                 true,
+                if subquery.reads_are_in_loop() {
+                    SubqueryRun::WhenRead
+                } else {
+                    SubqueryRun::Here
+                },
             )?;
             subquery.set_subroutine(subroutine);
         }
