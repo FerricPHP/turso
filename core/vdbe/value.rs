@@ -2012,7 +2012,7 @@ pub(crate) fn sqlite_bytes_prefix(bytes: &[u8]) -> &[u8] {
 
 /// SQLite's limit on the length in bytes of a LIKE or GLOB pattern
 /// (SQLITE_LIMIT_LIKE_PATTERN_LENGTH).
-fn check_like_pattern_length(pattern: &[u8]) -> Result<(), LimboError> {
+pub(crate) fn check_like_pattern_length(pattern: &[u8]) -> Result<(), LimboError> {
     const MAX_LIKE_PATTERN_LENGTH: usize = 50000;
     if pattern.len() > MAX_LIKE_PATTERN_LENGTH {
         return Err(LimboError::SqlError(

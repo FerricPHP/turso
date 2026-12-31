@@ -386,3 +386,39 @@ test like-perf {
 expect {
    0
 }
+
+# The pattern's length and the ESCAPE character are looked at before NULL.
+test like-null-text-escape-of-two-characters {
+    SELECT NULL LIKE 'a' ESCAPE 'ab';
+}
+expect error {
+    ESCAPE expression must be a single character
+}
+
+test like-null-pattern-escape-of-no-character {
+    SELECT 'a' LIKE NULL ESCAPE '';
+}
+expect error {
+    ESCAPE expression must be a single character
+}
+
+test like-null-text-pattern-too-long {
+    SELECT NULL LIKE printf('%050001d', 0);
+}
+expect error {
+    LIKE or GLOB pattern too complex
+}
+
+test glob-null-text-pattern-too-long {
+    SELECT NULL GLOB printf('%050001d', 0);
+}
+expect error {
+    LIKE or GLOB pattern too complex
+}
+
+test like-null-text-longest-pattern {
+    SELECT typeof(NULL LIKE printf('%050000d', 0)), typeof(NULL GLOB printf('%050000d', 0)), typeof(NULL LIKE 'a' ESCAPE '!');
+}
+expect {
+    null|null|null
+}
