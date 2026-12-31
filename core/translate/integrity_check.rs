@@ -356,7 +356,6 @@ fn translate_integrity_check_for_schema(
         if let Some(key_registers) = key_registers {
             emit_key_order_check(
                 program,
-                resolver,
                 &registers,
                 btree_table,
                 table_cursor_id,
@@ -756,7 +755,6 @@ fn emit_no_previous_key(program: &mut ProgramBuilder, table: &BTreeTable) -> usi
 /// the one of the row before it. `key` is what [emit_no_previous_key] made.
 fn emit_key_order_check(
     program: &mut ProgramBuilder,
-    resolver: &Resolver,
     registers: &Registers,
     table: &BTreeTable,
     table_cursor_id: CursorID,

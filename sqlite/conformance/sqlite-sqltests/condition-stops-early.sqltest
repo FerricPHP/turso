@@ -1,0 +1,95 @@
+@database :memory:
+
+# SQLite codes these conditions with sqlite3ExprIfFalse(), so an AND or OR
+# doesn't run an operand that can't change the result.
+
+setup texts {
+    CREATE TABLE j(k INTEGER PRIMARY KEY, x);
+    INSERT INTO j VALUES (1, 'x'), (2, '{"a":1}'), (3, '{"a":2}');
+    CREATE TABLE log(k);
+}
+
+@setup texts
+test when-of-case {
+    SELECT k, CASE WHEN json_valid(x) AND json_extract(x, '$.a') = 1 THEN 'one' WHEN NOT json_valid(x) OR json_extract(x, '$.a') = 9 THEN 'none' ELSE 'other' END FROM j;
+}
+expect {
+    1|none
+    2|one
+    3|other
+}
+
+@setup texts
+test iif {
+    SELECT iif(json_valid(x) AND json_extract(x, '$.a') = 1, 'one', 'other') FROM j;
+}
+expect {
+    other
+    one
+    other
+}
+
+@setup texts
+test filter-of-an-aggregate {
+    SELECT count(*) FILTER (WHERE json_valid(x) AND json_extract(x, '$.a') > 0) FROM j;
+    SELECT k > 1, count(*) FILTER (WHERE json_valid(x) AND json_extract(x, '$.a') > 0) FROM j GROUP BY k > 1;
+}
+expect {
+    2
+    0|0
+    1|2
+}
+
+@setup texts
+test when-of-a-trigger {
+    CREATE TRIGGER g AFTER INSERT ON j WHEN json_valid(NEW.x) AND json_extract(NEW.x, '$.a') = 1 BEGIN
+        INSERT INTO log VALUES (NEW.k);
+    END;
+    INSERT INTO j VALUES (4, 'y'), (5, '{"a":1}'), (6, NULL);
+    SELECT k FROM log;
+}
+expect {
+    5
+}
+
+@setup texts
+test when-of-a-trigger-reads-columns-as-conditions {
+    CREATE TRIGGER g AFTER INSERT ON j WHEN NEW.k AND NOT NEW.x BEGIN
+        INSERT INTO log VALUES (NEW.k);
+    END;
+    INSERT INTO j VALUES (0, 0), (4, 0), (5, 1), (6, NULL);
+    SELECT k FROM log;
+}
+expect {
+    4
+}
+
+@setup texts
+test where-of-do-update {
+    INSERT INTO j VALUES (1, 'z'), (2, '{"a":3}') ON CONFLICT DO UPDATE SET x = excluded.x WHERE json_valid(excluded.x) AND json_extract(excluded.x, '$.a') = 3;
+    SELECT x FROM j;
+}
+expect {
+    x
+    {"a":3}
+    {"a":2}
+}
+
+@setup texts
+test null-in-the-conditions {
+    SELECT CASE WHEN k AND NULL THEN 1 ELSE 2 END, CASE WHEN NOT (k > 1 AND NULL) THEN 1 ELSE 2 END, CASE WHEN NOT (k > 1 OR NULL) THEN 1 ELSE 2 END, CASE WHEN k > 1 OR NULL THEN 1 ELSE 2 END FROM j;
+}
+expect {
+    2|1|2|2
+    2|2|2|1
+    2|2|2|1
+}
+
+@setup texts
+test collate-as-a-condition {
+    SELECT k FROM j WHERE k > 1 AND (k COLLATE nocase);
+}
+expect {
+    2
+    3
+}

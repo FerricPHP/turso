@@ -732,17 +732,17 @@ fn translate_case_expr(
         )?;
     };
     for (when_expr, then_expr) in when_then_pairs {
-        let when_reg = translate_expr_no_constant_opt(
-            program,
-            referenced_tables,
-            when_expr,
-            expr_reg,
-            resolver,
-            NoConstantOptReason::RegisterReuse,
-        )?;
-        match base_reg {
-            // CASE 1 WHEN 0 THEN 0 ELSE 1 becomes 1==0, Ne branch to next clause
-            Some(base_reg) => program.emit_insn(Insn::Ne {
+        // CASE 1 WHEN 0 THEN 0 ELSE 1 becomes 1==0, Ne branch to next clause
+        if let (Some(base_expr), Some(base_reg)) = (base.as_deref(), base_reg) {
+            let when_reg = translate_expr_no_constant_opt(
+                program,
+                referenced_tables,
+                when_expr,
+                expr_reg,
+                resolver,
+                NoConstantOptReason::RegisterReuse,
+            )?;
+            program.emit_insn(Insn::Ne {
                 lhs: base_reg,
                 rhs: when_reg,
                 target_pc: next_case_label,
@@ -750,25 +750,26 @@ fn translate_case_expr(
                 flags: CmpInsFlags::default()
                     .jump_if_null()
                     .with_affinity(comparison_affinity(
-                        base.as_deref()
-                            .expect("base_reg is set only with a base expression"),
+                        base_expr,
                         when_expr.as_ref(),
                         &ExprContext::new(referenced_tables, resolver),
                     )),
                 collation: comparison_collation(
-                    base.as_deref()
-                        .expect("base_reg is set only with a base expression"),
+                    base_expr,
                     when_expr,
                     &ExprContext::new(referenced_tables, resolver),
                 )?,
-            }),
+            });
+        } else {
             // CASE WHEN 0 THEN 0 ELSE 1 becomes ifnot 0 branch to next clause
-            None => program.emit_insn(Insn::IfNot {
-                reg: when_reg,
-                target_pc: next_case_label,
-                jump_if_null: true,
-            }),
-        };
+            translate_jump_unless_true(
+                program,
+                referenced_tables,
+                when_expr,
+                next_case_label,
+                resolver,
+            )?;
+        }
         // THEN...
         translate_expr_no_constant_opt(
             program,
@@ -1145,27 +1146,19 @@ fn translate_function_call_expr(
                     let args = expect_arguments_min!(args, 2, srf);
 
                     let iif_end_label = program.allocate_label();
-                    let condition_reg = program.alloc_register();
 
                     for pair in args.chunks_exact(2) {
                         let condition_expr = &pair[0];
                         let value_expr = &pair[1];
                         let next_check_label = program.allocate_label();
 
-                        translate_expr_no_constant_opt(
+                        translate_jump_unless_true(
                             program,
                             referenced_tables,
                             condition_expr,
-                            condition_reg,
+                            next_check_label,
                             resolver,
-                            NoConstantOptReason::RegisterReuse,
                         )?;
-
-                        program.emit_insn(Insn::IfNot {
-                            reg: condition_reg,
-                            target_pc: next_check_label,
-                            jump_if_null: true,
-                        });
 
                         translate_expr_no_constant_opt(
                             program,

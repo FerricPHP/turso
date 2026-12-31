@@ -321,6 +321,63 @@ pub(crate) fn translate_check_constraint_jumps(
     Ok(())
 }
 
+/// Jumps to `otherwise` when `expr` is false or NULL, and goes on when it is
+/// true. SQLite codes the WHEN of a CASE or a trigger, the condition of iif(),
+/// a FILTER and the WHERE of a DO UPDATE with sqlite3ExprIfFalse(): an AND or
+/// OR doesn't run an operand that can't change the result. That operand can be
+/// an error, as in `CASE WHEN json_valid(x) AND json_extract(x, '$.a') THEN`.
+pub(crate) fn translate_jump_unless_true(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    expr: &ast::Expr,
+    otherwise: BranchOffset,
+    resolver: &Resolver,
+) -> Result<()> {
+    if !has_and_or(expr) {
+        let reg = program.alloc_register();
+        translate_expr(program, referenced_tables, expr, reg, resolver)?;
+        program.emit_insn(Insn::IfNot {
+            reg,
+            target_pc: otherwise,
+            jump_if_null: true,
+        });
+        return Ok(());
+    }
+    let no_tables;
+    let referenced_tables = match referenced_tables {
+        Some(tables) => tables,
+        None => {
+            no_tables = TableReferences::new(vec![], vec![]);
+            &no_tables
+        }
+    };
+    let is_true = program.allocate_label();
+    translate_condition_expr(
+        program,
+        referenced_tables,
+        expr,
+        ConditionMetadata {
+            jump_if_condition_is_true: false,
+            jump_target_when_true: is_true,
+            jump_target_when_false: otherwise,
+            jump_target_when_null: otherwise,
+        },
+        resolver,
+    )?;
+    program.preassign_label_to_next_insn(is_true);
+    Ok(())
+}
+
+/// Whether `expr` is an AND or OR, also below NOT and parentheses.
+pub(super) fn has_and_or(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Binary(_, ast::Operator::And | ast::Operator::Or, _) => true,
+        ast::Expr::Unary(ast::UnaryOperator::Not, expr) => has_and_or(expr),
+        ast::Expr::Parenthesized(exprs) => exprs.len() == 1 && has_and_or(&exprs[0]),
+        _ => false,
+    }
+}
+
 /// Translates a CHECK constraint or the WHERE clause of a partial index as a
 /// condition, as [translate_condition_expr()] does, but keeps all of its code
 /// in place. No constant part moves to the init section, because there it runs
@@ -579,13 +636,11 @@ fn translate_leaf_condition_expr(
                 emit_cond_jump(program, condition_metadata, result_reg);
             }
         },
-        ast::Expr::Register { .. } => {
-            crate::bail_parse_error!(
-                "Register in WHERE clause is currently unused. Consider removing Resolver::expr_to_reg_cache and using Expr::Register instead"
-            );
-        }
-        ast::Expr::Collate(_, _) => {
-            crate::bail_parse_error!("Collate in WHERE clause is not supported");
+        // A column of NEW or OLD in the WHEN clause of a trigger is a register.
+        ast::Expr::Register { .. } | ast::Expr::Collate(_, _) => {
+            let reg = program.alloc_register();
+            translate_expr(program, Some(referenced_tables), expr, reg, resolver)?;
+            emit_cond_jump(program, condition_metadata, reg);
         }
         ast::Expr::DoublyQualified(_, _, _) | ast::Expr::Id(_) | ast::Expr::Qualified(_, _) => {
             crate::bail_parse_error!(

@@ -1459,7 +1459,12 @@ fn select_can_fail(plan: &SelectPlan, resolver: &Resolver<'_>) -> bool {
                     .any(|input| expression_can_fail_on_input(input, &env))
         })
     };
-    plan.window.is_some()
+    let has_window = plan.window.is_some()
+        || plan
+            .bound_clauses
+            .as_ref()
+            .is_some_and(|clauses| !clauses.windows.is_empty());
+    has_window
         || expressions.any(|expr| {
             expression_can_fail_on_input(expr, &env) && !is_aggregate_that_cannot_fail(expr)
         })
