@@ -3033,6 +3033,8 @@ mod typing {
                 names: NameFacts {
                     plain_with_query_sees_itself_and_later_queries: false,
                     binding_stops_at_first_error: true,
+                    // An operand that is never computed is checked all the same.
+                    drops_and_with_zero: false,
                     ..SQLITE_FACTS.names
                 },
                 queries: QueryFacts {

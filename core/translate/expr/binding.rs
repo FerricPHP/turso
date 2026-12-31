@@ -2415,6 +2415,14 @@ fn bind_expr(
         if stopped {
             return Ok(WalkControl::SkipChildren);
         }
+        if matches!(node, Expr::Binary(_, ast::Operator::And, _))
+            && is_false_when_parsed(node)
+            && !has_function_call(node)
+            && resolver.facts().names.drops_and_with_zero
+        {
+            *node = Expr::Literal(ast::Literal::Numeric("0".into()));
+            return Ok(WalkControl::SkipChildren);
+        }
         if matches!(
             node,
             Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. }
@@ -2444,6 +2452,55 @@ fn bind_expr(
     })?;
     count_column_reads(expr, binding.tables.as_deref(), scope)?;
     Ok(stopped)
+}
+
+/// Whether `expr` is the literal 0, or an AND with an operand that is. SQLite's
+/// parser puts 0 in the place of such an AND (sqlite3ExprAnd), so nothing
+/// looks at the names in the other operand. FALSE, 0.0 and -0 are not the
+/// literal 0. An AND with a function call is dropped by SQLite 3.46, too, but
+/// not by 3.50: `0 AND count(*)` stays an aggregate.
+fn is_false_when_parsed(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(ast::Literal::Numeric(number)) => {
+            let digits = number
+                .strip_prefix("0x")
+                .or_else(|| number.strip_prefix("0X"))
+                .unwrap_or(number);
+            digits.bytes().all(|digit| matches!(digit, b'0' | b'_'))
+        }
+        Expr::Parenthesized(exprs) => {
+            matches!(exprs.as_slice(), [inner] if is_false_when_parsed(inner))
+        }
+        Expr::Binary(left, ast::Operator::And, right) => {
+            is_false_when_parsed(left) || is_false_when_parsed(right)
+        }
+        _ => false,
+    }
+}
+
+/// Whether SQLite's parser makes a function call for a part of `expr`, outside
+/// of its subqueries (EP_HasFunc).
+fn has_function_call(expr: &Expr) -> bool {
+    let mut found = false;
+    let _ = walk_expr(expr, &mut |part: &Expr| -> Result<WalkControl> {
+        found |= matches!(
+            part,
+            Expr::FunctionCall { .. }
+                | Expr::FunctionCallStar { .. }
+                | Expr::Like { .. }
+                | Expr::Binary(
+                    _,
+                    ast::Operator::ArrowRight | ast::Operator::ArrowRightShift,
+                    _
+                )
+        );
+        Ok(if found {
+            WalkControl::SkipChildren
+        } else {
+            WalkControl::Continue
+        })
+    });
+    found
 }
 
 /// Binds each expression of a list with [bind_expr], until one stops the

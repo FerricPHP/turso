@@ -36,6 +36,11 @@ pub struct NameFacts {
     /// PostgreSQL fails, because JOIN binds tighter than a comma there.
     pub join_condition_reads_only_tables_since_comma: bool,
 
+    /// Whether an AND with the literal 0 is 0 before any name in it is looked up. Example:
+    /// `SELECT nosuch AND 0` works in SQLite, whose parser puts 0 in its place. PostgreSQL
+    /// fails with 42703.
+    pub drops_and_with_zero: bool,
+
     /// Whether RETURNING names the written row by the table name of the target, not by its
     /// alias. Example: `DELETE FROM t AS x RETURNING t.a` works in SQLite and `x.a` fails. In
     /// PostgreSQL `x.a` works and `t.a` fails. If true, a name with a schema, such as
@@ -259,6 +264,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
     names: NameFacts {
         qualified_column_uses_nearest_table_only: false,
         join_condition_reads_only_tables_since_comma: false,
+        drops_and_with_zero: true,
         returning_uses_table_name: true,
         cte_body_sees_queries_around_its_use: true,
         plain_with_query_sees_itself_and_later_queries: true,
