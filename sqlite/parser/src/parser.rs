@@ -2266,7 +2266,9 @@ impl<'a> Parser<'a> {
                 TK_LP | TK_CAST | TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_NULL
                 | TK_BLOB | TK_FLOAT | TK_INTEGER | TK_VARIABLE | TK_CTIME_KW | TK_NOT
                 | TK_BITNOT | TK_PLUS | TK_MINUS | TK_EXISTS | TK_CASE | TK_LBRACKET => {}
-                _ => break,
+                _ if exprs.is_empty() => break,
+                // After a comma there is an expression, or the error of parse_expr().
+                _ => {}
             }
 
             exprs.push(self.parse_expr(0)?);
