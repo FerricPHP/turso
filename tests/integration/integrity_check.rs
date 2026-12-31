@@ -2443,3 +2443,36 @@ fn assert_statement_fails_without_panic(conn: &Arc<turso_core::Connection>, sql:
         Err(_) => panic!("{sql} panicked instead of returning an error on {what}"),
     }
 }
+
+/// The rows of a WITHOUT ROWID table are sorted by its PRIMARY KEY. A row that
+/// isn't after the one before it is reported, as SQLite does, and quick_check
+/// leaves the order out.
+#[cfg(not(feature = "checksum"))]
+#[turso_macros::test]
+fn test_rows_of_a_without_rowid_table_out_of_order(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE T1(a INT, b, c, PRIMARY KEY(b, a)) WITHOUT ROWID;")
+        .unwrap();
+    conn.execute("INSERT INTO t1 VALUES (1, 'x', 1), (2, 'x', 2), (1, 'y', 3), (3, 'z', 4);")
+        .unwrap();
+    assert_eq!(run_integrity_check(&conn), "ok");
+    conn.start_nested();
+    let stmt = conn.prepare(
+        "UPDATE sqlite_schema SET sql = 'CREATE TABLE T1(a INT, b, c, PRIMARY KEY(b DESC, a)) WITHOUT ROWID'",
+    );
+    conn.end_nested();
+    stmt.unwrap().run_ignore_rows().unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let path = db.path.clone();
+    drop(conn);
+    drop(db);
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    // From 'x' to 'y', and from 'y' to 'z'.
+    let message = "row not in PRIMARY KEY order for T1";
+    assert_eq!(run_integrity_check(&conn), [message; 2].join("\n"));
+    assert_eq!(run_quick_check(&conn), "ok");
+    conn.execute("REINDEX").unwrap();
+    assert_eq!(run_integrity_check(&conn), "ok");
+}
