@@ -16,8 +16,8 @@ use crate::translate::{
     build_program,
     emitter::Resolver,
     expr::{
-        expr_type::column_custom_type_names, sanitize_string, translate_expr, walk_expr_mut,
-        BindScope,
+        expr_type::column_custom_type_names, sanitize_string, translate_jump_unless_true,
+        walk_expr_mut, BindScope,
     },
     new_program_builder,
     planner::ROWID_STRS,
@@ -1122,15 +1122,8 @@ fn emit_trigger_when_clause(
         )?;
     }
 
-    let when_reg = program.alloc_register();
-    translate_expr(program, None, &when_expr, when_reg, resolver)?;
-
     let skip_label = program.allocate_label();
-    program.emit_insn(Insn::IfNot {
-        reg: when_reg,
-        jump_if_null: true,
-        target_pc: skip_label,
-    });
+    translate_jump_unless_true(program, None, &when_expr, skip_label, resolver)?;
     Ok(skip_label)
 }
 

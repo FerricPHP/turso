@@ -108,7 +108,9 @@ pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_un
 pub(crate) use columns::{emit_encoded_default, DefaultTarget};
 pub use columns::{emit_stored_column, emit_table_column};
 pub use condition::translate_condition_expr;
-pub(crate) use condition::{emit_schema_condition_flag, translate_check_constraint_jumps};
+pub(crate) use condition::{
+    emit_schema_condition_flag, translate_check_constraint_jumps, translate_jump_unless_true,
+};
 pub(crate) use custom_type_operators::{
     check_custom_operator, choose_aggregate_function, common_type_input, custom_operator_call,
     emit_operator_call_on_registers, in_subquery_operator_casts, read_literal_operands,

@@ -15,8 +15,8 @@ use crate::translate::expr::expr_type::{
 };
 use crate::translate::expr::{
     custom_operator_call, emit_operator_call_on_registers, expr_is_nondeterministic,
-    translate_expr, translate_expr_no_constant_opt, walk_expr, walk_expr_mut, NoConstantOptReason,
-    WalkControl,
+    translate_expr, translate_expr_no_constant_opt, translate_jump_unless_true, walk_expr,
+    walk_expr_mut, NoConstantOptReason, WalkControl,
 };
 use crate::translate::expr_context::ExprContext;
 use crate::translate::order_by::EmitOrderBy;
@@ -3341,28 +3341,28 @@ fn emit_filter_skip(
     filter_expr: &Expr,
 ) -> Result<BranchOffset> {
     let label = program.allocate_label();
-    let filter_reg = program.alloc_register();
     if let Expr::Column { column, .. } = filter_expr {
+        let filter_reg = program.alloc_register();
         program.emit_insn(Insn::Column {
             cursor_id: cursor,
             column: *column,
             dest: filter_reg,
             default: None,
         });
+        program.emit_insn(Insn::IfNot {
+            reg: filter_reg,
+            target_pc: label,
+            jump_if_null: true,
+        });
     } else {
-        translate_expr(
+        translate_jump_unless_true(
             program,
             Some(table_references),
             filter_expr,
-            filter_reg,
+            label,
             resolver,
         )?;
     }
-    program.emit_insn(Insn::IfNot {
-        reg: filter_reg,
-        target_pc: label,
-        jump_if_null: true,
-    });
     Ok(label)
 }
 
