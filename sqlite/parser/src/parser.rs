@@ -4559,6 +4559,42 @@ impl<'a> Parser<'a> {
         self.parse_select_columns()
     }
 
+    /// After a SELECT that ends with a table, `ON` begins the condition of a
+    /// join, and `CONFLICT` is a name in it. So SQLite's grammar fails at `DO`.
+    fn refuse_upsert_after_table(&mut self, select: &Select) -> Result<()> {
+        let last = select.body.compounds.last();
+        let last = last.map_or(&select.body.select, |compound| &compound.select);
+        let OneSelect::Select {
+            from: Some(from),
+            where_clause: None,
+            group_by: None,
+            window_clause,
+            ..
+        } = last
+        else {
+            return Ok(());
+        };
+        let has_constraint = from
+            .joins
+            .last()
+            .is_some_and(|join| join.constraint.is_some());
+        let goes_on = !window_clause.is_empty()
+            || !select.order_by.is_empty()
+            || select.limit.is_some()
+            || has_constraint;
+        if goes_on || !matches!(self.peek()?, Some(token) if token.token_type == TK_ON) {
+            return Ok(());
+        }
+        eat_assert!(self, TK_ON);
+        self.parse_expr(0)?;
+        let token = self.peek_no_eof()?.clone();
+        Err(unexpected_token_error(
+            &token,
+            self.offset(),
+            &[TK_SEMI, TK_RETURNING],
+        ))
+    }
+
     fn parse_upsert(&mut self) -> Result<(Option<Box<Upsert>>, Vec<ResultColumn>)> {
         match self.peek()? {
             Some(tok) => match tok.token_type {
@@ -4644,6 +4680,7 @@ impl<'a> Parser<'a> {
         let tbl_name = self.parse_nm()?;
         let col_names = self.parse_nm_list_opt()?;
         let select = self.parse_select()?;
+        self.refuse_upsert_after_table(&select)?;
         let (upsert, returning) = self.parse_upsert()?;
         if !returning.is_empty() {
             return Err(Error::Custom(
@@ -5012,6 +5049,7 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 let select = self.parse_select()?;
+                self.refuse_upsert_after_table(&select)?;
                 let (upsert, returning) = self.parse_upsert()?;
                 (InsertBody::Select(select, upsert), returning)
             }
