@@ -2124,11 +2124,11 @@ impl Connection {
         self.defer_fk_pragma.get()
     }
 
-    pub(crate) fn set_check_constraints_ignored(&self, ignore: bool) {
+    pub fn set_check_constraints_ignored(&self, ignore: bool) {
         self.set_compiled_flag(CompiledSetting::IgnoreCheckConstraints, ignore);
     }
 
-    pub(crate) fn check_constraints_ignored(&self) -> bool {
+    pub fn check_constraints_ignored(&self) -> bool {
         self.check_constraints_pragma.get()
     }
 
@@ -2995,7 +2995,7 @@ impl Connection {
         self.total_changes.fetch_add(num_changes, Ordering::SeqCst);
     }
 
-    pub(crate) fn set_changes(&self, num_changes: i64) {
+    pub fn set_changes(&self, num_changes: i64) {
         self.changes.store(num_changes, Ordering::SeqCst);
     }
 
@@ -3007,10 +3007,10 @@ impl Connection {
         self.total_changes.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn get_cache_size(&self) -> i32 {
+    pub fn get_cache_size(&self) -> i32 {
         self.cache_size.load(Ordering::SeqCst)
     }
-    pub(crate) fn set_cache_size(&self, size: i32) {
+    pub fn set_cache_size(&self, size: i32) {
         self.cache_size.store(size, Ordering::SeqCst);
         self.bump_prepare_context_generation();
     }
@@ -3050,7 +3050,7 @@ impl Connection {
         self.closed.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn is_query_only(&self) -> bool {
+    pub fn is_query_only(&self) -> bool {
         self.query_only.get()
     }
 
@@ -4126,7 +4126,7 @@ impl Connection {
         self.pager.load().clone()
     }
 
-    pub(crate) fn get_query_only(&self) -> bool {
+    pub fn get_query_only(&self) -> bool {
         self.is_query_only()
     }
 
@@ -4166,7 +4166,7 @@ impl Connection {
         self.set_compiled_flag(CompiledSetting::RequireWhere, value);
     }
 
-    pub(crate) fn get_count_changes(&self) -> bool {
+    pub fn get_count_changes(&self) -> bool {
         self.count_changes.get()
     }
 
@@ -4182,7 +4182,7 @@ impl Connection {
         self.set_compiled_flag(CompiledSetting::DqsDml, value);
     }
 
-    pub(crate) fn get_full_column_names(&self) -> bool {
+    pub fn get_full_column_names(&self) -> bool {
         self.full_column_names.get()
     }
 
@@ -4190,7 +4190,7 @@ impl Connection {
         self.set_compiled_flag(CompiledSetting::FullColumnNames, value);
     }
 
-    pub(crate) fn get_short_column_names(&self) -> bool {
+    pub fn get_short_column_names(&self) -> bool {
         self.short_column_names.get()
     }
 
@@ -4306,7 +4306,7 @@ impl Connection {
         Ok(())
     }
 
-    pub(crate) fn get_temp_store(&self) -> crate::TempStore {
+    pub fn get_temp_store(&self) -> crate::TempStore {
         self.temp_store.get()
     }
 
@@ -4314,7 +4314,7 @@ impl Connection {
         captures: [self.temp_store.get() as old_value, self.prepare_context_generation() as old_generation],
         ensures: |_| old_value == value || self.prepare_context_generation() > old_generation,
     )]
-    pub(crate) fn set_temp_store(&self, value: crate::TempStore) {
+    pub fn set_temp_store(&self, value: crate::TempStore) {
         if self.temp_store.get() == value {
             return;
         }
@@ -5188,7 +5188,7 @@ impl Connection {
     }
 
     /// Get the busy timeout duration.
-    pub(crate) fn get_busy_timeout(&self) -> Duration {
+    pub fn get_busy_timeout(&self) -> Duration {
         match &*self.busy_handler.read() {
             BusyHandler::Timeout(d) => *d,
             _ => Duration::ZERO,
@@ -5951,7 +5951,7 @@ pub struct SymbolTable {
     /// them with. A call by name does not find them.
     pub(crate) functions_by_id: Arc<HashMap<ast::FunctionId, Arc<function::ExternalFunc>>>,
     /// Custom collations by normalized name.
-    collations: Arc<HashMap<String, Arc<function::ExternalCollation>>>,
+    pub collations: Arc<HashMap<String, Arc<function::ExternalCollation>>>,
     pub(crate) vtabs: Arc<HashMap<String, Arc<VirtualTable>>>,
     pub vtab_modules: Arc<HashMap<String, Arc<crate::ext::VTabImpl>>>,
     pub index_methods: Arc<HashMap<String, Arc<dyn IndexMethod>>>,

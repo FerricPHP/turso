@@ -74,7 +74,7 @@ impl VirtualTable {
 
     /// Build a virtual table of kind `kind` around an [`InternalVirtualTable`]
     /// implementation.
-    fn new_internal(
+    pub fn new_internal(
         name: String,
         columns: &[ast::ColumnDefinition],
         kind: VTabKind,

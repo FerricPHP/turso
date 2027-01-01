@@ -355,7 +355,7 @@ impl Statement {
         self.tail_offset
     }
 
-    pub(crate) fn get_trigger(&self) -> Option<Arc<Trigger>> {
+    pub fn get_trigger(&self) -> Option<Arc<Trigger>> {
         self.program.trigger.clone()
     }
 
@@ -1708,7 +1708,7 @@ impl Statement {
         self.state.sequence_inner_commit = None;
     }
 
-    pub(crate) fn reset_best_effort(&mut self) {
+    pub fn reset_best_effort(&mut self) {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.reset())) {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {

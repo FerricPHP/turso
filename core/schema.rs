@@ -29,7 +29,7 @@ pub struct View {
     pub sql: String,
     pub select_stmt: ast::Select,
     pub columns: Vec<Column>,
-    pub(crate) explicit_columns: Vec<String>,
+    pub explicit_columns: Vec<String>,
 }
 
 impl View {
@@ -58,13 +58,13 @@ type ViewsMap = HashMap<String, Arc<View>>;
 pub struct Trigger {
     pub name: String,
     pub sql: String,
-    pub(crate) table_name: String,
+    pub table_name: String,
     pub time: crate::ast::TriggerTime,
     pub event: crate::ast::TriggerEvent,
     pub(crate) for_each_row: bool,
-    pub(crate) when_clause: Option<crate::ast::Expr>,
+    pub when_clause: Option<crate::ast::Expr>,
     pub commands: std::vec::Vec<crate::ast::TriggerCmd>,
-    pub(crate) temporary: bool,
+    pub temporary: bool,
     /// For temp triggers that target a table in a specific database.
     /// - `None` — the trigger was created without a db qualifier and
     ///   targets a table in its own schema (or, if it's a temp trigger
@@ -76,7 +76,7 @@ pub struct Trigger {
     ///   (e.g. reloading `CREATE TEMP TRIGGER ... ON aux.x` when
     ///   `aux` is not attached). The trigger never fires against a
     ///   real db, which is the correct fail-safe behaviour.
-    pub(crate) target_database_id: Option<usize>,
+    pub target_database_id: Option<usize>,
 }
 
 impl Trigger {
@@ -1141,7 +1141,7 @@ impl Schema {
 
     /// Puts `table` in the namespace under `name`, replacing a table of
     /// that name.
-    pub(crate) fn insert_table(
+    pub fn insert_table(
         &mut self,
         namespace: NamespaceId,
         name: impl Into<Arc<str>>,
@@ -1153,7 +1153,7 @@ impl Schema {
     }
 
     /// Takes the table named `name` out of the namespace.
-    pub(crate) fn take_table(&mut self, namespace: NamespaceId, name: &str) -> Option<Arc<Table>> {
+    pub fn take_table(&mut self, namespace: NamespaceId, name: &str) -> Option<Arc<Table>> {
         let name = normalize_ident(self.ident_rules, name);
         self.namespace_mut(namespace).tables.remove(name.as_str())
     }
@@ -1309,11 +1309,11 @@ impl Schema {
             .insert_table(table_name, indexes);
     }
 
-    pub(crate) fn triggers(&self, namespace: NamespaceId) -> impl Iterator<Item = &Arc<Trigger>> {
+    pub fn triggers(&self, namespace: NamespaceId) -> impl Iterator<Item = &Arc<Trigger>> {
         self.namespace(namespace).triggers.values().flatten()
     }
 
-    pub(crate) fn triggers_mut(
+    pub fn triggers_mut(
         &mut self,
         namespace: NamespaceId,
     ) -> impl Iterator<Item = &mut Arc<Trigger>> {
@@ -1770,7 +1770,7 @@ impl Schema {
         objects.views.get(&name).cloned()
     }
 
-    fn add_trigger(
+    pub fn add_trigger(
         &mut self,
         namespace: NamespaceId,
         trigger: Trigger,
@@ -1818,7 +1818,7 @@ impl Schema {
         }
         Ok(())
     }
-    pub(crate) fn remove_triggers_for_table(&mut self, namespace: NamespaceId, table_name: &str) {
+    pub fn remove_triggers_for_table(&mut self, namespace: NamespaceId, table_name: &str) {
         let rules = self.ident_rules;
         let objects = self.namespace_mut(namespace);
         let table_name = normalize_ident(rules, table_name);
@@ -1884,7 +1884,7 @@ impl Schema {
         }
     }
 
-    pub(crate) fn get_triggers_for_table(
+    pub fn get_triggers_for_table(
         &self,
         namespace: NamespaceId,
         table_name: &str,
@@ -1897,7 +1897,7 @@ impl Schema {
             .unwrap_or_default()
     }
 
-    pub(crate) fn get_trigger(&self, namespace: NamespaceId, name: &str) -> Option<Arc<Trigger>> {
+    pub fn get_trigger(&self, namespace: NamespaceId, name: &str) -> Option<Arc<Trigger>> {
         let objects = self.namespace(namespace);
         let name = normalize_ident(self.ident_rules, name);
         objects
@@ -2109,11 +2109,7 @@ impl Schema {
 
     /// The index of the namespace named `name`, in any case of ASCII
     /// letters.
-    pub(crate) fn get_index_by_name(
-        &self,
-        namespace: NamespaceId,
-        name: &str,
-    ) -> Option<&Arc<Index>> {
+    pub fn get_index_by_name(&self, namespace: NamespaceId, name: &str) -> Option<&Arc<Index>> {
         self.namespace(namespace)
             .indexes
             .by_name(self.ident_rules, name)
@@ -5082,7 +5078,7 @@ impl Table {
 
     /// [`Self::legacy_name`], without a copy when the name already has that
     /// form.
-    pub(crate) fn legacy_name_ref(&self) -> Cow<'_, str> {
+    pub fn legacy_name_ref(&self) -> Cow<'_, str> {
         match self {
             Self::BTree(table) => table.name.rules().key(table.name.as_str()),
             Self::Virtual(_) | Self::FromClauseSubquery(_) | Self::RecursiveCteInput(_) => {
@@ -5481,7 +5477,7 @@ pub struct BTreeTable {
     column_dependencies: ResetOnClone<OnceLock<GeneratedColGraph>>,
 }
 
-pub(crate) struct ColumnsMut<'a> {
+pub struct ColumnsMut<'a> {
     table: &'a mut BTreeTable,
 }
 
@@ -5588,7 +5584,7 @@ impl BTreeTable {
         &self.columns
     }
 
-    pub(crate) fn columns_mut(&mut self) -> ColumnsMut<'_> {
+    pub fn columns_mut(&mut self) -> ColumnsMut<'_> {
         ColumnsMut { table: self }
     }
 
@@ -6983,8 +6979,7 @@ fn is_integer_primary_key(
     !is_desc_column
         && columns.iter().any(|column| {
             let is_key = |column: &String| crate::schema::ident::same(rules, column, name);
-            is_key(&column.name)
-                && column.ty_str.eq_ignore_ascii_case("INTEGER")
+            is_key(&column.name) && column.ty_str.eq_ignore_ascii_case("INTEGER")
         })
 }
 
@@ -7669,11 +7664,7 @@ impl UniqueSet {
     ) -> bool {
         let collation = |key: &UniqueSetColumn| {
             let is_key = |name: &String| ident::same(rules, name, &key.name);
-            let column = || {
-                columns
-                    .iter()
-                    .find(|column| is_key(&column.name))
-            };
+            let column = || columns.iter().find(|column| is_key(&column.name));
             key.collation
                 .or_else(|| column()?.collation)
                 .unwrap_or(TextCollation::Binary)
@@ -8647,7 +8638,7 @@ impl Column {
         crate::translate::collate::key_order_collation(typer, ty, order).map(Some)
     }
     #[inline]
-    pub(crate) fn set_collation(&mut self, c: Option<TextCollation>) {
+    pub fn set_collation(&mut self, c: Option<TextCollation>) {
         self.collation = c;
     }
     #[inline]
@@ -8828,7 +8819,7 @@ pub struct Index {
     pub root_page: i64,
     pub columns: Vec<IndexColumn>,
     pub unique: bool,
-    pub(crate) ephemeral: bool,
+    pub ephemeral: bool,
     /// Does the index have a rowid as the last column?
     /// This is the case for btree indexes (persistent or ephemeral) that
     /// have been created based on a table with a rowid.

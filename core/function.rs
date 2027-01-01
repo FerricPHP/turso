@@ -1702,7 +1702,7 @@ pub struct FuncCtx {
     pub func: Func,
     /// The number of arguments of the call. It is a u32 so that
     /// [crate::vdbe::insn::Insn::Function] fits in 64 bytes.
-    pub(crate) arg_count: u32,
+    pub arg_count: u32,
     /// The collation the function compares its arguments with when
     /// [Func::needs_collation] is true. BINARY for the other functions.
     pub collation: CollationSeq,

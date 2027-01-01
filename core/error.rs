@@ -789,7 +789,7 @@ impl LimboError {
     /// ABORT for every other error. So the conflict clause of the statement
     /// does not apply to the other errors, such as a value that a STRICT
     /// column refuses.
-    pub(crate) fn error_action(&self) -> ErrorAction {
+    pub fn error_action(&self) -> ErrorAction {
         match self {
             Self::Raise(action, _) => *action,
             Self::ConstraintViolation(violation) => violation.error_action,

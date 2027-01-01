@@ -318,7 +318,7 @@ pub struct StatementMetrics {
     // Execution statistics
     pub vm_steps: u64,
     pub insn_executed: u64,
-    pub(crate) reprepares: u64,
+    pub reprepares: u64,
     /// Number of `Init` instructions executed, as SQLite counts
     /// SQLITE_STMTSTATUS_RUN: one per run plus one per trigger or foreign
     /// key action program started.

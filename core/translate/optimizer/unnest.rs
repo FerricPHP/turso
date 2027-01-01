@@ -1391,16 +1391,18 @@ fn expression_or_its_subquery_can_fail(
     plan: &SelectPlan,
     resolver: &Resolver<'_>,
 ) -> bool {
-    expression_can_fail_on_input(expr, &super::ExprContext::new(Some(&plan.table_references), resolver))
-        || plan.non_from_clause_subqueries.iter().any(|subquery| {
-            expr_references_subquery_id(expr, subquery.internal_id)
-                && match &subquery.state {
-                    SubqueryState::Unevaluated {
-                        plan: Some(subquery_plan),
-                    } => plan_can_fail(subquery_plan, resolver),
-                    _ => true,
-                }
-        })
+    expression_can_fail_on_input(
+        expr,
+        &super::ExprContext::new(Some(&plan.table_references), resolver),
+    ) || plan.non_from_clause_subqueries.iter().any(|subquery| {
+        expr_references_subquery_id(expr, subquery.internal_id)
+            && match &subquery.state {
+                SubqueryState::Unevaluated {
+                    plan: Some(subquery_plan),
+                } => plan_can_fail(subquery_plan, resolver),
+                _ => true,
+            }
+    })
 }
 
 /// Whether running `plan` can be an error, for the rows that are in its tables.

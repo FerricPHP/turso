@@ -3227,7 +3227,7 @@ impl Pager {
         (page_size.get() as usize) - (reserved_space as usize)
     }
 
-    pub(crate) fn db_initialized(&self) -> bool {
+    pub fn db_initialized(&self) -> bool {
         self.shared.initialized()
     }
 
@@ -3405,7 +3405,7 @@ impl Pager {
     }
 
     /// Set the schema cookie cache.
-    pub(crate) fn set_schema_cookie(&self, cookie: Option<u32>) {
+    pub fn set_schema_cookie(&self, cookie: Option<u32>) {
         let value = cookie.map_or(Self::SCHEMA_COOKIE_NOT_SET, |v| v as u64);
         self.schema_cookie.store(value, Ordering::SeqCst);
     }

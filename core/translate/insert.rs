@@ -3700,8 +3700,11 @@ fn emit_unique_index_check(
                 // Route to DO UPDATE: capture conflicting rowid then jump
                 ctx.conflict_key
                     .emit_read_from_index(program, ctx.table, index, idx_cursor_id)?;
-                ctx.conflict_key
-                    .emit_seek_conflict(program, ctx.cursor_id, ctx.loop_labels.row_done);
+                ctx.conflict_key.emit_seek_conflict(
+                    program,
+                    ctx.cursor_id,
+                    ctx.loop_labels.row_done,
+                );
                 program.emit_insn(Insn::Goto {
                     target_pc: preflight.upsert_actions[position].1,
                 });

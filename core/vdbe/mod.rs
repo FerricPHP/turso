@@ -2692,13 +2692,13 @@ pub struct PreparedProgram {
     pub cursor_ref: Vec<(Option<CursorKey>, CursorType)>,
     pub(crate) explain: ExplainInfo,
     pub parameters: crate::parameters::Parameters,
-    pub(crate) change_cnt_on: bool,
+    pub change_cnt_on: bool,
     /// Flag that detect if the sqlite statement will directly manipulate the database file.\
     /// mirrors: <https://sqlite.org/c3ref/stmt_readonly.html>.
-    readonly: bool,
+    pub readonly: bool,
     /// Whether the program reads or writes a database file, like SQLite's
     /// `Vdbe.bIsReader`.
-    pub(crate) reads_database_file: bool,
+    pub reads_database_file: bool,
     pub(crate) result_columns: Vec<ResultSetColumn>,
     /// What `Statement::get_column_type_info` reports for each result column.
     /// None when no types were worked out for the statement.
@@ -2736,18 +2736,18 @@ pub struct PreparedProgram {
     /// materialized view that didn't exist when it was built, so the flag
     /// can't go stale while this program is running.
     has_materialized_views: bool,
-    pub(crate) prepare_context: PrepareContext,
+    pub prepare_context: PrepareContext,
     /// The custom collations of the connection that prepared the program. The
     /// program keeps them alive because its `CollationSeq::Custom` values
     /// call their callbacks.
     pub custom_collations: Vec<Arc<crate::function::ExternalCollation>>,
     /// Set of attached database indices that need write transactions.
-    pub(crate) write_databases: BitSet,
+    pub write_databases: BitSet,
     /// Set of attached database indices that need read transactions.
-    pub(crate) read_databases: BitSet,
+    pub read_databases: BitSet,
     /// Whether the program frees a b-tree (`Insn::Destroy`) or the storage of an
     /// index method (`Insn::IndexMethodDestroy`), as DROP TABLE and DROP INDEX do.
-    destroys_btree: bool,
+    pub destroys_btree: bool,
     /// When the statement and its transaction started, read while this program was compiled.
     /// `'now'::timestamptz` became this time. None when no constant used it.
     pub(crate) statement_times_at_compile: Option<crate::dialect::StatementTimes>,
@@ -2808,7 +2808,7 @@ pub struct PrepareContext {
 }
 
 impl PrepareContext {
-    fn from_connection(connection: &Connection) -> Self {
+    pub fn from_connection(connection: &Connection) -> Self {
         Self {
             database_ptr: connection.database_ptr(),
             generation: connection.prepare_context_generation(),

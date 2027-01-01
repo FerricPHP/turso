@@ -588,11 +588,7 @@ impl Sorter {
                     }
                 };
                 self.chunk_heap.try_push(Reverse((
-                    BoxedSortableRecord::new(
-                        record,
-                        self.key_len,
-                        self.keys.clone(),
-                    )?,
+                    BoxedSortableRecord::new(record, self.key_len, self.keys.clone())?,
                     chunk_idx,
                 )))?;
                 self.check_heap_comparisons()?;
