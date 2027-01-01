@@ -85,6 +85,8 @@ pub enum Refusal<'a> {
         table: &'a Table,
         columns: usize,
         values: usize,
+        /// Whether the INSERT has a list of columns.
+        names_columns: bool,
     },
     /// An INSERT gives the generated column `column` a value other than DEFAULT.
     InsertIntoGeneratedColumn { column: &'a str },
@@ -242,9 +244,16 @@ impl Refusal<'_> {
                 format!("Object name reserved for internal use: {name}")
             }
             Self::InsertValueCount {
+                columns,
+                values,
+                names_columns: true,
+                ..
+            } => format!("{values} values for {columns} columns"),
+            Self::InsertValueCount {
                 table,
                 columns,
                 values,
+                names_columns: false,
             } => format!(
                 "table {} has {columns} columns but {values} values were supplied",
                 table.legacy_name()

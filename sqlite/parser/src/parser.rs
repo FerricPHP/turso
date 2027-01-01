@@ -5006,31 +5006,12 @@ impl<'a> Parser<'a> {
         let columns = self.parse_nm_list_opt()?;
         let (body, returning) = match self.peek_no_eof()?.token_type {
             TK_DEFAULT => {
-                if !columns.is_empty() {
-                    return Err(Error::Custom(format!(
-                        "0 values for {} columns",
-                        columns.len()
-                    )));
-                }
-
                 eat_assert!(self, TK_DEFAULT);
                 eat_expect!(self, TK_VALUES);
                 (InsertBody::DefaultValues, self.parse_returning()?)
             }
             _ => {
                 let select = self.parse_select()?;
-                if !columns.is_empty() {
-                    if let ColumnCount::Fixed(n) = select.body.select.column_count() {
-                        if n != columns.len() {
-                            return Err(Error::Custom(format!(
-                                "{} values for {} columns",
-                                n,
-                                columns.len()
-                            )));
-                        }
-                    }
-                }
-
                 let (upsert, returning) = self.parse_upsert()?;
                 (InsertBody::Select(select, upsert), returning)
             }

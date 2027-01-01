@@ -332,7 +332,20 @@ pub(super) fn bind_insert_statement(
         }
         false
     };
+    // The list of columns is checked before the source, as in sqlite3Insert.
+    check_insert_names(&table, &columns, &*resolver.catalog.dialect)?;
     let gives_default_values = matches!(body, InsertBody::DefaultValues);
+    if gives_default_values && !columns.is_empty() {
+        return Err(resolver
+            .catalog
+            .dialect
+            .refusal_error(Refusal::InsertValueCount {
+                table: &table,
+                columns: columns.len(),
+                values: 0,
+                names_columns: true,
+            }));
+    }
     let all_defaults = gives_default_values && columns.is_empty();
     let default_positions = positions_of_only_defaults(&table, &body);
     let is_default =
@@ -3021,6 +3034,24 @@ impl InsertTarget {
     }
 }
 
+/// Refuses a list of columns that has a name which is not of the table.
+fn check_insert_names(
+    table: &Table,
+    names: &[ast::Name],
+    dialect: &dyn crate::Dialect,
+) -> Result<()> {
+    for name in names {
+        let key = table.ident_rules().key(name.as_str());
+        if table.get_column_by_name(&key).is_none() && !names_row_id(dialect, &key) {
+            return Err(dialect.refusal_error(Refusal::MissingInsertColumn {
+                table,
+                column: &key,
+            }));
+        }
+    }
+    Ok(())
+}
+
 /// Returns the column that each value goes to. `is_default` tells for the position of a value
 /// whether every row has DEFAULT there. A generated column takes no other value, and in SQLite
 /// mode it takes no value at all.
@@ -3042,6 +3073,7 @@ fn bind_insert_columns(
             table,
             columns: expected,
             values: num_values,
+            names_columns: !names.is_empty(),
         };
         if names.is_empty() && num_values < expected {
             dialect.checks().check_insert_fewer_values(refusal)?;
