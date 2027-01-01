@@ -6759,7 +6759,18 @@ impl BTreeCursor {
             CursorContextKey::TableRowId(rowid) => SeekKey::TableRowId(rowid),
             CursorContextKey::IndexKeyRowId(ref record) => SeekKey::IndexKey(record.reborrow()),
         };
-        let res = self.seek(seek_key, ctx.seek_op)?;
+        let res = match ctx.key {
+            CursorContextKey::TableRowId(_) => self.seek(seek_key, ctx.seek_op)?,
+            CursorContextKey::IndexKeyRowId(ref record) => {
+                let own = self.index_info.clone();
+                if let Some(info) = Self::index_info_of_position(own.as_deref(), record)? {
+                    self.index_info = Some(Arc::new(info));
+                }
+                let res = self.seek(seek_key, ctx.seek_op);
+                self.index_info = own;
+                res?
+            }
+        };
         match res {
             IOResult::Done(res) => {
                 match res {
@@ -6793,6 +6804,30 @@ impl BTreeCursor {
                 Ok(IOResult::IO(io))
             }
         }
+    }
+
+    /// What compares the entries with the saved `record`, if that isn't the key alone. The b-tree
+    /// of a WITHOUT ROWID table has more columns than its key. Like sqlite3VdbeRecordUnpack(),
+    /// this compares one column after the key too, the first one: if it changed to a value that
+    /// sorts after the old one, the cursor is before the row and returns it again.
+    fn index_info_of_position(
+        own: Option<&IndexInfo>,
+        record: &ImmutableRecordRef<'_>,
+    ) -> Result<Option<IndexInfo>> {
+        let Some(own) = own.filter(|own| own.key_info.len() < record.column_count()) else {
+            return Ok(None);
+        };
+        let first_after_key = crate::types::KeyInfo {
+            sort_order: SortOrder::Asc,
+            collation: crate::translate::collate::CollationSeq::BINARY,
+            nulls_order: None,
+        };
+        Ok(Some(IndexInfo::new(
+            own.key_info.iter().cloned().chain([first_after_key]),
+            own.has_rowid,
+            own.num_cols + 1,
+            own.is_unique,
+        )?))
     }
 
     /// A non-exact seek op (GE { eq_only: false } or GT) means the cursor was
@@ -7693,6 +7728,9 @@ impl CursorTrait for BTreeCursor {
                 }
                 CountState::Loop => {
                     self.stack.advance();
+                    if self.stack.current_cell_index() == 0 {
+                        self.check_child_page()?;
+                    }
                     mem_page = self.stack.top_ref();
                     contents = mem_page.get_contents();
 
@@ -7728,9 +7766,6 @@ impl CursorTrait for BTreeCursor {
 
                             if cell_idx <= contents.cell_count() {
                                 break;
-                    if self.stack.current_cell_index() == 0 {
-                        self.check_child_page()?;
-                    }
                             }
                         }
                     }
@@ -12884,6 +12919,7 @@ mod tests {
                 where_clause: None,
                 prefilter: None,
                 columns: IndexColumn::new_many((0..10).map(|i| format!("test{i}"))),
+                primary_key: Default::default(),
                 table_name: "test".to_string(),
                 root_page: index_root_page,
                 unique: false,
@@ -12918,7 +12954,6 @@ mod tests {
                             seen.insert(cols.clone());
                         }
                         result = cols;
-                primary_key: Default::default(),
                         break;
                     }
                     result
@@ -13060,6 +13095,7 @@ mod tests {
             where_clause: None,
             prefilter: None,
             columns: IndexColumn::new_many(vec!["testcol"]),
+            primary_key: Default::default(),
             table_name: "test".to_string(),
             root_page: index_root,
             unique: false,
@@ -13094,7 +13130,6 @@ mod tests {
                 || table.seek(key.clone(), SeekOp::GE { eq_only: true }),
                 &pager,
             )
-            primary_key: Default::default(),
             .unwrap();
             let key = BTreeKey::new_table_rowid(rowid, Some(&record));
             run_until_done(|| table.insert(&key), &pager).unwrap();
@@ -13170,6 +13205,7 @@ mod tests {
                 where_clause: None,
                 prefilter: None,
                 columns: IndexColumn::new_many(vec!["testcol"]),
+                primary_key: Default::default(),
                 table_name: "test".to_string(),
                 root_page: index_root_page,
                 unique: false,
@@ -13204,7 +13240,6 @@ mod tests {
                     let key = {
                         let result;
                         loop {
-                primary_key: Default::default(),
                             let sizeof_blob = size(&mut rng);
                             let blob = (0..sizeof_blob)
                                 .map(|_| (rng.next_u64() % 256) as u8)
@@ -13580,6 +13615,7 @@ mod tests {
                 where_clause: None,
                 prefilter: None,
                 columns: IndexColumn::new_many(vec!["testcol"]),
+                primary_key: Default::default(),
                 table_name: "test".to_string(),
                 root_page: index_root_page,
                 unique: false,
@@ -13614,7 +13650,6 @@ mod tests {
                 run_until_done(
                     || {
                         cursor.seek(
-                primary_key: Default::default(),
                             SeekKey::IndexKey(record.as_record_ref()),
                             SeekOp::GE { eq_only: false },
                         )
@@ -15547,6 +15582,7 @@ mod tests {
             where_clause: None,
             prefilter: None,
             columns: IndexColumn::new_many(["value".to_string()]),
+            primary_key: Default::default(),
             table_name: "seek_empty_table".to_string(),
             root_page,
             unique: false,
@@ -15581,7 +15617,6 @@ mod tests {
             || {
                 cursor.seek(
                     SeekKey::IndexKey(record.as_record_ref()),
-            primary_key: Default::default(),
                     SeekOp::GE { eq_only: true },
                 )
             },
@@ -15756,6 +15791,7 @@ mod tests {
             where_clause: None,
             prefilter: None,
             columns: IndexColumn::new_many(["k".to_string(), "pad".to_string()]),
+            primary_key: Default::default(),
             table_name: "test_table".to_string(),
             root_page,
             unique: false,
@@ -15791,7 +15827,6 @@ mod tests {
             .unwrap();
         }
         run_until_done(|| cursor.last(), pager.deref()).unwrap();
-            primary_key: Default::default(),
         let depth = cursor.stack.current() + 1;
         assert!(
             depth >= shape.min_depth,
@@ -16978,6 +17013,7 @@ mod tests {
                 where_clause: None,
                 prefilter: None,
                 columns: IndexColumn::new_many(["k".to_string(), "v".to_string()]),
+                primary_key: Default::default(),
                 table_name: "peer_table".to_string(),
                 root_page,
                 unique: false,
@@ -17012,7 +17048,6 @@ mod tests {
                         writer.seek(
                             SeekKey::IndexKey(record.as_record_ref()),
                             SeekOp::GE { eq_only: true },
-                primary_key: Default::default(),
                         )
                     },
                     pager.deref(),
