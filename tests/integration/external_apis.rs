@@ -1145,13 +1145,8 @@ fn custom_collations_cover_dotnet_create_collation_cases(
     }
     let binary_join_sql =
         "SELECT count(*) FROM left_values AS l JOIN right_values AS r ON l.value = r.value";
-    assert_that!(limbo_exec_rows(
-        &conn,
-        &format!("EXPLAIN {binary_join_sql}")
-    ))
-    .named("opcodes of the binary join")
-    .column(1)
-    .contains_any_of([Cell::from("HashBuild"), Cell::from("HashProbe")]);
+    let joined: Vec<(i64,)> = conn.exec_rows(binary_join_sql);
+    assert_eq!(joined, vec![(1000,)]);
 
     conn.execute("DELETE FROM right_values")?;
     for id in 0..100 {

@@ -2706,27 +2706,32 @@ pub(super) fn op_is_type(
         insn
     );
     let stored = match column {
-        Some((cursor_id, column)) => {
-            let Some(Cursor::BTree(cursor, ..)) = state.cursors[*cursor_id].as_mut() else {
+        // (Only the header is read: a value can go on in pages that are damaged.)
+        Some((cursor_id, column)) => match state.cursors[*cursor_id].as_mut() {
+            Some(Cursor::BTree(cursor, ..)) => {
+                let (columns, _) = return_if_io!(state, cursor.record_columns());
+                stored_type(columns, *column)?
+            }
+            Some(Cursor::Dyn(cursor, ..)) => match return_if_io!(state, cursor.record()) {
+                Some(record) => {
+                    let payload = record.get_payload();
+                    let (size, at) = crate::storage::sqlite3_ondisk::read_varint(payload)?;
+                    let header = payload.get(..size as usize).unwrap_or_default();
+                    stored_type(
+                        crate::storage::btree::HeaderColumns::new(header, at, payload.len()),
+                        *column,
+                    )?
+                }
+                None => None,
+            },
+            _ => {
                 return Err(LimboError::InternalError(format!(
                     "IsType: the cursor {cursor_id} of {} is not one of a b-tree",
                     program.cursor_ref.len()
                 ))
                 .into());
-            };
-            // (Only the header is read: a value can go on in pages that are damaged.)
-            let (mut columns, _) = return_if_io!(state, cursor.record_columns());
-            columns
-                .nth(*column)
-                .transpose()?
-                .map(|(_, _, serial)| match serial {
-                    0 | 10 | 11 => ValueType::Null,
-                    1..=6 | 8 | 9 => ValueType::Integer,
-                    7 => ValueType::Float,
-                    serial if serial % 2 == 0 => ValueType::Blob,
-                    _ => ValueType::Text,
-                })
-        }
+            }
+        },
         None => None,
     };
     // A short record does not store the column; `reg` holds its default.
@@ -2737,6 +2742,21 @@ pub(super) fn op_is_type(
         state.pc += 1;
     }
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// The type of the value that a record has for its column `at`, if it has one.
+fn stored_type(
+    mut columns: crate::storage::btree::HeaderColumns<'_>,
+    at: usize,
+) -> Result<Option<ValueType>> {
+    let found = columns.nth(at).transpose()?;
+    Ok(found.map(|(_, _, serial)| match serial {
+        0 | 10 | 11 => ValueType::Null,
+        1..=6 | 8 | 9 => ValueType::Integer,
+        7 => ValueType::Float,
+        serial if serial % 2 == 0 => ValueType::Blob,
+        _ => ValueType::Text,
+    }))
 }
 
 /// Converts the non-NULL value in `reg` as a STRICT column storing

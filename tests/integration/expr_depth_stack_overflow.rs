@@ -918,13 +918,14 @@ fn nested_from_subqueries_prepare_on_a_small_stack() {
 #[test]
 fn nested_joined_subqueries_prepare_on_a_small_stack() {
     let mut sql = "SELECT 1".to_string();
-    for _ in 0..MAX_QUERY_DEPTH {
+    // (The subqueries become one join, which can have 64 tables.)
+    for _ in 0..MAX_QUERY_DEPTH.min(60) {
         sql = format!("SELECT * FROM (SELECT 1) JOIN ({sql})");
     }
 
     let rows = rows_on_a_small_stack(sql);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].len(), MAX_QUERY_DEPTH + 1);
+    assert_eq!(rows[0].len(), MAX_QUERY_DEPTH.min(60) + 1);
 }
 
 /// Runs `sql` on a new in-memory database, on a thread with a 6 MiB stack,

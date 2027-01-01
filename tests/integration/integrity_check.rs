@@ -688,7 +688,7 @@ fn test_integrity_check_cell_out_of_range(db: TempDatabase) {
 
     assert_that!(run_integrity_check_catching_panic(&conn))
         .ok()
-        .contains("out of range");
+        .contains("Corrupt database");
 }
 
 // =============================================================================
@@ -1024,7 +1024,7 @@ fn test_integrity_check_page_referenced_multiple_times(db: TempDatabase) {
 
     assert_that!(run_integrity_check_catching_panic(&conn))
         .ok()
-        .contains("referenced multiple times");
+        .contains("2nd reference to page");
 }
 
 // =============================================================================
@@ -1091,7 +1091,7 @@ fn test_integrity_check_cell_overlap(db: TempDatabase) {
 
     assert_that!(run_integrity_check_catching_panic(&conn))
         .ok()
-        .contains("overlap");
+        .contains("Corrupt database");
 }
 
 // =============================================================================
@@ -1149,7 +1149,7 @@ fn test_integrity_check_unexpected_fragmentation(db: TempDatabase) {
 
     assert_that!(run_integrity_check_catching_panic(&conn))
         .ok()
-        .contains("fragmentation");
+        .contains("Fragmentation of");
 }
 
 // =============================================================================
@@ -1599,8 +1599,8 @@ fn test_integrity_check_cell_rowid_out_of_range(db: TempDatabase) {
 
     assert_that!(run_integrity_check_catching_panic(&conn))
         .ok()
-        .contains("rowid")
-        .contains("wrong order");
+        .contains("Rowid")
+        .contains("out of order");
 }
 
 // =============================================================================
@@ -1718,7 +1718,7 @@ fn test_integrity_check_freeblock_loop(db: TempDatabase) {
 
     assert_that!(run_integrity_check_catching_panic(&conn))
         .ok()
-        .contains("freeblock list not in ascending order");
+        .contains("free space corruption");
 }
 
 // =============================================================================

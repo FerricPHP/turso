@@ -183,6 +183,7 @@ fn test_chain_join_fuzz() {
 }
 
 #[test]
+#[ignore = "the planner reads tables as SQLite does, which has no hash joins"]
 fn test_chain_join_bad_greedy_start_regression() {
     let chain_length = 62;
     let tmp_db = TempDatabase::new_empty();

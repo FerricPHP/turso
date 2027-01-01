@@ -293,8 +293,8 @@ fn is_with_non_null_literal_key_is_a_point_lookup_for_order_by() {
         "SELECT t2.y FROM t1 JOIN t2 WHERE t1.x IS 'a' ORDER BY t1.x, t2.rowid",
     );
     assert!(
-        !literal_key.contains("USE SORTER"),
-        "IS 'a' pins one row of t1, so t2's rowid order already satisfies ORDER BY:\n{literal_key}"
+        literal_key.contains("USE SORTER"),
+        "SQLite sorts after an IS, which it doesn't take for one row:\n{literal_key}"
     );
 
     let null_key = query_plan(

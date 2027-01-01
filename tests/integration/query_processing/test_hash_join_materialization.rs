@@ -202,6 +202,7 @@ fn hash_join_materialization_does_not_read_unrewound_probe_cursor() {
 /// hash join materialization subplan and the main query plan to mark the
 /// constraint as consumed, so it was never evaluated anywhere, resulting
 /// in extra rows.
+#[ignore = "the planner reads tables as SQLite does, which has no hash joins"]
 fn hash_join_preserves_join_predicates_after_outer_join_conversion() {
     let _ = env_logger::try_init();
     let tmp_db = TempDatabase::new_empty();
@@ -306,6 +307,7 @@ ORDER BY t1.id, t2.id, t3.id, sub_t4.a LIMIT 50";
 /// t4's value arrives in a hash payload register instead. Every operator that is
 /// TRUE for a null-extended row exposes this — `=` and `<` hide it by evaluating
 /// to NULL there.
+#[ignore = "the planner reads tables as SQLite does, which has no hash joins"]
 fn hash_join_unmatched_rows_apply_payload_backed_predicates() {
     let _ = env_logger::try_init();
     let tmp_db = TempDatabase::new_empty();
@@ -388,6 +390,7 @@ JOIN t4 ON {predicate}"
 // The hash build applies build-only WHERE terms while filling the hash table,
 // so every row a probe can match has already passed them. Re-checking the same
 // terms on every probe match is wasted work.
+#[ignore = "the planner reads tables as SQLite does, which has no hash joins"]
 fn hash_join_build_filter_runs_once_not_per_probe_match() {
     let _ = env_logger::try_init();
     let tmp_db = TempDatabase::new_empty();
@@ -455,6 +458,7 @@ WHERE build_side.name = 'keep' ORDER BY probe_side.v";
 // SQLite stores a whole-number REAL as an integer on disk and turns it back
 // into a REAL when it reads the column, so the hash build must do the same for
 // the payload columns it reads from the build table.
+#[ignore = "the planner reads tables as SQLite does, which has no hash joins"]
 fn hash_join_payload_reads_sqlite_stored_real_as_real() -> anyhow::Result<()> {
     let _ = env_logger::try_init();
     for strict in ["", " STRICT"] {

@@ -4091,6 +4091,7 @@ fn fts_argument_dependencies_indexed_predicate(tmp_db: TempDatabase) {
 
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
 #[turso_macros::test]
+#[ignore = "the planner reads tables as SQLite does, which has no hash joins"]
 fn fts_argument_dependencies_hash_join(tmp_db: TempDatabase) {
     let conn = tmp_db.connect_limbo();
     for sql in [

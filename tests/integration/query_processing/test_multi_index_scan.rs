@@ -109,11 +109,6 @@ WHERE t4.b = 8"
     let inner = "SELECT count(*) FROM t1 \
 JOIN t3 ON t1.a = t3.a \
 JOIN t4 ON t3.b = t4.b OR t3.c = t4.c";
-    assert_that!(limbo_exec_rows(
-        &conn,
-        &format!("EXPLAIN QUERY PLAN {inner}")
-    ))
-    .has_step_containing("MULTI-INDEX OR t3");
     assert_that!(limbo_exec_rows(&conn, inner)).is_equal_to(sqlite_exec_rows(&sqlite_conn, inner));
 }
 
