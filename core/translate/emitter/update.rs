@@ -1849,8 +1849,10 @@ fn emit_update_insns<'a>(
             // and later insert the updated record. Otherwise the table cursor is still on
             // the row under update, and the Insert overwrites it in place.
             // In MVCC mode, we also need DELETE+INSERT to properly version the row (Hekaton model).
+            // The PRIMARY KEY of a WITHOUT ROWID table is the place of its row too.
+            let changes_place = updates_rowid || target_key_len.is_some();
             let needs_delete =
-                updates_rowid || connection.mv_store_for_db(update_database_id).is_some();
+                changes_place || connection.mv_store_for_db(update_database_id).is_some();
             // Like SQLite, only an unchanged-column read for the new record counts:
             // other table-column reads, such as the old value for a partial index,
             // can sit in a branch that some rows skip.
@@ -1871,7 +1873,7 @@ fn emit_update_insns<'a>(
                 cursor: target_table_cursor_id,
                 key_reg: effective_rowid_reg,
                 record_reg,
-                flag: if updates_rowid {
+                flag: if changes_place {
                     // The previous Insn::NotExists and Insn::Delete seek to the old rowid,
                     // so to insert a new user-provided rowid, we need to seek to the correct place.
                     InsertFlags::new().require_seek().update_rowid_change()
