@@ -5,15 +5,16 @@ use std::sync::{atomic::Ordering, Arc};
 use crate::connection::extend_symbol_map;
 use crate::error::LimboError;
 use crate::io::{Buffer, Completion, CompletionGroup, WriteBatch as IOWriteBatch};
-use crate::schema::{BTreeTable, Schema, SequencesByNamespace};
+use crate::schema::{BTreeTable, Index, Schema, SequencesByNamespace};
 use crate::security::roles::SessionRole;
+use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::storage::copy_tree::{copy_tree, Tree};
 use crate::storage::pager::{AutoVacuumMode, Page, PageRef, Pager};
 use crate::storage::sqlite3_ondisk::{
     CacheSize, DatabaseHeader, PageSize, RawVersion, TextEncoding, WAL_FRAME_HEADER_SIZE,
 };
-use crate::translate::transfer::has_collation_of_application;
-use crate::types::{IOCompletions, IOResult};
+use crate::translate::collate::CollationSeq;
+use crate::types::{compare_immutable_iter, IOCompletions, IOResult, ImmutableRecord, IndexInfo};
 use crate::util::IOExt;
 use crate::vdbe::Row;
 use crate::Result;
@@ -22,6 +23,40 @@ use crate::{
     OpenFlags, SyncMode,
 };
 use turso_macros::{turso_assert, turso_assert_eq};
+
+/// Whether the entries of `index` can be copied in the order that they have. SQLite sorts those
+/// that aren't in the order of the bytes anew: an application can compare the keys in another way
+/// today, and a damaged index of NOCASE is right after a VACUUM.
+fn is_sorted(pager: &Arc<Pager>, index: &Index) -> Result<bool> {
+    let mut columns = index.entry_columns();
+    if columns.any(|column| column.collation.is_custom()) {
+        return Ok(false);
+    }
+    let mut columns = index.entry_columns();
+    if columns.all(|column| column.collation == CollationSeq::BINARY) {
+        return Ok(true);
+    }
+    let keys = IndexInfo::new_from_index(index)?;
+    let mut cursor =
+        BTreeCursor::new_index(pager.clone(), index.root_page, index, index.columns.len())?;
+    let io = &pager.io;
+    let mut before: Option<ImmutableRecord> = None;
+    io.block(|| cursor.rewind())?;
+    while let Some(entry) = io.block(|| {
+        let entry = crate::return_if_io!(cursor.record());
+        Ok(IOResult::Done(entry.cloned()))
+    })? {
+        if let Some(before) = &before {
+            let order = compare_immutable_iter(before.iter()?, entry.iter()?, &keys.key_info)?;
+            if order.is_gt() {
+                return Ok(false);
+            }
+        }
+        before = Some(entry);
+        io.block(|| cursor.next())?;
+    }
+    Ok(true)
+}
 
 /// A representation of a row from `sqlite_schema`.
 ///
@@ -699,11 +734,14 @@ pub(super) fn vacuum_target_build_step(
                             if index.as_ref().is_some_and(|i| i.is_backing_btree_index()) {
                                 continue;
                             }
-                            // An application can order the keys in another way today.
-                            let is_copied = copies_trees
-                                && index.is_some_and(|i| {
-                                    i.index_method.is_none() && !has_collation_of_application(&i)
-                                });
+                            let is_copied = match index.filter(|i| i.index_method.is_none()) {
+                                Some(index) if copies_trees => {
+                                    let source = &config.source_conn;
+                                    let id = &config.source_db_id;
+                                    is_sorted(&source.get_pager_from_database_index(id)?, &index)?
+                                }
+                                _ => false,
+                            };
                             if is_copied {
                                 state.indexes_to_copy.push(entry_ordinal);
                             } else {
@@ -1124,6 +1162,7 @@ fn copy_trees_of_table(
     let (Some((from, from_indexes)), Some((to, to_indexes))) = (from, to) else {
         return Ok(false);
     };
+    let from_pager = source.get_pager_from_database_index(&config.source_db_id)?;
     // Each index that the target has already gets its entries from here.
     let mut trees = Vec::new();
     for index in &to_indexes {
@@ -1131,7 +1170,7 @@ fn copy_trees_of_table(
             .iter()
             .find(|from| from.name.as_str() == index.name.as_str());
         match same {
-            Some(from) if index.index_method.is_none() && !has_collation_of_application(from) => {
+            Some(from) if index.index_method.is_none() && is_sorted(&from_pager, from)? => {
                 trees.push((from.root_page, index.root_page));
             }
             _ => return Ok(false),
@@ -1140,7 +1179,6 @@ fn copy_trees_of_table(
     let has_rowid_alias = from.columns().iter().any(|column| column.is_rowid_alias());
     let new_rowids =
         !config.keeps_rowids && from.has_rowid && !has_rowid_alias && from_indexes.is_empty();
-    let from_pager = source.get_pager_from_database_index(&config.source_db_id)?;
     let to_pager = target.get_pager();
     let copy = |from: i64, to: i64, new_rowids: bool| {
         let (from, to) = (

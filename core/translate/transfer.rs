@@ -355,7 +355,7 @@ impl Transfer {
 }
 
 /// Whether an application orders the keys of `index`, at least those of one column.
-pub(crate) fn has_collation_of_application(index: &Index) -> bool {
+fn has_collation_of_application(index: &Index) -> bool {
     index
         .entry_columns()
         .any(|column| column.collation.is_custom())
