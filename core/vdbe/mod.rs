@@ -4699,87 +4699,95 @@ impl Program {
                         "RaiseIgnore should be caught by op_program, not reach abort"
                     );
                 }
-                _ => match state.auto_txn_cleanup {
-                    TxnCleanup::RollbackTxn => {
-                        if must_rollback_tx_if_needed {
-                            self.rollback_current_txn(connection, pager);
-                        }
+                _ => {
+                    // As in sqlite3VdbeHalt, a statement that counts its changes has
+                    // made none when it fails.
+                    if err.is_some() && self.change_cnt_on {
+                        connection.set_changes(0);
                     }
-                    TxnCleanup::RollbackSavepoint => {
-                        // An I/O error invalidates more than the failing
-                        // statement — it may have hit a spill of pages
-                        // other statements dirtied — so the statement
-                        // savepoint is not enough: roll back the whole
-                        // transaction, like SQLite on SQLITE_IOERR.
-                        let io_error = matches!(err, Some(LimboError::CompletionError(_)));
+                    match state.auto_txn_cleanup {
+                        TxnCleanup::RollbackTxn => {
+                            if must_rollback_tx_if_needed {
+                                self.rollback_current_txn(connection, pager);
+                            }
+                        }
+                        TxnCleanup::RollbackSavepoint => {
+                            // An I/O error invalidates more than the failing
+                            // statement — it may have hit a spill of pages
+                            // other statements dirtied — so the statement
+                            // savepoint is not enough: roll back the whole
+                            // transaction, like SQLite on SQLITE_IOERR.
+                            let io_error = matches!(err, Some(LimboError::CompletionError(_)));
 
-                        if can_autocommit_now || io_error {
-                            self.rollback_current_txn(connection, pager);
-                        } else if err.is_none() && !pager.is_checkpointing() {
-                            if let Err(end_stmt_err) = state.end_statement(
-                                connection,
-                                pager,
-                                EndStatement::RollbackSavepoint,
-                            ) {
-                                capture_abort_error(
-                                    &mut abort_error,
-                                    end_stmt_err,
-                                    "Failed to rollback statement savepoint during abort",
+                            if can_autocommit_now || io_error {
+                                self.rollback_current_txn(connection, pager);
+                            } else if err.is_none() && !pager.is_checkpointing() {
+                                if let Err(end_stmt_err) = state.end_statement(
+                                    connection,
+                                    pager,
+                                    EndStatement::RollbackSavepoint,
+                                ) {
+                                    capture_abort_error(
+                                        &mut abort_error,
+                                        end_stmt_err,
+                                        "Failed to rollback statement savepoint during abort",
+                                    );
+                                }
+                            }
+                        }
+                        TxnCleanup::None => {
+                            // An ordinary error, or a clean drop (err == None),
+                            // keeps the transaction. A single-row writer raises
+                            // ordinary errors before it writes its row; a
+                            // multi-row statement that the analysis in
+                            // translate/stmt_journal.rs left without a
+                            // statement savepoint keeps the rows written before
+                            // the error, like SQLite, which opens no statement
+                            // journal for statements its may-abort analysis
+                            // clears. A dropped unfinished writer was poisoned
+                            // above and the caller must ROLLBACK explicitly.
+                            let forces_rollback = err.is_some_and(|err| {
+                                error_forces_txn_rollback(err, unfinished_writer)
+                            });
+                            // A single-row writer must not have written
+                            // anything when an ordinary error is raised. A
+                            // violation means a statement shape whose
+                            // expressions run after the write is missing from
+                            // the savepoint analysis — like RETURNING or
+                            // materialized-view maintenance were — or an error
+                            // is missing from error_forces_txn_rollback: fail
+                            // loudly in debug builds, and roll the transaction
+                            // back rather than keep the row. SQLite asserts the
+                            // same invariant (sqlite3VdbeAssertAbortable).
+                            let wrote_without_savepoint = !can_autocommit_now
+                                && unfinished_writer
+                                && !self.is_multi_write
+                                && err.is_some()
+                                && !forces_rollback
+                                && {
+                                    let baseline = state.write_baseline;
+                                    let mv_store = state.mv_store(connection).cloned();
+                                    baseline.advanced(mv_store.as_deref(), connection, pager)
+                                };
+
+                            if wrote_without_savepoint {
+                                tracing::error!(
+                                    "statement wrote, then failed without a \
+                                 statement savepoint: {err:?}"
                                 );
+                                debug_assert!(
+                                    false,
+                                    "statement wrote, then failed without a \
+                                 statement savepoint: {err:?}"
+                                );
+                            }
+
+                            if can_autocommit_now || forces_rollback || wrote_without_savepoint {
+                                self.rollback_current_txn(connection, pager);
                             }
                         }
                     }
-                    TxnCleanup::None => {
-                        // An ordinary error, or a clean drop (err == None),
-                        // keeps the transaction. A single-row writer raises
-                        // ordinary errors before it writes its row; a
-                        // multi-row statement that the analysis in
-                        // translate/stmt_journal.rs left without a
-                        // statement savepoint keeps the rows written before
-                        // the error, like SQLite, which opens no statement
-                        // journal for statements its may-abort analysis
-                        // clears. A dropped unfinished writer was poisoned
-                        // above and the caller must ROLLBACK explicitly.
-                        let forces_rollback = err
-                            .is_some_and(|err| error_forces_txn_rollback(err, unfinished_writer));
-                        // A single-row writer must not have written
-                        // anything when an ordinary error is raised. A
-                        // violation means a statement shape whose
-                        // expressions run after the write is missing from
-                        // the savepoint analysis — like RETURNING or
-                        // materialized-view maintenance were — or an error
-                        // is missing from error_forces_txn_rollback: fail
-                        // loudly in debug builds, and roll the transaction
-                        // back rather than keep the row. SQLite asserts the
-                        // same invariant (sqlite3VdbeAssertAbortable).
-                        let wrote_without_savepoint = !can_autocommit_now
-                            && unfinished_writer
-                            && !self.is_multi_write
-                            && err.is_some()
-                            && !forces_rollback
-                            && {
-                                let baseline = state.write_baseline;
-                                let mv_store = state.mv_store(connection).cloned();
-                                baseline.advanced(mv_store.as_deref(), connection, pager)
-                            };
-
-                        if wrote_without_savepoint {
-                            tracing::error!(
-                                "statement wrote, then failed without a \
-                                 statement savepoint: {err:?}"
-                            );
-                            debug_assert!(
-                                false,
-                                "statement wrote, then failed without a \
-                                 statement savepoint: {err:?}"
-                            );
-                        }
-
-                        if can_autocommit_now || forces_rollback || wrote_without_savepoint {
-                            self.rollback_current_txn(connection, pager);
-                        }
-                    }
-                },
+                }
             }
             if (must_rollback_tx_if_needed || inside_explicit_transaction)
                 && !keeps_prior_changes
