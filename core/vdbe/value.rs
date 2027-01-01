@@ -1435,6 +1435,41 @@ impl Value {
         Self::exec_like_other(pattern, text, escape)
     }
 
+    /// LIKE without an escape character, if both texts are ASCII, and else None: one look at each
+    /// text says so.
+    pub fn exec_like_ascii(pattern: &str, text: &str) -> Result<Option<bool>, LimboError> {
+        check_like_pattern_length(pattern.as_bytes())?;
+        let pattern = sqlite_text_prefix(pattern).as_bytes();
+        let text = sqlite_text_prefix(text).as_bytes();
+        if !crate::types::is_ascii(pattern) || !crate::types::is_ascii(text) {
+            return Ok(None);
+        }
+        let contained = (text.len() >= SHORT_TEXT_BYTES)
+            .then(|| contains_segments::<b'%', true>(pattern, text))
+            .flatten();
+        Ok(Some(contained.unwrap_or_else(|| like_ascii(pattern, text))))
+    }
+
+    /// GLOB, if both texts are ASCII, and else None, as [Self::exec_like_ascii].
+    pub fn exec_glob_ascii(pattern: &str, text: &str) -> Result<Option<bool>, LimboError> {
+        check_like_pattern_length(pattern.as_bytes())?;
+        let pattern = sqlite_text_prefix(pattern).as_bytes();
+        let text = sqlite_text_prefix(text).as_bytes();
+        if !crate::types::is_ascii(pattern) || !crate::types::is_ascii(text) {
+            return Ok(None);
+        }
+        let contained = (text.len() >= SHORT_TEXT_BYTES)
+            .then(|| contains_segments::<b'*', false>(pattern, text))
+            .flatten();
+        Ok(Some(contained.unwrap_or_else(|| {
+            if pattern.contains(&b'[') {
+                glob_ascii_with_sets(pattern, text)
+            } else {
+                glob_ascii(pattern, text)
+            }
+        })))
+    }
+
     /// LIKE with a pattern or text that is not ASCII, or with a wildcard as
     /// the escape character. It is not inlined, so that its many values do not
     /// take the registers of the usual case in [Self::exec_like].
@@ -1545,26 +1580,13 @@ impl Value {
     }
 
     pub fn exec_glob(pattern: &str, text: &str) -> Result<bool, LimboError> {
-        check_like_pattern_length(pattern.as_bytes())?;
+        // The usual case: match the bytes directly, as LIKE does.
+        if let Some(matched) = Self::exec_glob_ascii(pattern, text)? {
+            return Ok(matched);
+        }
         let pattern = sqlite_text_prefix(pattern);
         let text = sqlite_text_prefix(text);
 
-        // ASCII pattern and text, the usual case: match the bytes directly,
-        // as LIKE does.
-        if crate::types::is_ascii(pattern.as_bytes()) && crate::types::is_ascii(text.as_bytes()) {
-            if text.len() >= SHORT_TEXT_BYTES {
-                if let Some(matched) =
-                    contains_segments::<b'*', false>(pattern.as_bytes(), text.as_bytes())
-                {
-                    return Ok(matched);
-                }
-            }
-            return Ok(if pattern.contains('[') {
-                glob_ascii_with_sets(pattern.as_bytes(), text.as_bytes())
-            } else {
-                glob_ascii(pattern.as_bytes(), text.as_bytes())
-            });
-        }
         Self::exec_glob_other(pattern, text)
     }
 

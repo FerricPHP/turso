@@ -40,6 +40,11 @@ pub(crate) fn enabled() -> bool {
     ENABLED.load(Memory::Relaxed)
 }
 
+/// Whether all of `bytes` are ASCII. It looks at many bytes of a long text in one step.
+pub fn is_ascii(bytes: &[u8]) -> bool {
+    crate::types::is_ascii(bytes)
+}
+
 /// Whether `bytes` have a character in U+F0080..=U+F0100, which only a text with
 /// something to escape, or its escaped form, has.
 #[inline]
