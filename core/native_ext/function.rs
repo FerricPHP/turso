@@ -9,6 +9,16 @@ pub trait ScalarFunction: Debug + Send + Sync {
     type Call: ScalarCall + 'static;
 
     fn create_call(&self) -> Result<Self::Call>;
+
+    /// The result of a function that never waits and keeps nothing between its steps: no call is
+    /// made for it. `None` if it isn't one.
+    fn at_once(
+        &self,
+        _context: &ScalarFuncContext<'_>,
+        _args: &[Register],
+    ) -> Option<Result<Value>> {
+        None
+    }
 }
 
 pub trait ScalarCall: Send + Sync {
@@ -123,11 +133,16 @@ pub trait Aggregate: Debug + Send + Sync {
 
 pub trait ScalarFactory: Debug + Send + Sync {
     fn create_call(&self) -> Result<Box<dyn ScalarStep>>;
+    fn at_once(&self, context: &ScalarFuncContext<'_>, args: &[Register]) -> Option<Result<Value>>;
 }
 
 impl<F: ScalarFunction> ScalarFactory for F {
     fn create_call(&self) -> Result<Box<dyn ScalarStep>> {
         Ok(Box::new(ScalarFunction::create_call(self)?))
+    }
+
+    fn at_once(&self, context: &ScalarFuncContext<'_>, args: &[Register]) -> Option<Result<Value>> {
+        ScalarFunction::at_once(self, context, args)
     }
 }
 
@@ -138,6 +153,9 @@ pub fn step_scalar(
     args: &[Register],
 ) -> IOResultOr<Value> {
     if matches!(state, ExtensionState::None) {
+        if let Some(result) = factory.at_once(context, args) {
+            return Ok(IOResult::Done(result?));
+        }
         *state = ExtensionState::ScalarCall(factory.create_call()?);
     }
     let ExtensionState::ScalarCall(call) = state else {
