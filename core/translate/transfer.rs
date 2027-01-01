@@ -12,6 +12,7 @@ use crate::schema::{BTreeTable, Column, GeneratedType, Index};
 use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::Resolver;
+use crate::translate::expr::{walk_expr, WalkControl};
 use crate::translate::trigger_exec::has_triggers_including_temp;
 use crate::util::PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
@@ -370,6 +371,7 @@ fn are_alike(to: &BTreeTable, from: &BTreeTable) -> bool {
     {
         return false;
     }
+    let is_any = |column: &Column| column.ty_str.eq_ignore_ascii_case("ANY");
     let columns = to.columns().iter().zip(from.columns()).enumerate();
     for (i, (a, b)) in columns {
         let of_one_kind = match (a.generated_type(), b.generated_type()) {
@@ -387,6 +389,8 @@ fn are_alike(to: &BTreeTable, from: &BTreeTable) -> bool {
             || a.affinity() != b.affinity()
             || a.collation() != b.collation()
             || (a.notnull() && !b.notnull())
+            // (ANY has the affinity of BLOB, and values of all types.)
+            || (to.is_strict && is_any(b) && !is_any(a))
         {
             return false;
         }
@@ -413,7 +417,17 @@ fn are_alike(to: &BTreeTable, from: &BTreeTable) -> bool {
             .map(|check| check.bound_expr().clone())
             .collect::<Vec<_>>()
     };
-    to.check_constraints.is_empty() || checks(to) == checks(from)
+    // The rows can get other rowids, and a CHECK can name those.
+    let names_rowid = |check: &crate::ast::Expr| {
+        let mut names = false;
+        let _ = walk_expr(check, &mut |expr| {
+            names |= matches!(expr, crate::ast::Expr::RowId { .. });
+            Ok(WalkControl::Continue)
+        });
+        names
+    };
+    let of_target = checks(to);
+    of_target.is_empty() || (of_target == checks(from) && !of_target.iter().any(names_rowid))
 }
 
 /// Whether the entries of `from` are entries of `to` as they are (xferCompatibleIndex()).
