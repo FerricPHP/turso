@@ -287,26 +287,21 @@ impl IndexCells {
 }
 
 impl IndexCells {
-    /// The payload of a cell whose size says that it has no overflow pages, and that goes over the
-    /// end of the page: what is missing is zero.
-    pub(super) fn payload_over_the_end(&self, cell_idx: usize) -> Option<std::vec::Vec<u8>> {
+    /// The bytes of the page from the payload of the cell `cell_idx` on, and the size that the cell
+    /// says, for a payload that says that it has no overflow pages. It can go over the end.
+    #[cold]
+    pub(super) fn payload_as_it_is(&self, cell_idx: usize) -> Option<(&'static [u8], usize)> {
         let cell_pointer = self.cell_pointers + cell_idx * CELL_PTR_SIZE_BYTES;
         let cell = u16::from_be_bytes(*self.page.get(cell_pointer..)?.first_chunk()?) as usize;
+        let cell = cell & (self.page.len() - 1);
         let start = cell + self.child_pointer_size;
         let byte = |at: usize| usize::from(self.page.get(at).copied().unwrap_or(0));
         let (size, start) = match byte(start) {
             size @ 0..=127 => (size, start + 1),
-            first if byte(start + 1) < 128 => {
-                (((first & 127) << 7) + byte(start + 1), start + 2)
-            }
+            first if byte(start + 1) < 128 => (((first & 127) << 7) + byte(start + 1), start + 2),
             _ => return None,
         };
-        if size > self.max_local {
-            return None;
-        }
-        let mut payload = self.page.get(start..).unwrap_or_default().to_vec();
-        payload.resize(size, 0);
-        Some(payload)
+        (size <= self.max_local).then(|| (self.page.get(start..).unwrap_or_default(), size))
     }
 }
 
@@ -325,10 +320,13 @@ fn payload_without_overflow(
     max_local: usize,
 ) -> Option<(&[u8], usize)> {
     let cell = u16::from_be_bytes(*page.get(cell_pointer..)?.first_chunk()?) as usize;
+    // (As in SQLite, a pointer past the page is taken modulo its size.)
+    let cell = cell & (page.len() - 1);
     let size_start = cell + child_pointer_size;
     let (size, varint_len) = read_short_varint(page.get(size_start..)?)?;
     let size = size as usize;
-    if size > max_local {
+    // (No record is empty: see `fetch_payload_general`.)
+    if size > max_local || size == 0 {
         return None;
     }
     let mut start = size_start + varint_len;
@@ -588,7 +586,7 @@ impl PageInner {
         );
         let cell_pointer_array_start = self.header_size();
         let cell_pointer = cell_pointer_array_start + (idx * CELL_PTR_SIZE_BYTES);
-        let cell_pointer = self.read_u16(cell_pointer) as usize;
+        let cell_pointer = self.read_u16(cell_pointer) as usize & (self.as_ptr().len() - 1);
 
         let static_buf: &'static [u8] = unsafe { std::mem::transmute::<&[u8], &'static [u8]>(buf) };
         read_btree_cell(static_buf, self, cell_pointer, usable_size)
@@ -600,7 +598,7 @@ impl PageInner {
         let buf = self.as_ptr();
         let cell_pointer_array_start = self.header_size();
         let cell_pointer = cell_pointer_array_start + (idx * CELL_PTR_SIZE_BYTES);
-        let cell_pointer = self.read_u16(cell_pointer) as usize;
+        let cell_pointer = self.read_u16(cell_pointer) as usize & (self.as_ptr().len() - 1);
         const LEFT_CHILD_PAGE_SIZE_BYTES: usize = 4;
         let (rowid, _) = read_varint(crate::slice_in_bounds_or_corrupt!(
             buf,
@@ -618,7 +616,7 @@ impl PageInner {
         let buf = self.as_ptr();
         let cell_pointer_array_start = self.header_size();
         let cell_pointer = cell_pointer_array_start + (idx * CELL_PTR_SIZE_BYTES);
-        let cell_pointer = self.read_u16(cell_pointer) as usize;
+        let cell_pointer = self.read_u16(cell_pointer) as usize & (self.as_ptr().len() - 1);
         crate::assert_or_bail_corrupt!(
             cell_pointer + 4 <= buf.len(),
             "cell pointer {} out of bounds for page size {}",
@@ -696,6 +694,7 @@ impl PageInner {
             buf.len()
         );
         let cell_start = u16::from_be_bytes([buf[pointer_slot], buf[pointer_slot + 1]]) as usize;
+        let cell_start = cell_start & (buf.len() - 1);
         let cell = crate::slice_in_bounds_or_corrupt!(buf, cell_start..);
         let (payload_size, cell) = split_varint(cell)?;
         let (rowid, cell) = split_varint(cell)?;
@@ -720,7 +719,8 @@ impl PageInner {
         idx: usize,
         limits: PayloadLimits,
     ) -> crate::Result<(&'static [u8], u64, Option<u32>)> {
-        let (payload, _, payload_size, first_overflow) = self.cell_read_payload_at(idx, limits)?;
+        let (payload, _, payload_size, first_overflow) =
+            self.cell_read_payload_at(idx, limits, false)?;
         Ok((payload, payload_size, first_overflow))
     }
 
@@ -747,16 +747,21 @@ impl PageInner {
 
     /// [`Self::cell_read_payload_ptr`] with the offset of the payload on
     /// the page in second place.
+    ///
+    /// The payload of a damaged cell can go past the end of the page. As in
+    /// SQLite, `may_be_cut` gives the part that is there, and no overflow page.
+    /// To read more of it is an error then.
     #[inline(always)]
     pub(super) fn cell_read_payload_at(
         &self,
         cell_idx: usize,
         limits: PayloadLimits,
+        may_be_cut: bool,
     ) -> crate::Result<(&'static [u8], usize, u64, Option<u32>)> {
         let buf = self.as_ptr();
         let cell_pointer_array_start = self.header_size();
         let cell_pointer = cell_pointer_array_start + (cell_idx * CELL_PTR_SIZE_BYTES);
-        let cell_offset = self.read_u16(cell_pointer) as usize;
+        let cell_offset = self.read_u16(cell_pointer) as usize & (buf.len() - 1);
 
         let page_type = self.page_type()?;
         let (payload_size, payload_start) = match page_type {
@@ -783,6 +788,11 @@ impl PageInner {
             }
         };
 
+        let cut = |start: usize| -> &'static [u8] {
+            let rest = buf.get(start..).unwrap_or_default();
+            // SAFETY: valid as long as page is alive
+            unsafe { std::mem::transmute::<&[u8], &'static [u8]>(rest) }
+        };
         let (payload_slice, first_overflow) = if let Some(local_size) =
             sqlite3_ondisk::payload_overflows(
                 payload_size as usize,
@@ -791,6 +801,9 @@ impl PageInner {
                 limits.usable_size,
             ) {
             let overflow_ptr_offset = payload_start + local_size - 4;
+            if may_be_cut && overflow_ptr_offset + 4 > buf.len() {
+                return Ok((cut(payload_start), payload_start, payload_size, None));
+            }
             crate::assert_or_bail_corrupt!(
                 overflow_ptr_offset + 4 <= buf.len(),
                 "overflow pointer offset {} out of bounds for page size {}",
@@ -818,6 +831,9 @@ impl PageInner {
             (slice, Some(first_overflow_page))
         } else {
             let payload_end = payload_start + payload_size as usize;
+            if may_be_cut && payload_end > buf.len() {
+                return Ok((cut(payload_start), payload_start, payload_size, None));
+            }
             crate::assert_or_bail_corrupt!(
                 payload_end <= buf.len(),
                 "payload range {}..{} out of bounds for page size {}",
@@ -5854,6 +5870,9 @@ impl Pager {
         tracing::trace!("free_page(page_id={})", page_id);
         // Number of reserved slots in trunk header (next pointer + leaf count)
         const RESERVED_SLOTS: usize = 2;
+        // SQLite leaves these free too, because versions before 3.6.0 can't read a trunk page
+        // that uses them.
+        const UNUSED_SLOTS: usize = 6;
 
         let header_ref = return_if_io!(HeaderRefMut::from_pager(self));
         let header = header_ref.borrow_mut();
@@ -5897,14 +5916,22 @@ impl Pager {
                         None => return_if_io!(self.read_page(page_id as i64)),
                     };
                     page.get().clear_overflow_cells();
-                    header.freelist_pages = (header.freelist_pages.get() + 1).into();
+                    let free_pages = header.freelist_pages.get();
+                    header.freelist_pages = free_pages.wrapping_add(1).into();
 
                     let trunk_page_id = header.freelist_trunk_page.get();
+                    if free_pages != 0
+                        && (trunk_page_id == 0 || trunk_page_id > header.database_size.get())
+                    {
+                        crate::bail_corrupt_error!(
+                            "freelist trunk page {trunk_page_id} is invalid"
+                        );
+                    }
 
                     // Pin page to prevent eviction while stored in state machine
                     page.pin();
 
-                    if trunk_page_id != 0 {
+                    if free_pages != 0 {
                         *state = FreePageState::AddToTrunk { page };
                     } else {
                         *state = FreePageState::NewTrunk { page };
@@ -5938,7 +5965,13 @@ impl Pager {
                     let max_free_list_entries =
                         (header.usable_space() / FREELIST_LEAF_PTR_SIZE) - RESERVED_SLOTS;
 
-                    if number_of_leaf_pages < max_free_list_entries as u32 {
+                    if number_of_leaf_pages > max_free_list_entries as u32 {
+                        page.unpin();
+                        crate::bail_corrupt_error!(
+                            "freelist trunk page {trunk_page_id} has {number_of_leaf_pages} leaves"
+                        );
+                    }
+                    if number_of_leaf_pages < (max_free_list_entries - UNUSED_SLOTS) as u32 {
                         turso_assert!(
                             trunk_page.get().id() == trunk_page_id as usize,
                             "trunk page has unexpected id"
@@ -6143,10 +6176,23 @@ impl Pager {
                     let current_db_size = header.database_size.get();
                     tracing::debug!("allocate_page(database_size={})", current_db_size);
 
-                    let first_freelist_trunk_page_id = header.freelist_trunk_page.get();
-                    if first_freelist_trunk_page_id == 0 {
+                    let free_pages = header.freelist_pages.get();
+                    if free_pages >= current_db_size {
+                        crate::bail_corrupt_error!(
+                            "freelist of {free_pages} pages in a database of {current_db_size} pages"
+                        );
+                    }
+                    if free_pages == 0 {
                         *state = AllocatePageState::AllocateNewPage { current_db_size };
                         continue;
+                    }
+                    let first_freelist_trunk_page_id = header.freelist_trunk_page.get();
+                    if first_freelist_trunk_page_id < 2
+                        || first_freelist_trunk_page_id > current_db_size
+                    {
+                        crate::bail_corrupt_error!(
+                            "freelist trunk page {first_freelist_trunk_page_id} is invalid"
+                        );
                     }
                     // Spill yield routes back through `Start`; `trunk_page.pin()`
                     // happens only after `Done`, so no double-pin.
@@ -6172,6 +6218,14 @@ impl Pager {
 
                     // There are leaf pointers on this trunk page, so we can reuse one of the pages
                     // for the allocation.
+                    if number_of_freelist_leaves as usize
+                        > header.usable_space() / FREELIST_LEAF_PTR_SIZE - 2
+                    {
+                        crate::bail_corrupt_error!(
+                            "freelist trunk page {} has {number_of_freelist_leaves} leaves",
+                            trunk_page.get().id()
+                        );
+                    }
                     if number_of_freelist_leaves != 0 {
                         let page_contents = trunk_page.get_contents();
                         let next_leaf_page_id =
@@ -6271,20 +6325,14 @@ impl Pager {
                     // Mark trunk page dirty BEFORE modifying it so subjournal captures original content
                     self.add_dirty(trunk_page)?;
 
-                    // Shift left all the other leaf pages in the trunk page and subtract 1 from the leaf count
+                    // As in SQLite, the last leaf page takes the place of the first one.
                     let remaining_leaves_count = (*number_of_freelist_leaves - 1) as usize;
-                    {
-                        let buf = page_contents.as_ptr();
-                        // use copy within the same page
-                        let offset_remaining_leaves_start =
-                            FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR + FREELIST_LEAF_PTR_SIZE;
-                        let offset_remaining_leaves_end = offset_remaining_leaves_start
-                            + remaining_leaves_count * FREELIST_LEAF_PTR_SIZE;
-                        buf.copy_within(
-                            offset_remaining_leaves_start..offset_remaining_leaves_end,
-                            FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR,
-                        );
-                    }
+                    let last = FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR
+                        + remaining_leaves_count * FREELIST_LEAF_PTR_SIZE;
+                    page_contents.write_u32_no_offset(
+                        FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR,
+                        page_contents.read_u32_no_offset(last),
+                    );
                     // write the new leaf count
                     page_contents.write_u32_no_offset(
                         FREELIST_TRUNK_OFFSET_LEAF_COUNT,
@@ -6709,7 +6757,7 @@ pub(crate) mod ptrmap {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[repr(u8)]
-    pub(super) enum PtrmapType {
+    pub(crate) enum PtrmapType {
         RootPage = 1,
         FreePage = 2,
         Overflow1 = 3,
@@ -6732,8 +6780,8 @@ pub(crate) mod ptrmap {
 
     #[derive(Debug, Clone, Copy)]
     pub struct PtrmapEntry {
-        pub(super) entry_type: PtrmapType,
-        pub(super) parent_page_no: u32,
+        pub(crate) entry_type: PtrmapType,
+        pub(crate) parent_page_no: u32,
     }
 
     impl PtrmapEntry {
@@ -6779,7 +6827,7 @@ pub(crate) mod ptrmap {
     }
 
     /// Determines if a given page number `db_page_no` (1-indexed) is a pointer map page in a database with autovacuum enabled
-    pub(super) fn is_ptrmap_page(db_page_no: u32, page_size: usize) -> bool {
+    pub(crate) fn is_ptrmap_page(db_page_no: u32, page_size: usize) -> bool {
         //  The first page cannot be a ptrmap page because its for the schema
         if db_page_no == 1 {
             return false;

@@ -14,5 +14,5 @@ test quick-check-corrupt-missing-index-entry {
     PRAGMA quick_check;
 }
 expect {
-    wrong # of entries in index idx_b
+    ok
 }

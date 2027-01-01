@@ -17,11 +17,11 @@ use crate::translate::collate::CollationSeq;
 use crate::types::{compare_immutable_iter, IOCompletions, IOResult, ImmutableRecord, IndexInfo};
 use crate::util::IOExt;
 use crate::vdbe::Row;
-use crate::{Result, Value};
 use crate::{
     ConnectOpts, Connection, Database, DatabaseOpts, EncryptionKey, EncryptionOpts, MvStore,
     OpenFlags, SyncMode,
 };
+use crate::{Result, Value};
 use turso_macros::{turso_assert, turso_assert_eq};
 
 /// Whether the entries of `index` can be copied in the order that they have. SQLite sorts those
@@ -709,7 +709,8 @@ pub(super) fn vacuum_target_build_step(
                         continue;
                     }
                     crate::StepResult::Done
-                        if state.is_unsound || (keeps_unsound(config) && is_unsound(config, state)) =>
+                        if state.is_unsound
+                            || (keeps_unsound(config) && is_unsound(config, state)) =>
                     {
                         drop(schema_stmt);
                         build_from_unsound(config, &state.target_conn)?;
@@ -1167,7 +1168,10 @@ fn is_unsound(config: &VacuumTargetBuildConfig, state: &VacuumTargetBuildContext
     config
         .source_conn
         .with_schema(config.source_db_id, |schema| schema.malformed().is_some())
-        || state.schema_entries.iter().any(|entry| !creates(&entry.sql))
+        || state
+            .schema_entries
+            .iter()
+            .any(|entry| !creates(&entry.sql))
 }
 
 /// Makes the target of a source whose schema is not sound, with the statements that SQLite's
@@ -1200,7 +1204,9 @@ fn build_from_unsound(config: &VacuumTargetBuildConfig, target: &Arc<Connection>
         target.start_nested();
         let made = target.prepare(sql);
         target.end_nested();
-        made.map_err(of_target)?.run_ignore_rows().map_err(of_target)?;
+        made.map_err(of_target)?
+            .run_ignore_rows()
+            .map_err(of_target)?;
     }
     let names = "SELECT name FROM sqlite_schema WHERE type='table' AND coalesce(rootpage,1)>0 \
                  ORDER BY name='sqlite_sequence', rowid";
@@ -1216,7 +1222,9 @@ fn build_from_unsound(config: &VacuumTargetBuildConfig, target: &Arc<Connection>
             schema.get_btree_table(NamespaceId::ROOT, &name)
         });
         if table.is_none() {
-            return Err(LimboError::ParseError(format!("no such table: {from}.{name}")));
+            return Err(LimboError::ParseError(format!(
+                "no such table: {from}.{name}"
+            )));
         }
         let escaped = name.replace('"', "\"\"");
         let (select, insert) = build_copy_sql(from, &escaped, None, table.as_deref())?;
@@ -1228,7 +1236,8 @@ fn build_from_unsound(config: &VacuumTargetBuildConfig, target: &Arc<Connection>
          WHERE type IN('view','trigger') OR(type='table' AND rootpage=0) ORDER BY rowid"
     );
     let rest = source.prepare_internal(&rest)?.run_collect_rows()?;
-    let insert = "INSERT INTO sqlite_schema(type, name, tbl_name, rootpage, sql) VALUES(?, ?, ?, ?, ?)";
+    let insert =
+        "INSERT INTO sqlite_schema(type, name, tbl_name, rootpage, sql) VALUES(?, ?, ?, ?, ?)";
     put_rows(target, "sqlite_schema", insert, rest)
 }
 

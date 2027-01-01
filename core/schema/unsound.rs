@@ -13,7 +13,7 @@ use crate::dialect::{Dialect, StoredSchemaRow};
 use crate::namespace::NamespaceId;
 use crate::types::ValueRef;
 use crate::util::PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX;
-use crate::{LimboError, Result, SymbolTable};
+use crate::{CompletionError, LimboError, Result, SymbolTable};
 use std::sync::Arc;
 
 /// The root page of a b-tree whose row names none: no file has it.
@@ -78,6 +78,14 @@ type Fault = String;
 /// (`sqlite3CheckObjectName()`) It has no words in the message.
 const OTHER_OBJECT: &str = "another object";
 
+/// Whether `error` is about a page or a record of the file.
+pub(super) fn is_of_damaged_page(error: &LimboError) -> bool {
+    matches!(
+        error,
+        LimboError::Corrupt(_) | LimboError::CompletionError(CompletionError::ShortRead { .. })
+    )
+}
+
 impl Schema {
     /// SQLite's message on the first row of the stored schema that is not sound.
     pub fn malformed(&self) -> Option<&str> {
@@ -98,6 +106,14 @@ impl Schema {
         let name = name.unwrap_or("?");
         let end = if fault.is_empty() { "" } else { " - " };
         self.malformed = Some(format!("malformed database schema ({name}){end}{fault}").into());
+    }
+
+    /// Notes that the rows can't be read to their end, unless one before it was not sound.
+    pub(super) fn note_unreadable(&mut self) {
+        self.is_damaged = true;
+        if self.malformed.is_none() {
+            self.malformed = Some("database disk image is malformed".into());
+        }
     }
 
     /// Adds the object of `row`, or notes why it can't be. `last_page` is the

@@ -4635,7 +4635,9 @@ impl Program {
                         ErrorAction::Fail => state.n_change.load(Ordering::SeqCst),
                         ErrorAction::Abort | ErrorAction::Rollback => 0,
                     };
-                    connection.set_changes(last_change);
+                    if self.change_cnt_on {
+                        connection.set_changes(last_change);
+                    }
 
                     // The rows FAIL keeps also count in total_changes(). An
                     // autocommit statement added them when it committed;
@@ -5022,6 +5024,10 @@ trait ValueIteratorExt {
         dests: &mut [Register],
         nan_policy: NanPolicy,
     ) -> Result<usize>;
+
+    /// As SQLite's OP_Column: if the header was read to its end, the values have to end with the
+    /// record.
+    fn check_end(&self) -> Result<()>;
 }
 
 impl<'a> ValueIteratorExt for crate::types::ValueIterator<'a> {
@@ -5081,6 +5087,17 @@ impl<'a> ValueIteratorExt for crate::types::ValueIterator<'a> {
         self.set_header_section(header);
         self.set_data_section(data);
         Ok(decoded)
+    }
+
+    #[inline(always)]
+    fn check_end(&self) -> Result<()> {
+        if self.header_section_ref().is_empty() && !self.data_section_ref().is_empty() {
+            mark_unlikely();
+            return Err(LimboError::Corrupt(
+                "record body offsets end before the payload".into(),
+            ));
+        }
+        Ok(())
     }
 }
 

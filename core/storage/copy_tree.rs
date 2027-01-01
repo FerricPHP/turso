@@ -133,6 +133,11 @@ pub(crate) fn copy_tree(from: &Tree<'_>, to: &Tree<'_>, new_rowids: bool) -> Res
     let root = u32::try_from(from.root).or_else(|_| damaged(0))?;
     let page = read_page(from.pager, root)?;
     let is_table = page.get_contents().page_type()?.is_table();
+    let new_root = read_page(to.pager, u32::try_from(to.root).or_else(|_| damaged(0))?)?;
+    if new_root.get_contents().page_type()?.is_table() != is_table {
+        // moveToRoot()
+        return damaged(root);
+    }
     let mut copy = Copy {
         from: from.pager,
         read: Limits::new(from.pager, is_table),
@@ -188,7 +193,8 @@ impl Copy<'_> {
         let is_leaf = contents.is_leaf();
         for i in 0..cells {
             let pointer = [buf[pointers + 2 * i], buf[pointers + 2 * i + 1]];
-            let at = usize::from(u16::from_be_bytes(pointer));
+            // findCell(): `maskPage`
+            let at = usize::from(u16::from_be_bytes(pointer)) & (buf.len() - 1);
             if is_leaf {
                 let entry = Entry::read(buf, id, at, self.is_table, &self.read)?;
                 self.entry(&entry)?;
@@ -319,8 +325,14 @@ impl PayloadReader<'_> {
             if size == 0 {
                 return Ok(());
             }
-            if self.next < 2 || self.next > self.pages {
+            if self.next == 0 {
                 return damaged(self.next);
+            }
+            if self.next > self.pages {
+                // (SQLite's pager gives zeros for a page that the file doesn't have.)
+                self.next = 0;
+                self.rest.resize(self.room, 0);
+                continue;
             }
             let page = read_page(self.pager, self.next)?;
             let buf = page.get_contents().as_ptr();

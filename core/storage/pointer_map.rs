@@ -123,14 +123,27 @@ impl Pager {
         let at = Entry::SIZE * (page - map_page - 1) as usize;
         let map = self.read(map_page)?;
         let bytes = entry.to_bytes();
-        if map.get_contents().as_ptr()[at..at + Entry::SIZE] != bytes {
+        let old = &map.get_contents().as_ptr()[at..at + Entry::SIZE];
+        if old.iter().any(|b| *b != 0) && Entry::from_bytes(old).is_none() {
+            // A damaged header can say that there is a map where another page is. It stays.
+            return Ok(());
+        }
+        if *old != bytes {
             self.add_dirty(&map)?;
             map.get_contents().as_ptr()[at..at + Entry::SIZE].copy_from_slice(&bytes);
         }
         Ok(())
     }
 
-    fn free_pages(&self) -> Result<Trunks> {
+    /// The pages of the freelist.
+    fn all_free_pages(&self) -> Result<Trunks> {
+        let mut found = Trunks::new();
+        self.free_pages(&mut found)?;
+        Ok(found)
+    }
+
+    /// The pages of the freelist. Of a damaged one, `found` gets those before the damage.
+    fn free_pages(&self, found: &mut Trunks) -> Result<()> {
         let (mut trunk, count) = self.io.block(|| {
             self.with_header(|header| {
                 (
@@ -140,10 +153,12 @@ impl Pager {
             })
         })?;
         let pages = self.page_count()?;
-        let (mut trunks, mut seen) = (Trunks::new(), 0);
-        while trunk != 0 {
+        let mut seen = 0;
+        // (As in SQLite, the header says how many there are. What the list has after them, or
+        // where it is when there are none, is not looked at.)
+        while trunk != 0 && seen < count {
             seen += 1;
-            if trunk > pages || seen > count {
+            if trunk > pages {
                 return damaged(format_args!("{trunk} is no trunk of the freelist"));
             }
             let page = self.read(trunk)?;
@@ -156,10 +171,15 @@ impl Pager {
                 .map(|i| contents.read_u32_no_offset(8 + 4 * i))
                 .collect();
             seen += leaves.len() as u32;
-            trunks.push((trunk, leaves));
+            found.push((trunk, leaves));
             trunk = contents.read_u32_no_offset(0);
         }
-        Ok(trunks)
+        if seen < count {
+            return damaged(format_args!(
+                "the freelist has {seen} pages, not {count}: 0"
+            ));
+        }
+        Ok(())
     }
 
     /// Whether `page`, which isn't free, is one of a b-tree. Of an overflow page the first four
@@ -184,7 +204,12 @@ impl Pager {
         // They stay until the commit: a savepoint can take the entries back.
         let written = self.written_pages.lock().clone();
         let count = self.page_count()?;
-        let trunks = self.free_pages()?;
+        let mut trunks = Trunks::new();
+        // (SQLite finds a damage of the list when it takes a page from it.)
+        match self.free_pages(&mut trunks) {
+            Ok(()) | Err(LimboError::Corrupt(_)) => {}
+            Err(error) => return Err(error),
+        }
         let mut free = RoaringBitmap::new();
         for (trunk, leaves) in &trunks {
             free.insert(*trunk);
@@ -382,7 +407,7 @@ impl Pager {
             root += 1;
         }
         if root <= self.page_count()? {
-            let trunks = self.free_pages()?;
+            let trunks = self.all_free_pages()?;
             let is_free = trunks
                 .iter()
                 .any(|(trunk, leaves)| *trunk == root || leaves.contains(&root));
@@ -418,7 +443,7 @@ impl Pager {
         let last = self.largest_root()?;
         let moves = last != root;
         if moves {
-            self.take_free_page(&self.free_pages()?, root)?;
+            self.take_free_page(&self.all_free_pages()?, root)?;
             if self.map_entry(last)? != Entry::Root {
                 return damaged(format_args!("{last} is no root page"));
             }
@@ -482,14 +507,22 @@ impl Pager {
     fn shorten(&self, most: u32) -> Result<()> {
         self.update_pointer_map()?;
         let mut free: BTreeSet<u32> = BTreeSet::new();
-        for (trunk, leaves) in self.free_pages()? {
+        let size = self.page_count()?;
+        let count = self
+            .io
+            .block(|| self.with_header(|header| header.freelist_pages.get()))?;
+        if count >= size || self.is_reserved_page(size) {
+            return damaged(format_args!(
+                "{size} can't be the last one, with {count} free"
+            ));
+        }
+        if count == 0 || most == 0 {
+            return Ok(());
+        }
+        for (trunk, leaves) in self.all_free_pages()? {
             free.insert(trunk);
             free.extend(leaves);
         }
-        if free.is_empty() || most == 0 {
-            return Ok(());
-        }
-        let size = self.page_count()?;
         let end = self.size_without_free_pages(size, free.len() as u32);
         self.save_cursors()?;
         let mut last = size;

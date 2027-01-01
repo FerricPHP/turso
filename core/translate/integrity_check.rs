@@ -412,15 +412,14 @@ fn translate_integrity_check_for_schema(
             .columns()
             .iter()
             .enumerate()
-            .rfind(|(_, column)| !column.is_virtual_generated() && !column.is_rowid_alias());
-        if let Some((last, _)) = last {
+            .filter(|(_, column)| !column.is_virtual_generated() && !column.is_rowid_alias())
+            .map(|(at, _)| btree_table.logical_to_physical_column(at))
+            .max();
+        if let Some(last) = last {
             let next = program.allocate_label();
             program.emit_insn(Insn::IsType {
                 reg: registers.scratch,
-                column: Some((
-                    table_cursor_id,
-                    btree_table.logical_to_physical_column(last),
-                )),
+                column: Some((table_cursor_id, last)),
                 target_pc: next,
                 types: 0,
             });
@@ -434,7 +433,7 @@ fn translate_integrity_check_for_schema(
                 btree_table,
                 table_cursor_id,
                 key_registers,
-            )?;
+            );
         }
 
         // As SQLite, all columns that are NOT NULL or whose type says what their values are.
@@ -462,16 +461,6 @@ fn translate_integrity_check_for_schema(
             // skips the type check: a stored NaN reads as NULL but has the
             // REAL serial type, so the type check would report it again.
             let column_checked = program.allocate_label();
-            if col.notnull() {
-                emit_notnull_check(
-                    program,
-                    registers,
-                    btree_table,
-                    col_name,
-                    col_reg,
-                    Some(column_checked),
-                );
-            }
             // A stored column is checked by its serial type, as SQLite
             // does: a NaN REAL reads into the register as NULL.
             let stored_column = (!col.is_virtual_generated()).then(|| {
@@ -480,8 +469,20 @@ fn translate_integrity_check_for_schema(
                     btree_table.logical_to_physical_column(*idx),
                 )
             });
+            if col.notnull() {
+                emit_notnull_check(
+                    program,
+                    registers,
+                    btree_table,
+                    col_name,
+                    col_reg,
+                    stored_column.map(|(cursor_id, at)| (cursor_id, at, *idx)),
+                    Some(column_checked),
+                );
+            }
             if !btree_table.is_strict {
-                emit_loose_type_check(program, registers, btree_table, col, col_reg, stored_column);
+                let stored = stored_column.map(|(cursor_id, at)| (cursor_id, at, *idx));
+                emit_loose_type_check(program, registers, btree_table, col, col_reg, stored);
             } else {
                 emit_strict_type_check(
                     program,
@@ -526,7 +527,8 @@ fn translate_integrity_check_for_schema(
             program.preassign_label_to_next_insn(checks_ok);
         }
 
-        for bound_index in &bound_indexes {
+        // (`quick_check` ends here for a row.)
+        for bound_index in bound_indexes.iter().filter(|_| !quick) {
             let skip_current_index = program.allocate_label();
 
             if let Some(where_expr) = bound_index.where_expr.as_ref() {
@@ -923,66 +925,46 @@ impl Registers {
     }
 }
 
-/// Makes registers for the PRIMARY KEY of the current row of a WITHOUT ROWID
-/// table and, after them, for the one of the row before it, which is NULL.
+/// Makes registers for the PRIMARY KEY of the row before the current one of a WITHOUT ROWID
+/// table, which is NULL.
 fn emit_no_previous_key(program: &mut ProgramBuilder, table: &BTreeTable) -> usize {
     let count = table.stored_key_columns().count();
-    let key = program.alloc_registers(2 * count);
-    program.emit_null(key + count, Some(key + 2 * count - 1));
-    key
+    let previous = program.alloc_registers(count);
+    program.emit_null(previous, Some(previous + count - 1));
+    previous
 }
 
 /// Reports a row of a WITHOUT ROWID table whose PRIMARY KEY isn't greater than
-/// the one of the row before it. `key` is what [emit_no_previous_key] made.
+/// the one of the row before it. `previous` is what [emit_no_previous_key] made.
 fn emit_key_order_check(
     program: &mut ProgramBuilder,
     registers: &Registers,
     table: &BTreeTable,
     table_cursor_id: CursorID,
-    key: usize,
-) -> Result<()> {
-    let mut key_info = Vec::new();
-    for (i, column) in table.stored_key_columns().enumerate() {
-        emit_stored_column(program, table_cursor_id, column.position, key + i);
-        key_info.push(KeyInfo {
-            sort_order: column.order,
-            collation: column.collation,
-            nulls_order: None,
-        });
-    }
-    let count = key_info.len();
-    let previous = key + count;
+    previous: usize,
+) {
     let in_order = program.allocate_label();
-    let out_of_order = program.allocate_label();
+    // (It reads the whole record, and so finds that it is damaged.)
+    program.emit_insn(Insn::IdxGT {
+        cursor_id: table_cursor_id,
+        start_reg: previous,
+        num_regs: table.stored_key_columns().count(),
+        target_pc: in_order,
+    });
     // No column of the key is NULL.
     program.emit_insn(Insn::IsNull {
         reg: previous,
         target_pc: in_order,
     });
-    program.emit_insn(Insn::Compare {
-        start_reg_a: key,
-        start_reg_b: previous,
-        count,
-        key_info,
-    });
-    program.emit_insn(Insn::Jump {
-        target_pc_lt: out_of_order,
-        target_pc_eq: out_of_order,
-        target_pc_gt: in_order,
-    });
-    program.preassign_label_to_next_insn(out_of_order);
     program.emit_string8(
         format!("row not in PRIMARY KEY order for {}", table.name.as_str()),
         registers.message,
     );
     emit_integrity_result_row(program, registers);
     program.preassign_label_to_next_insn(in_order);
-    program.emit_insn(Insn::Copy {
-        src_reg: key,
-        dst_reg: previous,
-        extra_amount: count - 1,
-    });
-    Ok(())
+    for (i, column) in table.stored_key_columns().enumerate() {
+        emit_stored_column(program, table_cursor_id, column.position, previous + i);
+    }
 }
 
 fn emit_strict_type_check(
@@ -1028,8 +1010,9 @@ fn emit_loose_type_check(
     btree_table: &Arc<BTreeTable>,
     column: &Column,
     col_reg: usize,
-    stored_column: Option<(CursorID, usize)>,
+    stored: Option<(CursorID, usize, usize)>,
 ) {
+    let stored_column = stored.map(|(cursor_id, at, _)| (cursor_id, at));
     let bits = |types: [ValueType; 3]| types.into_iter().fold(0, |all, t| all | t.type_bit());
     let no_numbers = bits([ValueType::Null, ValueType::Text, ValueType::Blob]);
     let no_text =
@@ -1053,6 +1036,9 @@ fn emit_loose_type_check(
                 target_pc: type_ok,
                 types: no_text,
             });
+            if let Some((cursor_id, _, column_index)) = stored {
+                emit_stored_column(program, cursor_id, column_index, col_reg);
+            }
             program.emit_insn(Insn::Affinity {
                 start_reg: col_reg,
                 count: std::num::NonZeroUsize::MIN,
@@ -1087,9 +1073,21 @@ fn emit_notnull_check(
     btree_table: &Arc<BTreeTable>,
     col_name: &str,
     col_reg: usize,
+    stored_column: Option<(CursorID, usize, usize)>,
     after_type_check: Option<BranchOffset>,
 ) {
     let not_null_ok = program.allocate_label();
+    if let Some((cursor_id, at, column_index)) = stored_column {
+        // (A REAL can be a NaN, which is a NULL, so that one is read.)
+        let others = [ValueType::Integer, ValueType::Text, ValueType::Blob];
+        program.emit_insn(Insn::IsType {
+            reg: col_reg,
+            column: Some((cursor_id, at)),
+            target_pc: not_null_ok,
+            types: others.into_iter().fold(0, |all, t| all | t.type_bit()),
+        });
+        emit_stored_column(program, cursor_id, column_index, col_reg);
+    }
     program.emit_insn(Insn::NotNull {
         reg: col_reg,
         target_pc: not_null_ok,
@@ -1130,8 +1128,15 @@ fn emit_checked_column(
             col_value_reg,
             resolver,
         )?;
-    } else {
+    } else if column.default_of_older_rows().is_some() {
         emit_stored_column(program, table_cursor_id, column_index, col_value_reg);
+    } else {
+        // (The checks look at the header of the record first. The value itself can be in a page
+        // that is damaged.)
+        program.emit_insn(Insn::Null {
+            dest: col_value_reg,
+            dest_end: None,
+        });
     }
     Ok(col_value_reg)
 }

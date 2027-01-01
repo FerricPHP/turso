@@ -1365,9 +1365,9 @@ impl<'a> HeaderColumns<'a> {
     /// `header` must be exactly the header bytes (so a varint can never stray into
     /// the body) and `hpos0` the offset of the first serial type, i.e. the width of
     /// the header-size varint.
-    #[spec(requires: read_varint(header)
+    #[spec(requires: header.is_empty() || read_varint(header)
         .is_ok_and(|(size, width)| size == header.len() as u64 && width == hpos0))]
-    fn new(header: &'a [u8], hpos0: usize, payload_size: usize) -> Self {
+    pub(crate) fn new(header: &'a [u8], hpos0: usize, payload_size: usize) -> Self {
         Self {
             header,
             hpos: hpos0,
@@ -1387,6 +1387,17 @@ impl Iterator for HeaderColumns<'_> {
 }
 
 impl HeaderColumns<'_> {
+    /// As SQLite's OP_Column: if the header was read to its end, the values have to end with the
+    /// record.
+    pub(crate) fn check_end(&self) -> Result<()> {
+        if self.hpos >= self.header.len() && self.body != self.payload_size {
+            return Err(LimboError::Corrupt(
+                "record body offsets end before the payload".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     fn read_column(&mut self) -> Result<(usize, usize, u64)> {
         let (serial, n) = crate::storage::sqlite3_ondisk::read_varint(&self.header[self.hpos..])?;
         self.hpos += n;
@@ -1905,7 +1916,8 @@ impl BTreeCursor {
                 }
                 continue;
             }
-            if *remaining_to_read != 0 || next != 0 {
+            // (SQLite doesn't look at the number after the last page.)
+            if *remaining_to_read != 0 {
                 let chain_page = *next_page;
                 let remaining = *remaining_to_read;
                 self.read_overflow_state.take();
@@ -2167,7 +2179,15 @@ impl BTreeCursor {
     /// parent. The child is read when it is pushed, so the check comes with its first use.
     fn check_child_page(&self) -> Result<()> {
         let Some(parent) = self.stack.current().checked_sub(1) else {
-            return Ok(());
+            let root = self.stack.top_ref().get_contents();
+            if self.index_info.is_some() == root.is_table() {
+                // moveToRoot()
+                mark_unlikely();
+                root.page_type()?;
+                let kind = if root.is_table() { "n index" } else { " table" };
+                crate::bail_corrupt_error!("page {} is no root of a{kind}", self.root_page);
+            }
+            return self.check_cell_count();
         };
         let is_table = self.stack.stack[parent]
             .as_ref()
@@ -2187,6 +2207,16 @@ impl BTreeCursor {
             || (contents.cell_count() == 0 && self.stack.has_parent())
         {
             crate::bail_corrupt_error!("page {} can't be a child page", page.get().id());
+        }
+        self.check_cell_count()
+    }
+
+    /// btreeInitPage(): MX_CELL.
+    #[inline(always)]
+    fn check_cell_count(&self) -> Result<()> {
+        let contents = self.stack.top_ref().get_contents();
+        if contents.cell_count() > (contents.as_ptr().len() - 8) / 6 {
+            crate::bail_corrupt_error!("page has {} cells", contents.cell_count());
         }
         Ok(())
     }
@@ -2828,8 +2858,11 @@ impl BTreeCursor {
             let Some(payload) = cells.payload_without_overflow(cell_idx as usize) else {
                 return Ok(None);
             };
-            let cell_vs_key =
-                record_comparer.compare_payload(payload, key_values, index_info, tie_breaker)?;
+            let Ok(cell_vs_key) =
+                record_comparer.compare_payload(payload, key_values, index_info, tie_breaker)
+            else {
+                return Ok(None);
+            };
             eq_seen |= cell_vs_key.is_eq();
             Ok(Some(is_after_seek(cell_vs_key, seek_op)))
         };
@@ -2853,6 +2886,10 @@ impl BTreeCursor {
     /// Goes to the entry that is equal to the key, or to one beside its place
     /// (sqlite3BtreeIndexMoveto()).
     fn move_to_entry(&mut self, key_values: &[ValueRef<'_>]) -> IOResultOr<bool> {
+        let index_info = self.index_info.as_ref();
+        let index_info = index_info.expect("move_to_entry: index_info required");
+        let comparer = find_compare(key_values.iter().peekable(), index_info);
+        let tie_breaker = std::cmp::Ordering::Equal;
         loop {
             match self.entry_search {
                 EntrySearch::Start => {
@@ -2874,7 +2911,8 @@ impl BTreeCursor {
                     };
                 }
                 EntrySearch::Last(here) => {
-                    let order = return_if_io!(self.compare_entry(here, key_values));
+                    let order =
+                        return_if_io!(self.compare_entry(here, key_values, comparer, tie_breaker));
                     if order.is_le() {
                         return Ok(IOResult::Done(order.is_eq()));
                     }
@@ -2882,7 +2920,8 @@ impl BTreeCursor {
                 }
                 EntrySearch::First => {
                     let stays = self.stack.has_parent()
-                        && return_if_io!(self.compare_entry(0, key_values)).is_le();
+                        && return_if_io!(self.compare_entry(0, key_values, comparer, tie_breaker))
+                            .is_le();
                     self.entry_search = if stays {
                         EntrySearch::Page
                     } else {
@@ -2913,7 +2952,12 @@ impl BTreeCursor {
                 }
                 EntrySearch::Cells { min, max } => {
                     let at = (min + max) >> 1;
-                    let order = return_if_io!(self.compare_entry(at as usize, key_values));
+                    let order = return_if_io!(self.compare_entry(
+                        at as usize,
+                        key_values,
+                        comparer,
+                        tie_breaker
+                    ));
                     let (min, max) = match order {
                         std::cmp::Ordering::Equal => {
                             self.stack.set_cell_index(at as i32);
@@ -2943,45 +2987,49 @@ impl BTreeCursor {
         }
     }
 
-    /// How an entry of the page at the top of the stack compares to the key. SQLite doesn't see
-    /// that an entry goes over the end of its page: what is there counts as zeros here.
+    /// How an entry of the page at the top of the stack compares to the key.
     fn compare_entry(
         &mut self,
         cell_idx: usize,
         key_values: &[ValueRef<'_>],
+        comparer: RecordCompare,
+        tie_breaker: std::cmp::Ordering,
     ) -> IOResultOr<std::cmp::Ordering> {
         let page_level = self.stack.current();
         let contents = self.stack.top_ref().get_contents();
         let cells = contents.index_cells(&self.payload_limits)?;
-        let mut own;
+        let as_it_is = cells.payload_as_it_is(cell_idx);
         let payload = match cells.payload_without_overflow(cell_idx) {
-            Some(payload) => payload,
-            None => match cells.payload_over_the_end(cell_idx) {
-                Some(payload) => {
-                    own = payload;
-                    &own[..]
-                }
-                None => match return_if_io!(self.read_index_cell_payload(page_level, cell_idx)) {
-                    Some(payload) => payload,
-                    None => {
-                        own = self
-                            .get_immutable_record()
-                            .expect("the overflow read filled the reusable record")
-                            .get_payload()
-                            .to_vec();
-                        &own[..]
-                    }
-                },
+            Some(payload) => Some(payload),
+            None if as_it_is.is_some() => None,
+            None => match return_if_io!(self.read_index_cell_payload(page_level, cell_idx)) {
+                Some(payload) => Some(payload),
+                None => Some(
+                    self.get_immutable_record()
+                        .expect("the overflow read filled the reusable record")
+                        .get_payload(),
+                ),
             },
         };
         let index_info = self
             .index_info
             .as_ref()
             .expect("compare_entry: index_info required");
-        let comparer = find_compare(key_values.iter().peekable(), index_info);
-        let order =
-            comparer.compare_payload(payload, key_values, index_info, std::cmp::Ordering::Equal)?;
-        Ok(IOResult::Done(order))
+        let order = payload
+            .map(|payload| comparer.compare_payload(payload, key_values, index_info, tie_breaker));
+        match order {
+            Some(Ok(order)) => return Ok(IOResult::Done(order)),
+            Some(Err(LimboError::Corrupt(_))) | None => {}
+            Some(Err(error)) => return Err(error.into()),
+        }
+        as_it_is
+            .and_then(|(bytes, size)| {
+                crate::types::compare_damaged(bytes, size, key_values, index_info, tie_breaker)
+            })
+            .map(IOResult::Done)
+            .ok_or_else(|| {
+                LimboError::Corrupt(format!("cell payload {cell_idx} is no index entry")).into()
+            })
     }
 
     /// Continues `search` on the index page at the top of the stack until it is complete.
@@ -3016,28 +3064,32 @@ impl BTreeCursor {
         let (mut min, mut max) = (search.min_cell_idx, search.max_cell_idx);
         while min <= max {
             let cell_idx = (min + max) >> 1;
-            let payload = match cells.payload_without_overflow(cell_idx as usize) {
-                Some(payload) => payload,
+            let index_info = self.index_info.as_ref();
+            let index_info = index_info.expect("search_index_page: index_info required");
+            let cell_vs_key =
+                cells
+                    .payload_without_overflow(cell_idx as usize)
+                    .and_then(|payload| {
+                        let order = record_comparer.compare_payload(
+                            payload,
+                            key_values,
+                            index_info,
+                            tie_breaker,
+                        );
+                        order.ok()
+                    });
+            let cell_vs_key = match cell_vs_key {
+                Some(cell_vs_key) => cell_vs_key,
                 None => {
                     (search.min_cell_idx, search.max_cell_idx) = (min, max);
-                    match return_if_io!(self.read_index_cell_payload(page_level, cell_idx as usize))
-                    {
-                        Some(payload) => payload,
-                        None => self
-                            .get_immutable_record()
-                            .expect("the overflow read filled the reusable record")
-                            .get_payload(),
-                    }
+                    return_if_io!(self.compare_entry(
+                        cell_idx as usize,
+                        key_values,
+                        record_comparer,
+                        tie_breaker,
+                    ))
                 }
             };
-            let cell_vs_key = record_comparer.compare_payload(
-                payload,
-                key_values,
-                self.index_info
-                    .as_ref()
-                    .expect("search_index_page: index_info required"),
-                tie_breaker,
-            )?;
             search.eq_seen |= cell_vs_key.is_eq();
             if is_after_seek(cell_vs_key, seek_op) {
                 max = cell_idx - 1;
@@ -5769,11 +5821,16 @@ impl BTreeCursor {
                 } => {
                     turso_assert!(page.is_loaded(), "page should be loaded");
 
-                    let contents = page.get_contents();
-                    let next = contents.read_u32_no_offset(0);
-                    let next_page_id = page.get().id();
+                    let page_id = page.get().id();
+                    let next_in_map = if left > 1 {
+                        return_if_io!(self.next_overflow_page_in_map(page_id as u32))
+                    } else {
+                        None
+                    };
+                    let next =
+                        next_in_map.unwrap_or_else(|| page.get_contents().read_u32_no_offset(0));
 
-                    return_if_io!(self.pager.free_page(Some(page), next_page_id));
+                    return_if_io!(self.pager.free_page(Some(page), page_id));
 
                     // free_page returned `Done` — commit `next` to state
                     // BEFORE any fallible IO so re-entry cannot invoke
@@ -6209,7 +6266,7 @@ impl BTreeCursor {
         }
         let contents = self.stack.top_ref().get_contents();
         let (local, local_off, payload_size, first_overflow) =
-            contents.cell_read_payload_at(cell_idx, self.payload_limits)?;
+            contents.cell_read_payload_at(cell_idx, self.payload_limits, true)?;
         let local_len = local.len();
         let payload_size = payload_size as usize;
         turso_debug_assert!(
@@ -6259,8 +6316,9 @@ impl BTreeCursor {
 
     /// Fetch the `idx`-th overflow page, reusing the pinned last page on a spatial-
     /// locality hit and otherwise going through the O(1) overflow cache + pager, then
-    /// pinning the result for the next access.
-    fn blob_overflow_page(&mut self, idx: usize) -> IOResultOr<PageRef> {
+    /// pinning the result for the next access. `goes_on`: the same read has just read the page
+    /// before it.
+    fn blob_overflow_page(&mut self, idx: usize, goes_on: bool) -> IOResultOr<PageRef> {
         let c = self.blob_cache();
         if c.last_ov_idx == idx {
             if let Some(p) = &c.last_ov_page {
@@ -6272,7 +6330,18 @@ impl BTreeCursor {
                 return Ok(IOResult::Done(p.to_page()));
             }
         }
-        return_if_io!(self.ensure_overflow_cached(idx));
+        if goes_on {
+            // (As accessPayload(): a page that is read says itself which one follows, whatever
+            // the pointer map has said before.)
+            let c = self.blob_cache_mut();
+            if let Some(before) = c.last_ov_page.as_ref().filter(|_| c.last_ov_idx + 1 == idx) {
+                let next = before.to_page().get_contents().read_u32_no_offset(0);
+                if c.overflow_pages.get(idx).is_some_and(|page| *page != next) {
+                    c.overflow_pages.truncate(idx);
+                }
+            }
+        }
+        return_if_io!(self.ensure_overflow_cached(idx, goes_on));
         let overflow_pages = &self.blob_cache().overflow_pages;
         let pageno = *overflow_pages.get(idx).ok_or_else(|| {
             LimboError::Corrupt(format!(
@@ -6343,7 +6412,7 @@ impl BTreeCursor {
     /// so on a yield the operation restarts and this resumes where it left off.
     #[turso_macros::spec(ensures: |out| !matches!(out, Ok(IOResult::Done(())))
         || self.blob_cache().overflow_pages.len() > upto)]
-    fn ensure_overflow_cached(&mut self, upto: usize) -> IOResultOr<()> {
+    fn ensure_overflow_cached(&mut self, upto: usize, goes_on: bool) -> IOResultOr<()> {
         loop {
             let last = {
                 let pages = &self.blob_cache().overflow_pages;
@@ -6360,11 +6429,21 @@ impl BTreeCursor {
                     }
                 }
             };
-            let (page, c) = return_if_io!(self.read_page(last as i64));
-            if let Some(c) = c {
-                io_yield_one!(c);
-            }
-            let next = page.get_contents().read_u32_no_offset(0);
+            let in_map = if goes_on {
+                None
+            } else {
+                return_if_io!(self.next_overflow_page_in_map(last))
+            };
+            let next = match in_map {
+                Some(next) => next,
+                None => {
+                    let (page, c) = return_if_io!(self.read_page(last as i64));
+                    if let Some(c) = c {
+                        io_yield_one!(c);
+                    }
+                    page.get_contents().read_u32_no_offset(0)
+                }
+            };
             if next == 0 {
                 // The loop only reaches here while the chain is still shorter than the
                 // requested index, so a terminated chain means the record header
@@ -6381,6 +6460,35 @@ impl BTreeCursor {
                 self.blob_cache_mut().overflow_pages.try_push(next)
             )?;
         }
+    }
+
+    /// The overflow page after `page`, if that is the next page of the file and the pointer map
+    /// says so (getOverflowPage()): `page` need not be read then.
+    fn next_overflow_page_in_map(&mut self, page: u32) -> IOResultOr<Option<u32>> {
+        use crate::storage::pager::ptrmap::{is_ptrmap_page, PtrmapType};
+        if matches!(
+            self.pager.get_auto_vacuum_mode(),
+            crate::storage::pager::AutoVacuumMode::None
+        ) {
+            return Ok(IOResult::Done(None));
+        }
+        let (size, pages) = return_if_io!(self
+            .pager
+            .with_header(|header| (header.page_size, header.database_size.get())));
+        let mut guess = page + 1;
+        while is_ptrmap_page(guess, size.get() as usize)
+            || self.pager.pending_byte_page_id() == Some(guess)
+        {
+            guess += 1;
+        }
+        if guess > pages {
+            return Ok(IOResult::Done(None));
+        }
+        let entry = return_if_io!(self.pager.ptrmap_get(guess));
+        Ok(IOResult::Done(entry.and_then(|entry| {
+            let is_next = entry.entry_type == PtrmapType::Overflow2 && entry.parent_page_no == page;
+            is_next.then_some(guess)
+        })))
     }
 
     /// Map payload offset `pos` (0 = first payload byte) to the physical span that
@@ -6434,6 +6542,7 @@ impl BTreeCursor {
         mut sink: impl FnMut(&[u8]),
     ) -> IOResultOr<()> {
         let mut done = 0usize;
+        let mut goes_on = false;
         while done < len {
             match self.blob_span(off + done, len - done) {
                 // Local bytes are on the resident leaf page — no IO.
@@ -6443,10 +6552,11 @@ impl BTreeCursor {
                     done += take;
                 }
                 BlobSpan::Overflow { idx, within, take } => {
-                    let page = return_if_io!(self.blob_overflow_page(idx));
+                    let page = return_if_io!(self.blob_overflow_page(idx, goes_on));
                     let src = page.get_contents().as_ptr();
                     sink(&src[4 + within..4 + within + take]);
                     done += take;
+                    goes_on = true;
                 }
             }
         }
@@ -6459,6 +6569,7 @@ impl BTreeCursor {
     fn blob_write_range(&mut self, off: usize, data: &[u8]) -> IOResultOr<()> {
         let len = data.len();
         let mut done = 0usize;
+        let mut goes_on = false;
         while done < len {
             match self.blob_span(off + done, len - done) {
                 BlobSpan::Local { page_off, take } => {
@@ -6469,11 +6580,12 @@ impl BTreeCursor {
                     done += take;
                 }
                 BlobSpan::Overflow { idx, within, take } => {
-                    let page = return_if_io!(self.blob_overflow_page(idx));
+                    let page = return_if_io!(self.blob_overflow_page(idx, goes_on));
                     self.pager.add_dirty(&page)?;
                     let dst = page.get_contents().as_ptr();
                     dst[4 + within..4 + within + take].copy_from_slice(&data[done..done + take]);
                     done += take;
+                    goes_on = true;
                 }
             }
         }
@@ -6572,6 +6684,9 @@ impl BTreeCursor {
             turso_assert!(page.is_loaded(), "page is not loaded", { "page_id": page.get().id() });
             match state {
                 OverwriteCellState::AllocatePayload => {
+                    if return_if_io!(self.overwrite_overflow_cell(page, cell_idx, record)) {
+                        return Ok(IOResult::Done(()));
+                    }
                     // Reuse the cell payload buffer to avoid allocations. Make
                     // room for the whole cell at once, as an insert does, so
                     // that the fill does not grow the buffer again.
@@ -6667,6 +6782,55 @@ impl BTreeCursor {
         }
     }
 
+    /// Overwrites the payload of a cell that has overflow pages in place, and in these pages, if
+    /// the new payload has the same size (btreeOverwriteOverflowCell()). Otherwise, it changes
+    /// nothing and returns false.
+    ///
+    /// Reentrant: after an IO yield it begins again, and writes the same bytes once more.
+    fn overwrite_overflow_cell(
+        &mut self,
+        page: &PageRef,
+        cell_idx: usize,
+        record: &ImmutableRecordRef<'_>,
+    ) -> IOResultOr<bool> {
+        let (local, start, size, first) =
+            page.get_contents()
+                .cell_read_payload_at(cell_idx, self.payload_limits, false)?;
+        let (Some(mut next), local) = (first, local.len()) else {
+            return Ok(IOResult::Done(false));
+        };
+        let stored = crate::raw_text::stored_record(record.get_payload());
+        let payload = stored.as_deref().unwrap_or(record.get_payload());
+        if size != payload.len() as u64 {
+            return Ok(IOResult::Done(false));
+        }
+        let pages = return_if_io!(self.overflow_database_size(&mut None));
+        let (on_page, mut left) = payload.split_at(local);
+        Self::overwrite_content(page, start, on_page)?;
+        let room = self.usable_space() - 4;
+        while !left.is_empty() {
+            // A page of the b-tree itself is no overflow page: SQLite sees that it is in use.
+            if unlikely(
+                !Self::valid_overflow_page_id(next, pages) || self.stack.contains(next as usize),
+            ) {
+                crate::bail_corrupt_error!("Invalid overflow page number {next}");
+            }
+            let (page, completion) = return_if_io!(self.read_page(i64::from(next)));
+            if let Some(completion) = completion {
+                io_yield_one!(completion);
+            }
+            let (here, rest) = left.split_at(room.min(left.len()));
+            let contents = page.get_contents();
+            if contents.as_ptr()[4..4 + here.len()] != *here {
+                self.pager.add_dirty(&page)?;
+                contents.as_ptr()[4..4 + here.len()].copy_from_slice(here);
+            }
+            next = contents.read_u32_no_offset(0);
+            left = rest;
+        }
+        Ok(IOResult::Done(true))
+    }
+
     /// Overwrites the payload of a cell in place if the cell has no overflow pages and the new
     /// payload has the same size, as btreeOverwriteCell in SQLite. Otherwise, it changes nothing
     /// and returns false.
@@ -6676,8 +6840,9 @@ impl BTreeCursor {
         limits: PayloadLimits,
         new_payload: &[u8],
     ) -> Result<bool> {
-        let (_, payload_start, payload_size, first_overflow_page) =
-            page.get_contents().cell_read_payload_at(cell_idx, limits)?;
+        let (_, payload_start, payload_size, first_overflow_page) = page
+            .get_contents()
+            .cell_read_payload_at(cell_idx, limits, false)?;
         if first_overflow_page.is_some() || payload_size != new_payload.len() as u64 {
             return Ok(false);
         }
@@ -8453,6 +8618,10 @@ impl BTreeCursor {
         // well over 9 bytes (one max-size varint) on the leaf. A truncated varint
         // here therefore means a corrupt cell, and read_varint reports it as such.
         let (header_size, hpos0) = read_varint(local)?;
+        if header_size == 0 {
+            // OP_Column accepts this "for historical reasons": a record without columns.
+            return Ok(IOResult::Done((HeaderColumns::new(&[], 0, 0), local)));
+        }
         let header_size = usize::try_from(header_size)
             .ok()
             .filter(|&size| size >= hpos0 && size <= payload_size && size <= MAX_RECORD_HEADER_SIZE)
@@ -8592,6 +8761,17 @@ impl BTreeCursor {
             .as_deref()
             .expect("ensure_payload_layout made the blob cache");
         let contents = self.stack.top_ref().get_contents();
+        if c.payload_size == 0 {
+            // OP_Column reads the size of the header all the same. If that is 0, all columns are NULL.
+            if contents
+                .as_ptr()
+                .get(c.local_off)
+                .is_none_or(|size| *size != 0)
+            {
+                crate::bail_corrupt_error!("record header size out of bounds (no payload)");
+            }
+            return Ok(IOResult::Done(Some((&[1], 1))));
+        }
         let Some(payload) = contents.payload_on_page(c.local_off, c.local_len) else {
             return Err(LimboError::Corrupt(format!(
                 "cell payload {}..{} is outside the page",

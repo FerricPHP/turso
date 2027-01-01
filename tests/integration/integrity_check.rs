@@ -849,7 +849,7 @@ fn test_integrity_check_not_null_violation(db: TempDatabase) {
     conn.execute("CREATE TABLE t1(id INTEGER PRIMARY KEY, value INTEGER NOT NULL);")
         .unwrap();
     // Insert a few rows with non-null values
-    conn.execute("INSERT INTO t1 VALUES (1, 100);").unwrap();
+    conn.execute("INSERT INTO t1 VALUES (1, 1);").unwrap();
     conn.execute("INSERT INTO t1 VALUES (2, 200);").unwrap();
     conn.execute("INSERT INTO t1 VALUES (3, 300);").unwrap();
 
@@ -866,8 +866,9 @@ fn test_integrity_check_not_null_violation(db: TempDatabase) {
     // - serial types (varints) for each column
     // - column values
     //
-    // For (1, 100): header is ~3 bytes, types are [1, 2] (int8, int16)
-    // For (2, 200): similar
+    // For (1, 1): the header has 3 bytes, and the types are NULL (the rowid) and 9, the number 1,
+    // which has no bytes in the record. So the record stays sound.
+    // For (2, 200): similar, with two bytes
     // For (3, 300): similar
     //
     // We need to find a cell in page 2 and change the serial type of the second
@@ -898,7 +899,7 @@ fn test_integrity_check_not_null_violation(db: TempDatabase) {
 
         // Get first cell pointer
         let cell_ptr = read_u16_be(&page2, 8) as usize;
-        assert!(cell_ptr + 5 < PAGE_SIZE, "Cell pointer out of bounds");
+        assert!(cell_ptr + 5 <= PAGE_SIZE, "Cell pointer out of bounds");
 
         // Cell format for leaf table page:
         // - payload_size (varint)
@@ -1350,7 +1351,7 @@ fn test_integrity_check_cell_overflows_page(db: TempDatabase) {
 
     assert_that!(run_integrity_check_catching_panic(&conn))
         .ok()
-        .matches("extends out of page|out of range|out of bounds|corrupt");
+        .matches("extends out of page|Extends off end of page|out of range|out of bounds|corrupt");
 }
 
 // =============================================================================

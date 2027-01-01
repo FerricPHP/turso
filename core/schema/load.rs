@@ -174,6 +174,13 @@ impl SchemaLoader {
             match statement.run_with_row_callback_nonblock(|row| step.row(load, row)) {
                 Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
                 Ok(IOResult::Done(())) => {}
+                // The rows before the damage are all there are.
+                Err(err)
+                    if conn.db.dialect().facts().schema.keeps_unsound_schemas
+                        && super::unsound::is_of_damaged_page(&err) =>
+                {
+                    load.schema_mut()?.note_unreadable();
+                }
                 Err(err) => return Err(step.query_failed(QueryFailure::Read, *err).into()),
             }
             step.end_of_rows(load)?;

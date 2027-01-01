@@ -2405,6 +2405,15 @@ impl<'a> ValueIterator<'a> {
     /// registers.
     #[inline(always)]
     pub(crate) fn of_cell(payload: &'a [u8]) -> Result<Self> {
+        if payload.first() == Some(&0) {
+            mark_unlikely();
+            // OP_Column accepts this "for historical reasons": a record without columns.
+            return Ok(Self {
+                header_section: Cell::new(&[]),
+                data_section: Cell::new(&[]),
+                stored: true,
+            });
+        }
         let mut iter = Self::new(payload)?;
         iter.stored = true;
         Ok(iter)
@@ -3433,9 +3442,7 @@ where
     let mut right_fields = right_unpacked.zip(&index_info.key_info);
     right_fields.next();
     for (rhs_value, key_info) in right_fields {
-        let Some(&serial_type) = serial_types.first() else {
-            break;
-        };
+        let &serial_type = serial_types.first()?;
         let (comparison, serial_type_len, size) = match rhs_value.as_value_ref() {
             ValueRef::Numeric(rhs) if matches!(key_info.collation, CollationSeq::Text(_)) => {
                 let (lhs, size) = read_number(data, serial_type)?;
@@ -3536,6 +3543,9 @@ where
     let (header_size, offset_1st_serialtype) = read_varint(left_packed)?;
     let header_size = header_size as usize;
 
+    let (first_serial_type, _) = read_varint(&left_packed[offset_1st_serialtype..])?;
+
+    let serialtype_is_string = first_serial_type >= 13 && (first_serial_type & 1) == 1;
     if left_packed.len() < header_size {
         return Err(LimboError::Corrupt(format!(
             "Record payload too short: claimed header size {} but payload only {} bytes",
@@ -3543,10 +3553,6 @@ where
             left_packed.len()
         )));
     }
-
-    let (first_serial_type, _) = read_varint(&left_packed[offset_1st_serialtype..])?;
-
-    let serialtype_is_string = first_serial_type >= 13 && (first_serial_type & 1) == 1;
     if !serialtype_is_string {
         return compare_payload_generic(left_packed, right_unpacked, index_info, 0, tie_breaker);
     }
@@ -3641,10 +3647,6 @@ where
     V: AsValueRef,
     I: ExactSizeIterator<Item = V>,
 {
-    if left_packed.is_empty() {
-        return Ok(std::cmp::Ordering::Less);
-    }
-
     let (header_size, mut header_pos) = read_varint(left_packed)?;
     let header_end = header_size as usize;
     if header_end > left_packed.len() {
@@ -3659,10 +3661,6 @@ where
 
     // Skip over `skip` number of fields
     for _ in 0..skip {
-        if header_pos >= header_end {
-            break;
-        }
-
         let (serial_type_raw, bytes_read) = read_varint(&left_packed[header_pos..])?;
         header_pos += bytes_read;
 
@@ -3674,6 +3672,9 @@ where
             data_pos += serial_type.size();
         }
     }
+    if data_pos > left_packed.len() {
+        crate::bail_corrupt_error!("Record payload too short");
+    }
 
     let mut field_idx = skip;
     let mut lhs_text;
@@ -3682,8 +3683,11 @@ where
     // assumes that that the `unpacked' iterator was not skipped outside this function call`
     for rhs_value in right_unpacked.skip(skip) {
         let rhs_value = &rhs_value.as_value_ref();
-        if field_idx >= field_limit || header_pos >= header_end {
+        if field_idx >= field_limit {
             break;
+        }
+        if header_pos >= header_end {
+            crate::bail_corrupt_error!("Record has fewer fields than its index");
         }
         let (serial_type_raw, bytes_read) = read_varint(&left_packed[header_pos..])?;
         header_pos += bytes_read;
@@ -3694,6 +3698,23 @@ where
             SerialTypeKind::ConstInt0 => ValueRef::Numeric(Numeric::Integer(0)),
             SerialTypeKind::ConstInt1 => ValueRef::Numeric(Numeric::Integer(1)),
             SerialTypeKind::Null => ValueRef::Null,
+            // (As in SQLite, a value of another type isn't read: it can go over the end.)
+            kind @ (SerialTypeKind::Text | SerialTypeKind::Blob)
+                if !matches!(
+                    (&kind, rhs_value),
+                    (SerialTypeKind::Text, ValueRef::Text(_))
+                        | (SerialTypeKind::Blob, ValueRef::Blob(_))
+                ) =>
+            {
+                let order = if matches!(rhs_value, ValueRef::Blob(_)) {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                };
+                let any = ValueRef::Blob(&[]);
+                let key_info = &index_info.key_info[field_idx];
+                return Ok(cmp_with_sort(order, &any, rhs_value, key_info));
+            }
             SerialTypeKind::Text => {
                 lhs_text = stored_text(left_packed, data_pos, serial_type.size())?;
                 data_pos += serial_type.size();
@@ -3719,6 +3740,150 @@ where
     }
 
     Ok(tie_breaker)
+}
+
+/// [RecordCompare::compare_payload] for an index record that it refuses, as SQLite does it: some
+/// damages SQLite doesn't see, and reads what comes after the record. `bytes` are those from the
+/// record on to the end of its page, and `size` is the size that its cell says. What is after the
+/// page counts as zeros. None if SQLite says that the record is corrupt.
+///
+/// (sqlite3VdbeFindCompare(), vdbeRecordCompareInt(), vdbeRecordCompareString() and
+/// sqlite3VdbeRecordCompareWithSkip())
+#[cold]
+#[inline(never)]
+pub(crate) fn compare_damaged(
+    bytes: &[u8],
+    size: usize,
+    key: &[ValueRef<'_>],
+    index_info: &IndexInfo,
+    tie_breaker: std::cmp::Ordering,
+) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+
+    let byte = |at: usize| bytes.get(at).copied().unwrap_or(0);
+    let varint = |at: usize| {
+        let mut varint = [0; 9];
+        for (i, to) in varint.iter_mut().enumerate() {
+            *to = byte(at + i);
+        }
+        read_varint(&varint).map_or((0, 9), |(value, size)| (value as u32 as usize, size))
+    };
+    let number = |serial: usize, at: usize| {
+        let mut value = [0; 8];
+        for (i, to) in value.iter_mut().enumerate() {
+            *to = byte(at + i);
+        }
+        let serial = SerialType::try_from(serial as u64).ok()?;
+        read_value(&value, serial)
+            .ok()
+            .map(|(value, _)| match value {
+                ValueRef::Numeric(number) => Some(number),
+                _ => None,
+            })?
+    };
+    let text_size = |serial: usize| (serial - 12) / 2;
+    let size_of = |serial: usize| get_serial_type_size(serial as u64).unwrap_or(0);
+
+    let mut skip = 0;
+    let mut first = Equal;
+    if index_info.num_cols <= 13 {
+        let (serial, _) = varint(1);
+        match key.first()? {
+            ValueRef::Numeric(Numeric::Integer(wanted)) if matches!(byte(1), 1..=6 | 8 | 9) => {
+                let at = usize::from(byte(0) & 0x3f);
+                first = number(usize::from(byte(1)), at)?.cmp(&Numeric::Integer(*wanted));
+                skip = 1;
+            }
+            ValueRef::Text(wanted) if index_info.key_info[0].collation == CollationSeq::BINARY => {
+                first = if serial < 12 {
+                    Less
+                } else if serial % 2 == 0 {
+                    Greater
+                } else {
+                    let at = usize::from(byte(0));
+                    let end = at + text_size(serial);
+                    if end > size {
+                        return None;
+                    }
+                    bytes.get(at..end)?.cmp(wanted.as_bytes())
+                };
+                skip = 1;
+            }
+            _ => {}
+        }
+    }
+    if first.is_ne() {
+        return Some(match index_info.key_info[0].sort_order {
+            SortOrder::Asc => first,
+            SortOrder::Desc => first.reverse(),
+        });
+    }
+    if skip == 1 && key.len() == 1 {
+        return Some(tie_breaker);
+    }
+    let (mut header_at, header_size, mut data_at) = if skip == 1 {
+        let (serial, length) = varint(1);
+        let header_size = usize::from(byte(0));
+        (1 + length, header_size, header_size + size_of(serial))
+    } else {
+        let (header_size, length) = varint(0);
+        (length, header_size, header_size)
+    };
+    if data_at > size {
+        return None;
+    }
+    for (i, wanted) in key.iter().enumerate().skip(skip) {
+        let (serial, length) = varint(header_at);
+        let order = match wanted {
+            ValueRef::Numeric(wanted) => match byte(header_at) {
+                0 | 10 => Less,
+                serial @ 1..=9 => number(usize::from(serial), data_at)
+                    // (A NaN is a NULL.)
+                    .map_or(Less, |number| number.cmp(wanted)),
+                _ => Greater,
+            },
+            ValueRef::Null if matches!(byte(header_at), 0 | 10) => Equal,
+            ValueRef::Null => Greater,
+            ValueRef::Text(_) if serial < 12 => Less,
+            ValueRef::Text(_) if serial % 2 == 0 => Greater,
+            ValueRef::Blob(_) if serial < 12 || serial % 2 == 1 => Less,
+            ValueRef::Text(_) | ValueRef::Blob(_) => {
+                let end = data_at + text_size(serial);
+                if end > size {
+                    return None;
+                }
+                let value = bytes.get(data_at..end)?;
+                match wanted {
+                    ValueRef::Text(wanted) => {
+                        let text = text_of_bytes(value, true).ok()?;
+                        let text = ValueRef::Text(TextRef::new(&text, TextSubtype::Text));
+                        let collation = &index_info.key_info.get(i)?.collation;
+                        collation.try_compare(text, ValueRef::Text(*wanted)).ok()?
+                    }
+                    ValueRef::Blob(wanted) => value.cmp(wanted),
+                    _ => return None,
+                }
+            }
+        };
+        if order.is_ne() {
+            return Some(match index_info.key_info.get(i)?.sort_order {
+                SortOrder::Asc => order,
+                SortOrder::Desc => order.reverse(),
+            });
+        }
+        if i + 1 == key.len() {
+            break;
+        }
+        data_at += size_of(serial);
+        if data_at > size {
+            break;
+        }
+        header_at += length;
+        if header_at >= header_size {
+            return None;
+        }
+    }
+    Some(tie_breaker)
 }
 
 /// The TEXT value of `size` bytes at `start` of the b-tree cell's `payload`.
@@ -5373,20 +5538,11 @@ mod tests {
 
         let test_cases = vec![
             (
-                vec![Value::from_i64(42)],
-                vec![
-                    ValueRef::from_i64(42),
-                    ValueRef::Text(TextRef::new("extra", TextSubtype::Text)),
-                ],
-                "fewer_serialized_fields",
-            ),
-            (
                 vec![Value::from_i64(42), Value::Text(Text::new("extra"))],
                 vec![ValueRef::from_i64(42)],
                 "fewer_unpacked_fields",
             ),
             (vec![], vec![], "both_empty"),
-            (vec![], vec![ValueRef::from_i64(42)], "empty_serialized"),
             (
                 (0..15).map(Value::from_i64).try_collect().unwrap(),
                 (0..15).map(ValueRef::from_i64).try_collect().unwrap(),
@@ -5420,6 +5576,49 @@ mod tests {
                 test_name,
             );
         }
+    }
+
+    /// As in SQLite, a record has the columns of its index, and another one is corrupt.
+    #[test]
+    fn a_record_with_fewer_fields_than_the_key_is_corrupt() {
+        let index_info =
+            create_index_info(2, vec![SortOrder::Asc; 2], vec![CollationSeq::BINARY; 2]);
+        let key = [ValueRef::from_i64(42), ValueRef::from_i64(43)];
+        for values in [vec![], vec![Value::from_i64(42)]] {
+            let record = create_record(values);
+            let order = compare_record(
+                record.get_payload(),
+                key.iter(),
+                &index_info,
+                std::cmp::Ordering::Equal,
+            );
+            assert!(matches!(order, Err(LimboError::Corrupt(_))), "{order:?}");
+        }
+    }
+
+    /// What [compare_damaged] gives is what SQLite does, to the byte after the record.
+    #[test]
+    fn a_damaged_record_is_compared_as_sqlite_does_it() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let info = create_index_info(2, vec![SortOrder::Asc; 2], vec![CollationSeq::BINARY; 2]);
+        let text = ValueRef::Text(TextRef::new("b", TextSubtype::Text));
+        let compare =
+            |bytes: &[u8], size, key: &[ValueRef]| compare_damaged(bytes, size, key, &info, Equal);
+        // The header is longer than the record: a text key looks at the type only.
+        assert_eq!(compare(&[15, 1, 7], 3, &[text]), Some(Less));
+        assert_eq!(compare(&[15, 12, 7], 3, &[text]), Some(Greater));
+        assert_eq!(compare(&[15, 15, 7], 3, &[text]), None);
+        // The number lies after the record.
+        assert_eq!(
+            compare(&[2, 1, 9], 2, &[ValueRef::from_i64(8)]),
+            Some(Greater)
+        );
+        // A record of zeros has the value NULL, and no other.
+        assert_eq!(compare(&[0, 0, 0], 3, &[ValueRef::from_i64(8)]), Some(Less));
+        assert_eq!(
+            compare(&[0, 0, 0], 3, &[ValueRef::Null, ValueRef::Null]),
+            None
+        );
     }
 
     #[test]

@@ -2198,7 +2198,25 @@ impl Schema {
         syms: &SymbolTable,
         dialect: &Arc<dyn crate::dialect::Dialect>,
     ) -> IOResultOr<()> {
-        let result = self.make_from_btree_internal(state, pager, syms, dialect);
+        let mut result = self.make_from_btree_internal(state, pager, syms, dialect);
+        let reads_rows = matches!(
+            state.phase,
+            MakeFromBtreePhase::Rewinding
+                | MakeFromBtreePhase::FetchingRecord
+                | MakeFromBtreePhase::Advancing
+        );
+        if reads_rows
+            && dialect.facts().schema.keeps_unsound_schemas
+            && result
+                .as_ref()
+                .is_err_and(|error| unsound::is_of_damaged_page(error))
+        {
+            // The rows before the damage are all there are.
+            self.note_unreadable();
+            state.cursor = None;
+            state.phase = MakeFromBtreePhase::BuildingIndexes;
+            result = self.make_from_btree_internal(state, pager, syms, dialect);
+        }
         if result.is_err() {
             state.cleanup(pager);
         } else if let Ok(IOResult::Done(..)) = result {

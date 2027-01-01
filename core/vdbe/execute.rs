@@ -2460,6 +2460,7 @@ fn op_column_fetch_overflowing(
             }
         }
     }
+    columns.check_end()?;
     // The columns are consecutive, so the values that do not end on the page
     // are one run of bytes. Read just that run, as SQLite's
     // vdbeColumnFromOverflow reads just the bytes of the value.
@@ -2750,6 +2751,7 @@ fn stored_type(
     at: usize,
 ) -> Result<Option<ValueType>> {
     let found = columns.nth(at).transpose()?;
+    columns.check_end()?;
     Ok(found.map(|(_, _, serial)| match serial {
         0 | 10 | 11 => ValueType::Null,
         1..=6 | 8 | 9 => ValueType::Integer,
@@ -6827,12 +6829,30 @@ fn op_idx_compare(
     let (idx_payload, index_info) = get_cursor!(state, cursor_id).index_record_payload();
     state.pc = if let Some(idx_payload) = return_if_io!(state, idx_payload) {
         let tie_breaker = get_tie_breaker_from_idx_comp_op(insn);
-        let ord = compare_record(
-            idx_payload,
-            registers_to_ref_values(&state.registers[key_regs]),
-            index_info,
-            tie_breaker,
-        )?;
+        let key = registers_to_ref_values(&state.registers[key_regs]);
+        let ord = match compare_record(idx_payload, key.clone(), index_info, tie_breaker) {
+            Ok(ord) => ord,
+            Err(error) => {
+                mark_unlikely();
+                if !matches!(error, LimboError::Corrupt(_)) {
+                    return Err(error.into());
+                }
+                if idx_payload == [1] {
+                    // (What `fetch_payload_general` gives for it.)
+                    crate::bail_corrupt_error!("cell payload without bytes");
+                }
+                let key: SmallVec<[ValueRef<'_>; 8]> = key.collect();
+                // (SQLite doesn't look at the error here. IdxGE and IdxGT jump then.)
+                crate::types::compare_damaged(
+                    idx_payload,
+                    idx_payload.len(),
+                    &key,
+                    index_info,
+                    tie_breaker,
+                )
+                .unwrap_or(std::cmp::Ordering::Greater)
+            }
+        };
 
         if jump(ord) {
             target_pc.as_offset_int()

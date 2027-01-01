@@ -7,6 +7,7 @@ test integrity-check-corrupt-missing-partial-index-entry {
 }
 expect {
     row 3 missing from index idx_partial
+    wrong # of entries in index idx_partial
 }
 
 test quick-check-corrupt-missing-partial-index-entry {
