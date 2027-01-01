@@ -1638,6 +1638,10 @@ impl BTreeCursor {
                 // we now need to move to the rightmost child.
                 if cell_idx == i32::MAX && !self.going_upwards {
                     let rightmost_pointer =
+                if cell_idx == i32::MAX {
+                    self.check_child_page()?;
+                }
+
                         self.stack.top_ref().get_contents().rightmost_pointer()?;
                     if let Some(rightmost_pointer) = rightmost_pointer {
                         let past_rightmost_pointer = cell_count as i32 + 1;
@@ -1969,6 +1973,9 @@ impl BTreeCursor {
                 let mem_page = mem_page.clone();
                 let contents = mem_page.get_contents();
                 tracing::debug!(
+                if cell_idx == -1 {
+                    self.check_child_page()?;
+                }
                     id = mem_page.get().id(),
                     cell = self.stack.current_cell_index(),
                     cell_count,
@@ -2126,6 +2133,35 @@ impl BTreeCursor {
     ///
     /// Blocking shim retained for tests and any caller that doesn't have an
     /// outer state machine yet. Production state machines should prefer
+    /// Refuses the page at the top of the stack as SQLite's moveToChild() does, if the cursor came
+    /// to it from a parent: a child page has cells, and is of a table or of an index like its
+    /// parent. The child is read when it is pushed, so the check comes with its first use.
+    fn check_child_page(&self) -> Result<()> {
+        let Some(parent) = self.stack.current().checked_sub(1) else {
+            return Ok(());
+        };
+        let is_table = self.stack.stack[parent]
+            .as_ref()
+            .expect("the stack holds each page on the path")
+            .get_contents()
+            .is_table();
+        self.check_searched_page(is_table)
+    }
+
+    /// [Self::check_child_page] for a search, which knows what the tree `is_table` is. So it also
+    /// refuses a root page of the other kind, as moveToRoot() does.
+    #[inline(always)]
+    fn check_searched_page(&self, is_table: bool) -> Result<()> {
+        let page = self.stack.top_ref();
+        let contents = page.get_contents();
+        if contents.is_table() != is_table
+            || (contents.cell_count() == 0 && self.stack.has_parent())
+        {
+            crate::bail_corrupt_error!("page {} can't be a child page", page.get().id());
+        }
+        Ok(())
+    }
+
     /// [`BTreeCursor::move_to_root_nonblock`] so they can yield through spill
     /// IO instead of blocking inside the pager.
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
@@ -2193,6 +2229,7 @@ impl BTreeCursor {
                     let page_idx = mem_page.get().id();
                     let contents = mem_page.get_contents();
                     if contents.is_leaf() {
+                    self.check_child_page()?;
                         self.move_to_right_state = (MoveToRightState::Start, Some(page_idx));
                         if contents.cell_count() > 0 {
                             self.stack.set_cell_index(contents.cell_count() as i32 - 1);
@@ -2270,6 +2307,7 @@ impl BTreeCursor {
             if contents.is_leaf() {
                 self.seek_state = CursorSeekState::FoundLeaf { eq_seen: false };
                 return Ok(IOResult::Done(()));
+            self.check_searched_page(true)?;
             }
             let (mut start, mut end) = (0, contents.cell_count());
             while start < end {
@@ -2385,6 +2423,7 @@ impl BTreeCursor {
             if contents.is_leaf() {
                 self.seek_state = CursorSeekState::FoundLeaf { eq_seen };
                 return Ok(IOResult::Done(()));
+            self.check_searched_page(false)?;
             }
             let mut search = match self.seek_state {
                 CursorSeekState::Start | CursorSeekState::MovingBetweenPages { .. } => {
@@ -7689,6 +7728,9 @@ impl CursorTrait for BTreeCursor {
 
                     let cell_idx = self.stack.current_cell_index() as usize;
 
+                    if self.stack.current_cell_index() == 0 {
+                        self.check_child_page()?;
+                    }
                     turso_assert_less_than_or_equal!(cell_idx, contents.cell_count());
                     turso_assert!(!contents.is_leaf());
 
@@ -12876,6 +12918,7 @@ mod tests {
                 };
                 tracing::info!("insert {}/{}: {:?}", i + 1, inserts, key);
                 keys.push(key.clone());
+                primary_key: Default::default(),
                 let regs = key
                     .iter()
                     .map(|col| Register::Value(Value::from_i64(*col)))
@@ -12918,7 +12961,6 @@ mod tests {
                                 ImmutableRecord::from_registers(&regs, regs.len())
                                     .unwrap()
                                     .as_record_ref(),
-                primary_key: Default::default(),
                             ),
                             SeekOp::GE { eq_only: true },
                         )
@@ -13052,6 +13094,7 @@ mod tests {
             let seek = || {
                 index.seek(
                     SeekKey::IndexKey(record.as_record_ref()),
+            primary_key: Default::default(),
                     SeekOp::GE { eq_only: true },
                 )
             };
@@ -13094,7 +13137,6 @@ mod tests {
     fn btree_index_insert_delete_fuzz_run(
         attempts: usize,
         operations: usize,
-            primary_key: Default::default(),
         size: impl Fn(&mut ChaCha8Rng) -> usize,
         insert_chance: f64,
     ) {
@@ -13162,6 +13204,7 @@ mod tests {
                                 .collect::<Vec<_>>();
                             if seen.contains(&blob) {
                                 continue;
+                primary_key: Default::default(),
                             } else {
                                 seen.insert(blob.clone());
                             }
@@ -13204,7 +13247,6 @@ mod tests {
                     if !expected_keys.is_empty() {
                         let delete_idx = rng.next_u64() as usize % expected_keys.len();
                         let key_to_delete = expected_keys[delete_idx].clone();
-                primary_key: Default::default(),
 
                         if print_progress {
                             tracing::info!("delete {}/{}, seed: {seed}", i + 1, operations);
@@ -13572,6 +13614,7 @@ mod tests {
                     },
                     pager.deref(),
                 )
+                primary_key: Default::default(),
                 .unwrap();
                 run_until_done(
                     || cursor.insert(&BTreeKey::new_index_key(record.as_record_ref())),
@@ -13614,7 +13657,6 @@ mod tests {
                     },
                     pager.deref(),
                 )
-                primary_key: Default::default(),
                 .unwrap();
                 if matches!(seek_result, SeekResult::TryAdvance) {
                     tryadvance_reinserts += 1;
@@ -15539,6 +15581,7 @@ mod tests {
             pager.deref(),
         )
         .unwrap();
+            primary_key: Default::default(),
         assert_eq!(found, SeekResult::Found);
         run_until_done(|| cursor.delete(), pager.deref()).unwrap();
 
@@ -15581,7 +15624,6 @@ mod tests {
         for shape in PADDED_INDEX_SHAPES {
             let (pager, mut cursor) = padded_index(PADDED_INDEX_KEY_COUNT, shape);
 
-            primary_key: Default::default(),
             run_until_done(|| cursor.last(), pager.deref()).unwrap();
             let mut start_key = PADDED_INDEX_KEY_COUNT - 1;
             assert_eq!(read_index_key_i64(&mut cursor, pager.deref()), start_key);
@@ -15749,6 +15791,7 @@ mod tests {
             "{shape:?}: the tree has only {depth} levels"
         );
         (pager, cursor)
+            primary_key: Default::default(),
     }
 
     /// Reads column 0 (`k`) of the current index entry.
@@ -15791,7 +15834,6 @@ mod tests {
         pager: &Arc<Pager>,
         expected: impl IntoIterator<Item = i64>,
     ) {
-            primary_key: Default::default(),
         let mut observed = Vec::new();
         run_until_done(|| cursor.rewind(), pager.deref()).unwrap();
         while cursor.has_record() {
@@ -16970,6 +17012,7 @@ mod tests {
                 )
                 .unwrap()
             };
+                primary_key: Default::default(),
             let insert = |writer: &mut BTreeCursor, k: i64| {
                 seek_writer(writer, k);
                 let record = key(k);
@@ -17012,7 +17055,6 @@ mod tests {
             // Inserting 1000 doesn't split the first leaf, but the peer is
             // restored onto the divider cell after the deleted key (an
             // interior page). Inserting 1..=9 then splits the first leaf.
-                primary_key: Default::default(),
             insert(&mut writer, 1000);
             assert_eq!(peer_key(&mut peer), None);
             assert!(!peer.stack.top_ref().get_contents().is_leaf());
