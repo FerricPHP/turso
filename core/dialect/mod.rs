@@ -67,7 +67,7 @@ use crate::ast::{self, Cmd, CreateTableBody, Privilege, QualifiedName, Stmt};
 use crate::{
     function::ScalarFunc,
     namespace::NamespaceId,
-    schema::{BTreeTable, Schema, Trigger},
+    schema::{BTreeTable, Schema, Table, Trigger},
     security::{policy::RowPolicy, roles::RoleId},
     trigger_body::TriggerBodyBuilder,
     vdbe::Register,
@@ -224,7 +224,11 @@ impl dyn Dialect {
     /// read from the file. Called when a database is opened and on every
     /// schema rebuild.
     pub fn new_schema(&self) -> Result<Schema> {
-        Ok(crate::schema::builtin::schema_builder(self.ident_rules())?
+        let mut builder = crate::schema::builtin::schema_builder(self.ident_rules())?;
+        for (name, table) in self.tables()? {
+            builder = builder.table(Arc::clone(name), Arc::clone(table));
+        }
+        Ok(builder
             .supports_namespaces(self.facts().schema.supports_namespaces)
             .default_namespaces(self.facts().schema.default_namespaces)
             .foreign_key_order(self.facts().foreign_keys.order)
@@ -375,6 +379,11 @@ pub trait Dialect: Send + Sync + 'static {
     ) -> Result<StoredRewrite>;
 
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions;
+
+    /// The virtual tables, by name, that every schema of a database has beside the engine's
+    /// own, such as a `pragma_*` table that the engine doesn't have. All schemas share them.
+    /// SQLite and PostgreSQL have none.
+    fn tables(&self) -> Result<&'static [(Arc<str>, Arc<Table>)]>;
 
     /// Resolve a function name in user SQL to the engine's function IR.
     ///

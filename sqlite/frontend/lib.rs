@@ -15,7 +15,7 @@ use turso_core::dialect::{
     DialectTyper, ExistsQuery, Refusal, ResultAliases, ScalarFuncContext, SqliteCatalog,
     Visibility, SQLITE_FACTS,
 };
-use turso_core::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, Trigger};
+use turso_core::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, Table, Trigger};
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
 use turso_core::trigger_body::TriggerBodyBuilder;
 use turso_core::{
@@ -170,6 +170,10 @@ impl Dialect for SqliteDialect {
 
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
         options
+    }
+
+    fn tables(&self) -> Result<&'static [(Arc<str>, Arc<Table>)]> {
+        Ok(&[])
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {

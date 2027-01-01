@@ -404,6 +404,10 @@ impl Dialect for PostgresDialect {
         register_catalog_modules(options)
     }
 
+    fn tables(&self) -> Result<&'static [(Arc<str>, Arc<Table>)]> {
+        Ok(&[])
+    }
+
     /// None: the typer chooses each call's function from pg_proc.
     fn resolve_function(&self, _name: &str, _arg_count: usize) -> Result<Option<Func>> {
         Ok(None)

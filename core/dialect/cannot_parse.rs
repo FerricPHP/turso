@@ -13,7 +13,7 @@ use crate::dialect::{
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
-use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, Trigger};
+use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, Table, Trigger};
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
 use crate::trigger_body::TriggerBodyBuilder;
@@ -153,6 +153,10 @@ impl Dialect for DialectThatCannotParse {
 
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
         options
+    }
+
+    fn tables(&self) -> Result<&'static [(Arc<str>, Arc<Table>)]> {
+        Ok(&[])
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
