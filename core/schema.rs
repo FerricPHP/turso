@@ -5713,14 +5713,32 @@ impl BTreeTable {
     /// Whether `index` is the automatic index that enforces this table's
     /// PRIMARY KEY. An INTEGER PRIMARY KEY is the rowid and has no such index.
     pub fn is_primary_key_index(&self, index: &Index) -> bool {
+        let key = self.unique_sets.iter().find(|set| set.is_primary_key);
+        // A UNIQUE of the same columns with another collation is another index.
+        let has_collation = |at: usize, column: &IndexColumn| {
+            let of_key = key.and_then(|key| key.columns.get(at)?.collation);
+            match of_key {
+                Some(collation) => column.collation == CollationSeq::Text(collation),
+                None => {
+                    column.explicit_collation.is_none() || {
+                        let of_column = self.columns.get(column.pos_in_table);
+                        of_column.is_some_and(|c| c.collation() == column.collation)
+                    }
+                }
+            }
+        };
         self.get_rowid_alias_column().is_none()
             && index.enforces_constraint()
             && index.columns.len() == self.primary_key_columns.len()
-            && index.columns.iter().zip(&self.primary_key_columns).all(
-                |(index_col, (pk_col, _))| {
+            && index
+                .columns
+                .iter()
+                .zip(&self.primary_key_columns)
+                .enumerate()
+                .all(|(at, (index_col, (pk_col, _)))| {
                     crate::schema::ident::same(self.name.rules(), &index_col.name, pk_col)
-                },
-            )
+                        && has_collation(at, index_col)
+                })
     }
 
     pub(crate) fn has_virtual_columns(&self) -> bool {
