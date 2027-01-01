@@ -343,7 +343,6 @@ impl Connection {
         &self,
         alias: &str,
         db: &Database,
-        pager: &Pager,
     ) -> Result<()> {
         // Reject incompatible journal modes for initialized attached databases:
         // we cannot silently convert the header (the user may have attached read-only).
@@ -354,20 +353,6 @@ impl Connection {
                 "cannot attach database '{alias}': main database uses {main_mode} journal mode \
                  but attached database uses {attached_mode}. Both must use the same journal mode."
             )));
-        }
-
-        // Reject mismatched page sizes: ephemeral tables and cross-database
-        // operations assume a uniform page size across all attached databases.
-        let main_pager = self.pager.load();
-        if let (Some(main_ps), Some(attached_ps)) =
-            (main_pager.get_page_size(), pager.get_page_size())
-        {
-            if main_ps != attached_ps {
-                return Err(LimboError::InvalidArgument(format!(
-                    "cannot attach database '{alias}': page size mismatch \
-                     (main={main_ps:?}, attached={attached_ps:?})"
-                )));
-            }
         }
 
         Ok(())
@@ -490,7 +475,6 @@ impl Connection {
                         main_db_flags,
                         io,
                         self.db.dialect(),
-                        self.get_page_size(),
                     )?;
                     let attached_is_fresh = !db.initialized();
                     if !is_memory_db {
@@ -519,7 +503,7 @@ impl Connection {
                     ));
 
                     if !init.attached_is_fresh {
-                        self.reject_initialized_attach_mismatches(&init.alias, &init.db, &pager)?;
+                        self.reject_initialized_attach_mismatches(&init.alias, &init.db)?;
                         *state = AttachDatabaseState::Publish {
                             alias: init.alias.clone(),
                             db: init.db.clone(),

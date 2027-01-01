@@ -2045,7 +2045,6 @@ impl Connection {
         main_db_flags: OpenFlags,
         io: Arc<dyn IO>,
         dialect: Arc<dyn crate::Dialect>,
-        page_size: PageSize,
     ) -> Result<(Arc<Database>, Option<EncryptionKey>)> {
         let opts = OpenOptions::parse(uri)?;
         let mut flags = opts.get_flags()?;
@@ -2065,8 +2064,7 @@ impl Connection {
             crate::OpenOptions::new(dialect)
                 .flags(flags)
                 .db_opts(db_opts)
-                .encryption(encryption_opts)
-                .page_size(page_size),
+                .encryption(encryption_opts),
         )?;
         if let Some(modeof) = opts.modeof {
             let perms = std::fs::metadata(modeof).map_err(|e| io_error(e, "metadata"))?;
@@ -3083,6 +3081,11 @@ impl Connection {
                     .is_readonly()
             }
         }
+    }
+
+    /// The next VACUUM writes pages of the size that the database has.
+    pub fn forget_next_page_size(&self) {
+        self.next_page_size.store(0, Ordering::SeqCst);
     }
 
     /// Reset the page size for the current connection.
