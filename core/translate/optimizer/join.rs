@@ -55,6 +55,9 @@ pub(crate) struct JoinPlanningContext<'a> {
     pub(super) cost_limit: Option<Cost>,
     /// Whether this table read may build an automatic index.
     pub(super) allow_automatic_index: bool,
+    /// Whether the statement changes the rows that it finds. It doesn't scan an index in place of
+    /// the table then (WHERE_ONEPASS_DESIRED).
+    pub(super) is_for_write: bool,
     pub(super) resolver: &'a Resolver<'a>,
     pub schema: &'a Schema,
     pub(super) analyze_stats: &'a AnalyzeStats,
@@ -1400,6 +1403,7 @@ fn compute_best_join_order<'a>(
             maybe_order_target,
             cost_limit: None,
             allow_automatic_index: resolver.automatic_index,
+            is_for_write: false,
             resolver,
             schema,
             analyze_stats,

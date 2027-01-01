@@ -1314,6 +1314,7 @@ mod tests {
                 maybe_order_target: None,
                 cost_limit: None,
                 allow_automatic_index: false,
+                is_for_write: false,
                 resolver: &Resolver::empty_for_tests(),
                 schema: &empty_schema(),
                 analyze_stats: &AnalyzeStats::default(),

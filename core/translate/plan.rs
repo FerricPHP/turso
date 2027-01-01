@@ -4399,14 +4399,6 @@ impl JoinedTable {
             None
         };
 
-        if let Some(pos) = rowid_alias_pos {
-            if required_columns.is_only(pos) {
-                // If the index would be ONLY used for the rowid, don't bother.
-                // Example: SELECT id FROM t where id is a rowid alias - just scan the table.
-                return false;
-            }
-        }
-
         // Check that every required column is covered by the index
         for required_col in required_columns.iter() {
             if rowid_alias_pos == Some(required_col) {
@@ -4734,6 +4726,8 @@ pub(crate) enum Search {
     /// for each value seeks into the real index (or table, if seek by rowid).
     InSeek {
         index: Option<Arc<Index>>,
+        /// The direction in the index, for the IN values and for the rows of each.
+        iter_dir: IterationDirection,
         source: InSeekSource,
     },
 }

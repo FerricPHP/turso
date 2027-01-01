@@ -16,8 +16,8 @@ use crate::{
             RangeConstraintRef, TableConstraints,
         },
         plan::{
-            GroupBy, IterationDirection, JoinInfo, JoinedTable, Operation, Plan, Scan,
-            SimpleAggregate, TableReferences,
+            Aggregate, Distinctness, GroupBy, IterationDirection, JoinInfo, JoinedTable, Operation,
+            Plan, ResultSetColumn, Scan, SimpleAggregate, TableReferences,
         },
         planner::{table_mask_from_expr, TableMask},
     },
@@ -69,7 +69,30 @@ pub(super) enum OrderTargetPurpose {
     Distinct,
 }
 
+/// Which directions the columns of an index may have for an [OrderTarget].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Directions {
+    /// The ones of the terms, or all of them the other way around in a backward scan.
+    AsWritten,
+    /// Any, as long as all are the ones of the terms or all are not. The scan goes forwards.
+    Alike,
+    /// Any. The scan goes forwards.
+    Any,
+}
+
 impl OrderTargetPurpose {
+    /// What wherePathSatisfiesOrderBy() asks for with WHERE_GROUPBY and WHERE_DISTINCTBY.
+    fn directions(&self) -> Directions {
+        match self {
+            OrderTargetPurpose::EliminatesSort(EliminatesSortBy::Group) => Directions::Any,
+            OrderTargetPurpose::Distinct => Directions::Alike,
+            OrderTargetPurpose::EliminatesSort(
+                EliminatesSortBy::Order | EliminatesSortBy::GroupByAndOrder,
+            )
+            | OrderTargetPurpose::Extremum => Directions::AsWritten,
+        }
+    }
+
     /// Returns what each key's type must have in a typed dialect. ORDER BY needs an order. The
     /// other purposes, such as GROUP BY, need only equal keys next to each other.
     pub(super) fn key_need(&self) -> KeyRequirement {
@@ -263,6 +286,32 @@ pub(super) fn compute_order_target(
     }
 }
 
+/// The order that puts equal rows of DISTINCT next to each other: those of the query, or those of
+/// its one aggregate function with DISTINCT.
+pub(super) fn distinct_order_target(
+    result_columns: &[ResultSetColumn],
+    (distinctness, aggregates): (&Distinctness, &[Aggregate]),
+    tables: &TableReferences,
+    resolver: &Resolver,
+) -> Result<Option<OrderTarget>> {
+    let target = |exprs: &mut dyn Iterator<Item = &ast::Expr>| {
+        let exprs: Vec<_> = exprs.map(|expr| (expr, SortOrder::Asc, None)).collect();
+        OrderTarget::maybe_from_iterator(
+            exprs.into_iter(),
+            tables,
+            resolver,
+            OrderTargetPurpose::Distinct,
+        )
+    };
+    match aggregates {
+        [] if distinctness.is_distinct() => {
+            target(&mut result_columns.iter().map(|column| &column.expr))
+        }
+        [aggregate] if aggregate.is_distinct() => target(&mut aggregate.args.iter()),
+        _ => Ok(None),
+    }
+}
+
 pub(super) fn plan_groups_equal_keys(
     plan: &JoinN,
     access_methods_arena: &[AccessMethod],
@@ -430,6 +479,18 @@ pub(super) fn plan_satisfies_order_target(
                     unique_prefix: false,
                 }
             }
+            // The values come in the order of the index, and so do all rows.
+            AccessMethodParams::InSeek {
+                index, iter_dir, ..
+            } => btree_access_order_consumed(
+                table_ref,
+                *iter_dir,
+                index.as_deref(),
+                &[],
+                &table_constraints[*table_index].constraints,
+                order_target,
+                target_col_idx,
+            ),
             _ => return Ok(false),
         };
 
@@ -942,6 +1003,33 @@ pub(super) fn btree_access_order_consumed(
         .iter()
         .position(|c| c.is_rowid_alias());
 
+    let directions = order_target.purpose.directions();
+    if directions != Directions::AsWritten && iter_dir == IterationDirection::Backwards {
+        return OrderConsumption::NONE;
+    }
+    // The terms of GROUP BY and DISTINCT can come in any order, so here they come in the one of
+    // the index. (Those of several tables stay as they are.)
+    let in_order_of_index;
+    let target_columns = match index {
+        Some(index)
+            if directions != Directions::AsWritten
+                && target_columns.len() > 1
+                && target_columns
+                    .iter()
+                    .all(|column| column.table_id == table_ref.internal_id) =>
+        {
+            let mut columns = target_columns.to_vec();
+            columns.sort_by_key(|term| {
+                index_order_columns(index)
+                    .position(|column| target_matches_order_column(term, column, table_ref))
+                    .unwrap_or(usize::MAX)
+            });
+            in_order_of_index = columns;
+            &in_order_of_index[..]
+        }
+        _ => target_columns,
+    };
+
     match index {
         None => {
             // Without an index, only rowid order is available.
@@ -967,11 +1055,12 @@ pub(super) fn btree_access_order_consumed(
                     ColumnTarget::Column(col_no) => rowid_alias_col == Some(col_no),
                     ColumnTarget::Expr(_) => false,
                 };
-            let correct_order = if iter_dir == IterationDirection::Forwards {
-                rowid_target_col.order == SortOrder::Asc
-            } else {
-                rowid_target_col.order == SortOrder::Desc
-            };
+            let correct_order = directions != Directions::AsWritten
+                || if iter_dir == IterationDirection::Forwards {
+                    rowid_target_col.order == SortOrder::Asc
+                } else {
+                    rowid_target_col.order == SortOrder::Desc
+                };
             if !(is_rowid && correct_order) {
                 return OrderConsumption {
                     consumed: rowid_col_idx,
@@ -990,27 +1079,32 @@ pub(super) fn btree_access_order_consumed(
             constraints,
             order_target,
             target_columns,
-            index
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(pos, column)| IndexOrderColumn {
-                    pos_in_table: column.pos_in_table,
-                    order: column.order,
-                    nulls_order: column.nulls_order,
-                    collation: column.collation.clone(),
-                    // A virtual generated column matches only a reference
-                    // to the column, as in SQLite.
-                    expr: index
-                        .bound_key_expr(pos)
-                        .map(ast::Expr::without_typed_collate),
-                }),
+            index_order_columns(index),
             index.columns.len(),
             index.has_rowid,
             rowid_alias_col,
             index.unique,
         ),
     }
+}
+
+/// The key columns of `index`.
+fn index_order_columns(index: &Index) -> impl Iterator<Item = IndexOrderColumn<'_>> {
+    index
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(pos, column)| IndexOrderColumn {
+            pos_in_table: column.pos_in_table,
+            order: column.order,
+            nulls_order: column.nulls_order,
+            collation: column.collation.clone(),
+            // A virtual generated column matches only a reference
+            // to the column, as in SQLite.
+            expr: index
+                .bound_key_expr(pos)
+                .map(ast::Expr::without_typed_collate),
+        })
 }
 
 /// Check the order supplied by a temporary index without building its columns.
@@ -1099,6 +1193,8 @@ fn index_columns_order_consumed<'a>(
     let mut key_is_unique = unique_key;
     let mut index_columns = index_columns.enumerate();
     let mut unique_prefix = false;
+    let directions = order_target.purpose.directions();
+    let mut first_as_written = None;
     let target_is_rowid = |target_col: &ColumnOrder| match target_col.target {
         ColumnTarget::RowId => true,
         ColumnTarget::Column(col_no) => rowid_alias_col == Some(col_no),
@@ -1125,20 +1221,8 @@ fn index_columns_order_consumed<'a>(
             break;
         }
         // An IN column does not hold one value. The search reads the IN
-        // values in ascending order, so when the scan goes forwards on an ASC
-        // index column, the column gives an order like a column without a
-        // constraint.
-        // FIXME: SQLite also reads the IN values from the last to the first,
-        // for a backward scan or a DESC index column. The loop code cannot do
-        // that yet, so then the column gives no order.
-        if constraint_refs.iter().any(|constraint| {
-            constraint.index_col_pos == idx_pos
-                && constraint.is_in_key()
-                && (iter_dir == IterationDirection::Backwards
-                    || constraint.sort_order == SortOrder::Desc)
-        }) {
-            break;
-        }
+        // values in the order of the scan, so the column gives an order like
+        // a column without a constraint.
         let eq_prefix_usable = constraint_refs.iter().any(|constraint| {
             constraint.index_col_pos == idx_pos
                 && constraint.eq.is_some()
@@ -1185,15 +1269,17 @@ fn index_columns_order_consumed<'a>(
         if target_col.collation != idx_col.collation {
             break;
         }
-        let correct_order = if iter_dir == IterationDirection::Forwards {
-            target_col.order == idx_col.order
-        } else {
-            target_col.order != idx_col.order
+        let as_written = target_col.order == idx_col.order;
+        let correct_order = match directions {
+            Directions::AsWritten => as_written == (iter_dir == IterationDirection::Forwards),
+            Directions::Alike => *first_as_written.get_or_insert(as_written) == as_written,
+            Directions::Any => true,
         };
         if !correct_order {
             break;
         }
-        if !order_target.is_extremum()
+        if directions == Directions::AsWritten
+            && !order_target.is_extremum()
             && target_can_be_null(target_col, table_ref)
             && target_col.effective_nulls_order() != idx_col.nulls_order(iter_dir)
         {
@@ -1215,10 +1301,11 @@ fn index_columns_order_consumed<'a>(
     // Rowid tables keep equal secondary-index keys ordered by rowid.
     if col_idx < target_columns.len() && matched_columns == column_count && has_rowid {
         let target_col = &target_columns[col_idx];
-        let correct_order = if iter_dir == IterationDirection::Forwards {
-            target_col.order == SortOrder::Asc
-        } else {
-            target_col.order == SortOrder::Desc
+        let as_written = target_col.order == SortOrder::Asc;
+        let correct_order = match directions {
+            Directions::AsWritten => as_written == (iter_dir == IterationDirection::Forwards),
+            Directions::Alike => first_as_written.is_none_or(|first| first == as_written),
+            Directions::Any => true,
         };
         if target_col.table_id == table_ref.internal_id
             && target_is_rowid(target_col)

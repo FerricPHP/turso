@@ -5052,6 +5052,15 @@ pub enum Table {
 }
 
 impl Table {
+    /// `hint` as it counts for this table. NOT INDEXED means nothing to a WITHOUT ROWID table: its
+    /// rows are in an index themselves (whereLoopAddBtree()).
+    pub(crate) fn index_hint(&self, hint: Option<ast::Indexed>) -> Option<ast::Indexed> {
+        hint.filter(|hint| {
+            !matches!(hint, ast::Indexed::NotIndexed)
+                || !matches!(self, Table::BTree(table) if !table.has_rowid)
+        })
+    }
+
     pub(crate) fn get_root_page(&self) -> crate::Result<i64> {
         match self {
             Table::BTree(table) => Ok(table.root_page),
@@ -5670,6 +5679,27 @@ impl BTreeTable {
             );
         }
         Ok(column)
+    }
+
+    /// The size of a row as SQLite guesses it, in units of 4 bytes (estimateTableWidth()).
+    pub fn row_width(&self) -> u32 {
+        let columns: u32 = self.columns.iter().map(Column::width).sum();
+        columns + u32::from(self.get_rowid_alias_column().is_none())
+    }
+
+    /// The size of an entry of `index`, which is of this table, in units of 4 bytes
+    /// (estimateIndexWidth()).
+    pub fn entry_width(&self, index: &Index) -> u32 {
+        let columns = index
+            .entry_columns()
+            .map(|column| match column.expression() {
+                Some(_) => 1,
+                None => self
+                    .columns
+                    .get(column.pos_in_table)
+                    .map_or(1, Column::width),
+            });
+        columns.sum::<u32>() + u32::from(index.has_rowid)
     }
 
     pub fn get_rowid_alias_column(&self) -> Option<(usize, &Column)> {
@@ -8189,6 +8219,47 @@ impl Column {
     #[inline]
     pub fn affinity(&self) -> Affinity {
         self.info.affinity()
+    }
+
+    /// The size of a value as SQLite guesses it from the declared type, in units of 4 bytes
+    /// (sqlite3AffinityType()).
+    fn width(&self) -> u32 {
+        let name = self.ty_str.as_bytes();
+        if name.is_empty()
+            || !matches!(self.affinity(), Affinity::Text | Affinity::Blob)
+            || name.eq_ignore_ascii_case(b"ANY")
+        {
+            return 1;
+        }
+        let after_char = name
+            .windows(4)
+            .rposition(|part| part.eq_ignore_ascii_case(b"CHAR"))
+            .map(|at| &name[at + 4..]);
+        let is_sized_blob = || {
+            self.affinity() == Affinity::Blob
+                && !self.ty_params.is_empty()
+                && name.len() >= 4
+                && name[name.len() - 4..].eq_ignore_ascii_case(b"BLOB")
+        };
+        let Some(rest) = after_char.or_else(|| is_sized_blob().then_some(&[][..])) else {
+            // About 20 bytes.
+            return 5;
+        };
+        // The first number after CHAR or BLOB.
+        let first_number = |text: &[u8]| {
+            let start = text.iter().position(u8::is_ascii_digit)?;
+            let digits = text[start..].iter().take_while(|c| c.is_ascii_digit());
+            let number = digits.fold(0u64, |n, c| {
+                n.saturating_mul(10).saturating_add(u64::from(c - b'0'))
+            });
+            // (A number that is too large for an int counts as none.)
+            Some(u32::try_from(number).ok().filter(|n| *n <= i32::MAX as u32))
+        };
+        let size = first_number(rest).or_else(|| {
+            let mut params = self.ty_params.iter();
+            params.find_map(|param| first_number(param.to_string().as_bytes()))
+        });
+        (size.flatten().unwrap_or(0) / 4 + 1).min(255)
     }
 
     pub(crate) fn new_default_text(

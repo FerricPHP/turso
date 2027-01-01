@@ -2,7 +2,7 @@ use super::{
     emitter::Resolver,
     expr_context::{ExprContext, ExprProperties, TableMetadata},
     plan::{
-        DeletePlan, Distinctness, GroupBy, InSeekSource, IterationDirection, JoinInfo,
+        Aggregate, DeletePlan, Distinctness, GroupBy, InSeekSource, IterationDirection, JoinInfo,
         JoinOrderMember, JoinOrigin, JoinType, JoinedTable, MinMaxDef, MultiIndexBranch,
         MultiIndexScanOp, Operation, Plan, Search, SeekDef, SeekKey, SelectPlan, SetOperation,
         SimpleAggregate, TablePlanEstimate, TableReferences, UnmatchedRightRowsPlan, UpdatePlan,
@@ -76,8 +76,9 @@ use join::{
 };
 use lift_common_subexpressions::rewrite_or_terms;
 use order::{
-    compute_order_target, plan_groups_equal_keys, plan_satisfies_order_target,
-    simple_aggregate_order_target, EliminatesSortBy, OrderTargetPurpose,
+    compute_order_target, distinct_order_target, plan_groups_equal_keys,
+    plan_satisfies_order_target, simple_aggregate_order_target, EliminatesSortBy,
+    OrderTargetPurpose,
 };
 use rustc_hash::FxHashMap as HashMap;
 use smallvec::SmallVec;
@@ -1546,6 +1547,7 @@ fn choose_select_table_plan(
         &mut plan.order_by,
         &mut plan.group_by,
         plan.simple_aggregate.as_ref(),
+        (&plan.distinctness, &plan.aggregates),
         &plan.non_from_clause_subqueries,
         &mut plan.limit,
         &mut plan.offset,
@@ -1554,7 +1556,7 @@ fn choose_select_table_plan(
         // Every row the WHERE clause keeps reaches the LIMIT unless an aggregate or DISTINCT
         // comes between.
         !plan.distinctness.is_distinct() && plan.aggregates.is_empty(),
-        true,
+        false,
     )?;
     keep_distinct_on_if_order_by_was_removed(plan, distinct_on_order_by);
 
@@ -3161,6 +3163,7 @@ fn optimize_table_access(
         order_by,
         group_by,
         simple_aggregate,
+        (&Distinctness::NonDistinct, &[]),
         subqueries,
         limit,
         offset,
@@ -3168,7 +3171,7 @@ fn optimize_table_access(
         None,
         true,
         // FIXME: UPDATE and DELETE do not use an IN column in a seek key yet.
-        false,
+        true,
     )?
     else {
         return Ok(None);
@@ -3196,13 +3199,14 @@ fn find_table_access_plan(
     order_by: &mut Vec<(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)>,
     group_by: &mut Option<Box<GroupBy>>,
     simple_aggregate: Option<&SimpleAggregate>,
+    distinct: (&Distinctness, &[Aggregate]),
     subqueries: &[NonFromClauseSubquery],
     limit: &mut Option<Box<Expr>>,
     offset: &mut Option<Box<Expr>>,
     initial_input_cardinality: f64,
     cost_limit: Option<Cost>,
     rows_pass_through: bool,
-    in_seek_keys: bool,
+    is_for_write: bool,
 ) -> Result<Option<TableAccessPlan>> {
     // When optimizer_params feature is enabled, use lazily-loaded params (cached process-wide).
     // Otherwise, use the compile-time static for zero overhead.
@@ -3389,6 +3393,9 @@ fn find_table_access_plan(
     };
     let maybe_order_target = match simple_aggregate_target {
         Some(target) => Some(target),
+        None if order_by.is_empty() && group_by.is_none() => {
+            distinct_order_target(result_columns, distinct, table_references, resolver)?
+        }
         None => compute_order_target(
             order_by,
             group_by.as_deref_mut(),
@@ -3416,7 +3423,7 @@ fn find_table_access_plan(
         .zip(constraints_per_table.iter_mut())
     {
         let is_outer = table.join_info.as_ref().is_some_and(JoinInfo::is_outer);
-        if !in_seek_keys || is_outer || has_right_or_full_join {
+        if is_for_write || is_outer || has_right_or_full_join {
             constraints.remove_in_seek_keys();
         }
     }
@@ -3436,6 +3443,7 @@ fn find_table_access_plan(
         maybe_order_target: maybe_order_target.as_ref(),
         cost_limit,
         allow_automatic_index: resolver.automatic_index,
+        is_for_write,
         resolver,
         schema,
         analyze_stats: &schema.analyze_stats,
@@ -3781,13 +3789,18 @@ fn operation_for_unmatched_right_rows(
             )
         }
         AccessMethodParams::InSeek {
+            iter_dir,
             index,
             affinity,
             where_term_idx,
         } => {
             let source = in_seek_source(&original_where_clause[where_term_idx].expr, affinity)?;
             where_clause_for_unmatched_rows[where_term_idx].consumed = true;
-            Ok(Operation::Search(Search::InSeek { index, source }))
+            Ok(Operation::Search(Search::InSeek {
+                index,
+                iter_dir,
+                source,
+            }))
         }
         AccessMethodParams::MultiIndexScan {
             branches,
@@ -4233,6 +4246,7 @@ fn apply_table_access_plan(
                     )?;
             }
             AccessMethodParams::InSeek {
+                iter_dir,
                 index,
                 affinity,
                 where_term_idx,
@@ -4254,6 +4268,7 @@ fn apply_table_access_plan(
                 table_references.joined_tables_mut()[table_idx].op =
                     Operation::Search(Search::InSeek {
                         index: index.clone(),
+                        iter_dir: *iter_dir,
                         source,
                     });
             }

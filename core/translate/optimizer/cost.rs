@@ -1,5 +1,5 @@
 use crate::ast;
-use crate::schema::Index;
+use crate::schema::{BTreeTable, Index};
 use crate::stats::AnalyzeStats;
 use crate::sync::Arc;
 use crate::translate::expr::{walk_expr, WalkControl};
@@ -120,6 +120,55 @@ pub(super) fn rows_per_leaf_page_for_index(
         has_rowid_alias,
         rows_per_table_page,
     )
+}
+
+/// 10 times the base 2 logarithm of `x`, as SQLite rounds it (sqlite3LogEst()).
+fn log_est(mut x: u32) -> i32 {
+    if x < 2 {
+        return 0;
+    }
+    let mut y = 30;
+    while x < 8 {
+        y -= 10;
+        x <<= 1;
+    }
+    while x > 15 {
+        y += 10;
+        x >>= 1;
+    }
+    [0, 2, 3, 5, 6, 7, 8, 9][(x & 7) as usize] + y
+}
+
+/// The cost of each row in a scan of all rows of `table`, as [log_est] of it: of the table, or of
+/// an index that has all columns of the query (whereLoopAddBtree()).
+fn scanned_row_cost(table: &BTreeTable, index: Option<&Index>) -> i32 {
+    let width = match index {
+        Some(index) => table.entry_width(index),
+        None if table.has_rowid => return 16,
+        // The index of the PRIMARY KEY, which has all columns and no rowid.
+        None => table.row_width() - 1,
+    };
+    1 + 15 * log_est(4 * width) / log_est(4 * table.row_width()).max(1)
+}
+
+/// What a scan of `index`, which has all columns of the query, costs for each row compared to a
+/// scan of the table, and whether SQLite takes it also when it gives the rows no order.
+pub(super) fn covering_scan_factor(table: &BTreeTable, index: &Index) -> (f64, bool) {
+    if index.root_page == table.root_page {
+        // It is the table itself, as the index of its PRIMARY KEY.
+        return (1.0, false);
+    }
+    let of_index = scanned_row_cost(table, Some(index));
+    let of_table = scanned_row_cost(table, None);
+    let is_taken = if table.has_rowid {
+        log_est(4 * table.entry_width(index)) < log_est(4 * table.row_width())
+    } else {
+        // Of two that cost the same it has the one that it checks first on a write.
+        of_index < of_table || (of_index == of_table && !table.checks_primary_key_before(index))
+    };
+    let factor = f64::from(of_index - of_table) / 10.0;
+    let before_the_table = if of_index == of_table { 0.999 } else { 1.0 };
+    (factor.exp2() * before_the_table, is_taken)
 }
 
 /// Estimate IO and CPU cost for a full table scan.

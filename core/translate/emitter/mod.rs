@@ -39,7 +39,7 @@ use crate::security::permission::RequiredPermissions;
 use crate::security::roles::RoleId;
 use crate::statement::StatementOrigin;
 use crate::translate::fkeys::FkActionCompileStack;
-use crate::translate::plan::{ColumnMask, QueryDestination};
+use crate::translate::plan::{ColumnMask, IterationDirection, QueryDestination};
 use crate::translate::trigger_exec::{TriggerBodies, TriggerFactory};
 use crate::vdbe::{
     affinity::Affinity,
@@ -1245,6 +1245,10 @@ pub(super) struct InSeekMetadata {
     pub(super) ephemeral_cursor_id: CursorID,
     pub(super) outer_loop_start: BranchOffset,
     pub(super) next_val_label: BranchOffset,
+    /// Whether the loop reads the values from the largest to the smallest one.
+    pub(super) backwards: bool,
+    /// The direction of the loop over the rows of a value.
+    pub(super) iter_dir: IterationDirection,
 }
 
 impl<'a> TranslateCtx<'a> {

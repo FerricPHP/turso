@@ -14,6 +14,7 @@ pub(super) fn emit_in_seek_start(
     resolver: &Resolver<'_>,
     index: Option<&Arc<Index>>,
     source: &InSeekSource,
+    iter_dir: IterationDirection,
     table_cursor_id: Option<CursorID>,
     index_cursor_id: Option<CursorID>,
     loop_start: BranchOffset,
@@ -24,10 +25,10 @@ pub(super) fn emit_in_seek_start(
     program.emit_insn(Insn::NullRow {
         cursor_id: source_cursor_id,
     });
-    program.emit_insn(Insn::Rewind {
-        cursor_id: source_cursor_id,
-        pc_if_empty: loop_end,
-    });
+    // The values come in the order that they have in the index.
+    let is_descending = index.is_some_and(|index| index.columns[0].order == SortOrder::Desc);
+    let backwards = is_descending != (iter_dir == IterationDirection::Backwards);
+    emit_first_value(program, source_cursor_id, backwards, loop_end);
 
     let outer_loop_start = program.allocate_label();
     program.preassign_label_to_next_insn(outer_loop_start);
@@ -43,21 +44,47 @@ pub(super) fn emit_in_seek_start(
     } else {
         let index_cursor_id =
             index_cursor_id.expect("an indexed IN search must have an index cursor");
-        program.emit_insn(Insn::SeekGE {
-            cursor_id: index_cursor_id,
-            start_reg: seek_reg,
-            num_regs: 1,
-            target_pc: next_value,
-            is_index: true,
-            eq_only: false,
-            null_matching_mask: Default::default(),
+        let (cursor_id, start_reg, num_regs) = (index_cursor_id, seek_reg, 1);
+        let (is_index, eq_only) = (true, false);
+        let null_matching_mask = Default::default();
+        let target_pc = next_value;
+        let goes_forwards = iter_dir == IterationDirection::Forwards;
+        program.emit_insn(if goes_forwards {
+            Insn::SeekGE {
+                is_index,
+                cursor_id,
+                start_reg,
+                num_regs,
+                target_pc,
+                eq_only,
+                null_matching_mask,
+            }
+        } else {
+            Insn::SeekLE {
+                is_index,
+                cursor_id,
+                start_reg,
+                num_regs,
+                target_pc,
+                eq_only,
+                null_matching_mask,
+            }
         });
         program.preassign_label_to_next_insn(loop_start);
-        program.emit_insn(Insn::IdxGT {
-            cursor_id: index_cursor_id,
-            start_reg: seek_reg,
-            num_regs: 1,
-            target_pc: next_value,
+        program.emit_insn(if goes_forwards {
+            Insn::IdxGT {
+                cursor_id,
+                start_reg,
+                num_regs,
+                target_pc,
+            }
+        } else {
+            Insn::IdxLT {
+                cursor_id,
+                start_reg,
+                num_regs,
+                target_pc,
+            }
         });
         if let Some(table_cursor_id) = table_cursor_id {
             program.emit_deferred_seek(index_cursor_id, table_cursor_id);
@@ -68,11 +95,34 @@ pub(super) fn emit_in_seek_start(
         ephemeral_cursor_id: source_cursor_id,
         outer_loop_start,
         next_val_label: next_value,
+        backwards,
+        iter_dir,
     })
+}
+
+/// Go to the first IN value, or to `if_empty` if there is none.
+fn emit_first_value(
+    program: &mut ProgramBuilder,
+    cursor_id: CursorID,
+    backwards: bool,
+    if_empty: BranchOffset,
+) {
+    program.emit_insn(if backwards {
+        Insn::Last {
+            cursor_id,
+            pc_if_empty: if_empty,
+        }
+    } else {
+        Insn::Rewind {
+            cursor_id,
+            pc_if_empty: if_empty,
+        }
+    });
 }
 
 /// Emit the start of the loop over the IN values of a seek key whose IN column
 /// is at `key_pos`. The loop ends at `loop_end` when there are no more values.
+/// It reads the values in the order of the scan, which goes in the direction `iter_dir`.
 /// The seek that follows reads the current value from the returned cursor.
 pub(super) fn emit_in_values_loop_start(
     program: &mut ProgramBuilder,
@@ -81,20 +131,24 @@ pub(super) fn emit_in_values_loop_start(
     index: Option<&Arc<Index>>,
     source: &InSeekSource,
     key_pos: usize,
+    iter_dir: IterationDirection,
     loop_end: BranchOffset,
 ) -> Result<InSeekMetadata> {
     let source_cursor_id =
         open_in_seek_source_cursor(program, table_references, resolver, index, source, key_pos)?;
-    program.emit_insn(Insn::Rewind {
-        cursor_id: source_cursor_id,
-        pc_if_empty: loop_end,
-    });
+    let is_descending = index
+        .and_then(|index| index.columns.get(key_pos))
+        .is_some_and(|column| column.order == SortOrder::Desc);
+    let backwards = is_descending != (iter_dir == IterationDirection::Backwards);
+    emit_first_value(program, source_cursor_id, backwards, loop_end);
     let outer_loop_start = program.allocate_label();
     program.preassign_label_to_next_insn(outer_loop_start);
     Ok(InSeekMetadata {
         ephemeral_cursor_id: source_cursor_id,
         outer_loop_start,
         next_val_label: program.allocate_label(),
+        backwards,
+        iter_dir,
     })
 }
 
@@ -242,18 +296,35 @@ pub(super) fn emit_in_seek_end(
     if let Some(index_cursor_id) = index_cursor_id {
         // An index key can identify more than one row. The inner loop reads all
         // matching rows before the outer loop advances to the next `IN` value.
-        program.emit_insn(Insn::Next {
-            cursor_id: index_cursor_id,
-            pc_if_next: loop_start,
-            fullscan: false,
-            is_index: false,
+        program.emit_insn(match meta.iter_dir {
+            IterationDirection::Forwards => Insn::Next {
+                cursor_id: index_cursor_id,
+                pc_if_next: loop_start,
+                fullscan: false,
+                is_index: false,
+            },
+            IterationDirection::Backwards => Insn::Prev {
+                cursor_id: index_cursor_id,
+                pc_if_prev: loop_start,
+                fullscan: false,
+                is_index: false,
+            },
         });
     }
     program.preassign_label_to_next_insn(meta.next_val_label);
-    program.emit_insn(Insn::Next {
-        cursor_id: meta.ephemeral_cursor_id,
-        pc_if_next: meta.outer_loop_start,
-        fullscan: false,
-        is_index: false,
+    program.emit_insn(if meta.backwards {
+        Insn::Prev {
+            cursor_id: meta.ephemeral_cursor_id,
+            pc_if_prev: meta.outer_loop_start,
+            fullscan: false,
+            is_index: false,
+        }
+    } else {
+        Insn::Next {
+            cursor_id: meta.ephemeral_cursor_id,
+            pc_if_next: meta.outer_loop_start,
+            fullscan: false,
+            is_index: false,
+        }
     });
 }

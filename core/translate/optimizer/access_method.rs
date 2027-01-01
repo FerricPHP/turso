@@ -18,7 +18,9 @@ use crate::translate::optimizer::constraints::{
     partial_index_predicate_terms, BinaryExprSide, Constraint, ConstraintOperator,
     RangeConstraintRef,
 };
-use crate::translate::optimizer::cost::{rows_per_leaf_page_for_index, RowCountEstimate};
+use crate::translate::optimizer::cost::{
+    covering_scan_factor, rows_per_leaf_page_for_index, RowCountEstimate,
+};
 use crate::translate::optimizer::cost_params::CostModelParams;
 use crate::translate::plan::{
     plan_has_outer_scope_dependency, BitSet, HashJoinKey, HashJoinType, JoinInfo, JoinOrigin,
@@ -145,6 +147,7 @@ pub(crate) enum AccessMethodParams {
     },
     /// IN-list driven index seek.
     InSeek {
+        iter_dir: IterationDirection,
         index: Option<Arc<Index>>,
         affinity: Affinity,
         where_term_idx: usize,
@@ -295,6 +298,7 @@ impl AccessMethodSearch<'_, '_> {
             available_indexes,
             analyze_stats,
             params,
+            is_for_write,
             ..
         } = *planning_context;
         let keeps_right_rows = rhs_table
@@ -509,22 +513,23 @@ impl AccessMethodSearch<'_, '_> {
             if index_info.is_none() && !is_index_ordered {
                 continue;
             }
-            // An index with every column of a WITHOUT ROWID table is as wide as
-            // the table. SQLite then scans the one it has first in its list, where
-            // it also checks them on a write.
-            if has_rowid_candidate
-                && !is_index_ordered
-                && usable_constraint_refs.is_empty()
-                && candidate.index.as_ref().is_some_and(|index| {
-                    rhs_table.btree().is_some_and(|table| {
-                        !table.has_rowid
-                            && index.entry_columns_len() == table.columns().len()
-                            && table.checks_primary_key_before(index)
-                    })
-                })
-            {
-                continue;
-            }
+            // What the scan of a whole index costs that has all columns of the query,
+            // compared to a scan of the table.
+            let covering_scan = match (&candidate.index, &rhs_table.table) {
+                (Some(index), Table::BTree(table))
+                    if usable_constraint_refs.is_empty()
+                        && index_info.is_some_and(|info| info.covering) =>
+                {
+                    let (factor, is_taken) = covering_scan_factor(table, index);
+                    let is_taken = is_taken && !(is_for_write && table.has_rowid);
+                    let is_partial = index.where_clause.is_some();
+                    if has_rowid_candidate && !is_index_ordered && !is_partial && !is_taken {
+                        continue;
+                    }
+                    Some(factor)
+                }
+                _ => None,
+            };
 
             let analyze_ctx = AnalyzeCtx {
                 rhs_table,
@@ -558,8 +563,12 @@ impl AccessMethodSearch<'_, '_> {
                 }
                 None => (table_rows.rows, table_rows.btree_depth),
             };
-            let cost = match index_info {
-                Some(index_info) => estimate_seek_cost(
+            let cost = match (covering_scan, index_info) {
+                (Some(factor), _) => {
+                    let rows = *candidate_base_row_count;
+                    Cost(estimate_scan_cost(rows, input_cardinality, params).0 * factor)
+                }
+                (None, Some(index_info)) => estimate_seek_cost(
                     index_info,
                     &rhs_constraints.constraints,
                     &usable_constraint_refs,
@@ -570,7 +579,7 @@ impl AccessMethodSearch<'_, '_> {
                     params,
                     Some(&analyze_ctx),
                 ),
-                None => estimate_cost_for_scan_or_seek(
+                (None, None) => estimate_cost_for_scan_or_seek(
                     None,
                     &rhs_constraints.constraints,
                     &usable_constraint_refs,
@@ -841,11 +850,38 @@ impl AccessMethodSearch<'_, '_> {
             BranchReadMode::FullRow,
         )?
         .map(|chosen| -> Result<AccessMethod> {
+            // The IN values can come in either order.
+            let gives_order = |target: &OrderTarget, iter_dir| {
+                let index = chosen.index.as_deref();
+                btree_access_order_consumed(
+                    self.rhs_table,
+                    iter_dir,
+                    index,
+                    &[],
+                    &self.rhs_constraints.constraints,
+                    target,
+                    0,
+                )
+                .satisfies(target, self.rhs_table.internal_id, || true)
+            };
+            let goes_backwards = self
+                .planning_context
+                .maybe_order_target
+                .is_some_and(|target| {
+                    !gives_order(target, IterationDirection::Forwards)
+                        && gives_order(target, IterationDirection::Backwards)
+                });
+            let iter_dir = if goes_backwards {
+                IterationDirection::Backwards
+            } else {
+                IterationDirection::Forwards
+            };
             Ok(AccessMethod {
                 cost: chosen.cost,
                 estimated_rows_per_outer_row: chosen.estimated_rows_per_outer_row,
                 consumed_where_terms: iter::once(chosen.constraint_idx).try_collect()?,
                 params: AccessMethodParams::InSeek {
+                    iter_dir,
                     index: chosen.index,
                     affinity: chosen.affinity,
                     where_term_idx: chosen.constraint_idx,
@@ -1038,19 +1074,22 @@ impl AccessMethodSearch<'_, '_> {
             .join_info
             .as_ref()
             .is_some_and(JoinInfo::keeps_right_rows);
-        let uses_full_table_scan = matches!(
+        let scans_all_rows = matches!(
             &best_access_method.params,
             AccessMethodParams::BTreeTable {
-                index: None,
+                index,
                 build_index: false,
                 constraint_refs,
                 ..
             } if constraint_refs.is_empty()
+                && index
+                    .as_ref()
+                    .is_none_or(|index| rhs_table.index_is_covering(index))
         );
         // SQLite does not build this temporary index for the right table of a RIGHT or FULL JOIN.
         // The unmatched-row pass must scan the preserved source after the main loop.
         if rhs_table.indexed.is_none()
-            && uses_full_table_scan
+            && scans_all_rows
             && !lhs_mask.is_empty()
             && !keeps_right_rows
             && allow_automatic_index

@@ -334,7 +334,7 @@ pub(super) fn bind_update(
     )?;
 
     // Extract OR conflict clause and INDEXED BY before borrowing body mutably
-    let indexed = body.indexed.take();
+    let indexed = table.index_hint(body.indexed.take());
 
     let target_table = JoinedTable {
         table: table.as_ref().clone(),

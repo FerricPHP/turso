@@ -422,6 +422,7 @@ fn bind_delete_clauses(
     } else {
         crate::bail_parse_error!("Table is neither a virtual table nor a btree table");
     };
+    let indexed = table.index_hint(indexed);
     let joined_tables = vec![JoinedTable {
         op: Operation::default_scan_for(&table),
         unmatched_right_rows_plan: None,

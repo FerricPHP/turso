@@ -2398,6 +2398,7 @@ fn add_schema_table(
             "Table type not supported".to_string(),
         ));
     };
+    let indexed = tbl_ref.index_hint(indexed);
     table_references.add_joined_table(JoinedTable {
         op: Operation::default_scan_for(&tbl_ref),
         unmatched_right_rows_plan: None,
