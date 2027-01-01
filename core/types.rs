@@ -6041,6 +6041,7 @@ mod tests {
             one_column.clone(),
             variant(|index| index.unique = true),
             variant(|index| index.has_rowid = false),
+            primary_key: Default::default(),
             variant(|index| index.columns[0].order = SortOrder::Desc),
             variant(|index| index.columns[0].collation = CollationSeq::NOCASE),
             variant(|index| index.columns[0].nulls_order = Some(NullsOrder::Last)),

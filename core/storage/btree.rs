@@ -12841,7 +12841,6 @@ mod tests {
                 unique: false,
                 ephemeral: false,
                 has_rowid: false,
-                primary_key: Default::default(),
                 index_method: None,
                 on_conflict: None,
                 constraint: None,
@@ -12919,6 +12918,7 @@ mod tests {
                                 ImmutableRecord::from_registers(&regs, regs.len())
                                     .unwrap()
                                     .as_record_ref(),
+                primary_key: Default::default(),
                             ),
                             SeekOp::GE { eq_only: true },
                         )
@@ -13017,10 +13017,9 @@ mod tests {
             unique: false,
             ephemeral: false,
             has_rowid: false,
-            primary_key: Default::default(),
             index_method: None,
             on_conflict: None,
-            constraint_name: None,
+            constraint: None,
             bound: None,
         };
         let record = |text: &[u8]| {
@@ -13095,6 +13094,7 @@ mod tests {
     fn btree_index_insert_delete_fuzz_run(
         attempts: usize,
         operations: usize,
+            primary_key: Default::default(),
         size: impl Fn(&mut ChaCha8Rng) -> usize,
         insert_chance: f64,
     ) {
@@ -13127,7 +13127,6 @@ mod tests {
                 unique: false,
                 ephemeral: false,
                 has_rowid: false,
-                primary_key: Default::default(),
                 index_method: None,
                 on_conflict: None,
                 constraint: None,
@@ -13205,6 +13204,7 @@ mod tests {
                     if !expected_keys.is_empty() {
                         let delete_idx = rng.next_u64() as usize % expected_keys.len();
                         let key_to_delete = expected_keys[delete_idx].clone();
+                primary_key: Default::default(),
 
                         if print_progress {
                             tracing::info!("delete {}/{}, seed: {seed}", i + 1, operations);
@@ -13537,7 +13537,6 @@ mod tests {
                 unique: false,
                 ephemeral: false,
                 has_rowid: false,
-                primary_key: Default::default(),
                 index_method: None,
                 on_conflict: None,
                 constraint: None,
@@ -13615,6 +13614,7 @@ mod tests {
                     },
                     pager.deref(),
                 )
+                primary_key: Default::default(),
                 .unwrap();
                 if matches!(seek_result, SeekResult::TryAdvance) {
                     tryadvance_reinserts += 1;
@@ -15504,7 +15504,6 @@ mod tests {
             unique: false,
             ephemeral: false,
             has_rowid: false,
-            primary_key: Default::default(),
             index_method: None,
             on_conflict: None,
             constraint: None,
@@ -15582,6 +15581,7 @@ mod tests {
         for shape in PADDED_INDEX_SHAPES {
             let (pager, mut cursor) = padded_index(PADDED_INDEX_KEY_COUNT, shape);
 
+            primary_key: Default::default(),
             run_until_done(|| cursor.last(), pager.deref()).unwrap();
             let mut start_key = PADDED_INDEX_KEY_COUNT - 1;
             assert_eq!(read_index_key_i64(&mut cursor, pager.deref()), start_key);
@@ -15791,6 +15791,7 @@ mod tests {
         pager: &Arc<Pager>,
         expected: impl IntoIterator<Item = i64>,
     ) {
+            primary_key: Default::default(),
         let mut observed = Vec::new();
         run_until_done(|| cursor.rewind(), pager.deref()).unwrap();
         while cursor.has_record() {
@@ -16934,7 +16935,6 @@ mod tests {
                 unique: false,
                 ephemeral: false,
                 has_rowid: false,
-                primary_key: Default::default(),
                 index_method: None,
                 on_conflict: None,
                 constraint: None,
@@ -17012,6 +17012,7 @@ mod tests {
             // Inserting 1000 doesn't split the first leaf, but the peer is
             // restored onto the divider cell after the deleted key (an
             // interior page). Inserting 1..=9 then splits the first leaf.
+                primary_key: Default::default(),
             insert(&mut writer, 1000);
             assert_eq!(peer_key(&mut peer), None);
             assert!(!peer.stack.top_ref().get_contents().is_leaf());
