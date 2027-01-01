@@ -494,7 +494,7 @@ fn test_ddl_in_one_transaction_changes_the_schema_in_place() -> anyhow::Result<(
 }
 
 #[turso_macros::test]
-fn test_attach_rejects_initialized_page_size_mismatch(_tmp_db: TempDatabase) -> anyhow::Result<()> {
+fn test_attach_takes_pages_of_another_size(_tmp_db: TempDatabase) -> anyhow::Result<()> {
     let db = attach_enabled_db(DatabaseOpts::new());
     let conn = db.connect_limbo();
     conn.execute("PRAGMA page_size = 8192")?;
@@ -512,14 +512,15 @@ fn test_attach_rejects_initialized_page_size_mismatch(_tmp_db: TempDatabase) -> 
     let aux_conn = aux_db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     aux_conn.execute("CREATE TABLE t(x INTEGER)")?;
 
-    let err = conn
-        .execute(format!("ATTACH '{}' AS aux", aux_path.display()))
-        .unwrap_err()
-        .to_string();
-    assert_eq!(
-        err,
-        "page size mismatch: requested 8192 bytes, database uses 4096 bytes"
-    );
+    conn.execute(format!("ATTACH '{}' AS aux", aux_path.display()))?;
+    conn.execute("INSERT INTO aux.t VALUES (1), (2)")?;
+    conn.execute("INSERT INTO main_t SELECT x + 1 FROM aux.t")?;
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT x FROM main_t JOIN aux.t USING (x)");
+    assert_eq!(rows, vec![(2,)]);
+    for (database, size) in [("main", 8192), ("aux", 4096)] {
+        let rows: Vec<(i64,)> = conn.exec_rows(&format!("PRAGMA {database}.page_size"));
+        assert_eq!(rows, vec![(size,)], "{database}");
+    }
 
     Ok(())
 }

@@ -2045,6 +2045,7 @@ impl Connection {
         main_db_flags: OpenFlags,
         io: Arc<dyn IO>,
         dialect: Arc<dyn crate::Dialect>,
+        page_size: PageSize,
     ) -> Result<(Arc<Database>, Option<EncryptionKey>)> {
         let opts = OpenOptions::parse(uri)?;
         let mut flags = opts.get_flags()?;
@@ -2058,14 +2059,17 @@ impl Connection {
             .transpose()?;
         db_opts = db_opts.with_encryption(encryption_opts.is_some());
         let io = opts.vfs.map(Database::io_for_vfs).unwrap_or(Ok(io))?;
-        let db = Database::open(
-            io.clone(),
-            &opts.path,
-            crate::OpenOptions::new(dialect)
-                .flags(flags)
-                .db_opts(db_opts)
-                .encryption(encryption_opts),
-        )?;
+        // The size of the pages of an encrypted database is part of its key. Any
+        // other has its own, and gets that of the main database when it is new.
+        let is_encrypted = encryption_opts.is_some();
+        let mut options = crate::OpenOptions::new(dialect)
+            .flags(flags)
+            .db_opts(db_opts)
+            .encryption(encryption_opts);
+        if is_encrypted {
+            options = options.page_size(page_size);
+        }
+        let db = Database::open(io.clone(), &opts.path, options)?;
         if let Some(modeof) = opts.modeof {
             let perms = std::fs::metadata(modeof).map_err(|e| io_error(e, "metadata"))?;
             std::fs::set_permissions(&opts.path, perms.permissions())

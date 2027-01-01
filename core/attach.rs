@@ -339,11 +339,7 @@ impl Connection {
         Ok(())
     }
 
-    fn reject_initialized_attach_mismatches(
-        &self,
-        alias: &str,
-        db: &Database,
-    ) -> Result<()> {
+    fn reject_initialized_attach_mismatches(&self, alias: &str, db: &Database) -> Result<()> {
         // Reject incompatible journal modes for initialized attached databases:
         // we cannot silently convert the header (the user may have attached read-only).
         if self.mvcc_enabled() != db.mvcc_enabled() {
@@ -475,6 +471,7 @@ impl Connection {
                         main_db_flags,
                         io,
                         self.db.dialect(),
+                        self.get_page_size(),
                     )?;
                     let attached_is_fresh = !db.initialized();
                     if !is_memory_db {

@@ -949,7 +949,8 @@ fn insert_or_replace_expr_index_error_restores_row(tmp_db: TempDatabase) -> anyh
     Ok(())
 }
 
-/// A statement that writes one row has no statement journal, except with RETURNING or ON CONFLICT.
+/// An UPDATE that writes one row has no statement journal, except with RETURNING or ON CONFLICT. An
+/// INSERT has one when an index has an expression: entries of other indexes come before that.
 /// The key of an index and the condition of a partial index can give an error, so they must run
 /// before the first write, also if the statement writes the entry of another index first.
 #[turso_macros::test(mvcc)]
@@ -971,7 +972,7 @@ fn failed_index_expression_of_one_row_changes_nothing(tmp_db: TempDatabase) -> a
             "UPDATE t SET a = 5, b = -9223372036854775808 WHERE id = 1",
             "UPDATE t SET a = 5, b = -9223372036854775808 WHERE id = 1 RETURNING id",
         ] {
-            let has_journal = sql.contains("RETURNING") || sql.contains("ON CONFLICT");
+            let has_journal = sql.starts_with("INSERT") || sql.contains("RETURNING");
             assert_eq!(needs_stmt_journal(&conn, sql), has_journal, "{sql}");
             let err = conn.execute(sql).expect_err(sql);
             assert!(err.to_string().contains("integer overflow"), "{sql}: {err}");
@@ -1050,7 +1051,7 @@ fn failed_index_expression_of_one_row_leaves_no_foreign_key_violation(
     for clause in ["", " RETURNING id", " ON CONFLICT DO NOTHING"] {
         conn.execute("BEGIN")?;
         let sql = format!("INSERT INTO t VALUES (1, -9223372036854775808, 9){clause}");
-        assert_eq!(needs_stmt_journal(&conn, &sql), !clause.is_empty(), "{sql}");
+        assert!(needs_stmt_journal(&conn, &sql), "{sql}");
         let err = conn.execute(&sql).expect_err(&sql);
         assert!(err.to_string().contains("integer overflow"), "{sql}: {err}");
         conn.execute("COMMIT")?;
