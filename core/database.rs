@@ -2170,15 +2170,7 @@ impl Database {
                                 pager.end_read_tx();
                                 return Err(err.into());
                             }
-                            if header.vacuum_mode_largest_root_page.get() > 0 {
-                                if header.incremental_vacuum_enabled.get() > 0 {
-                                    AutoVacuumMode::Incremental
-                                } else {
-                                    AutoVacuumMode::Full
-                                }
-                            } else {
-                                AutoVacuumMode::None
-                            }
+                            AutoVacuumMode::of_header(&header)
                         }
                         Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
                         Err(err) => {

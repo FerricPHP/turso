@@ -157,6 +157,7 @@ pub(super) fn open_in_seek_source_cursor(
                 table_name: String::new(),
                 root_page: 0,
                 columns: crate::alloc::try_vec![IndexColumn {
+                    after_key: false,
                     name: String::new(),
                     order: SortOrder::Asc,
                     nulls_order: None,

@@ -1735,6 +1735,12 @@ pub enum Insn {
         pc_if_empty: BranchOffset,
     },
 
+    /// Takes up to `pages` free pages off the end of a database with a pointer map.
+    IncrVacuum {
+        db: usize,
+        pages: u32,
+    },
+
     /// Delete all contents from a persistent table or index b-tree while keeping its root page.
     ClearBtree {
         db: usize,
@@ -2640,6 +2646,7 @@ impl InsnVariants {
             InsnVariants::IndexMethodDestroy => execute::op_index_method_run,
             InsnVariants::IndexMethodOptimize => execute::op_index_method_run,
             InsnVariants::IndexMethodQuery => execute::op_index_method_query,
+            InsnVariants::IncrVacuum => execute::op_incr_vacuum,
             InsnVariants::ClearBtree => execute::op_clear_btree,
             InsnVariants::Destroy => execute::op_destroy,
             InsnVariants::ResetSorter => execute::op_reset_sorter,
@@ -2798,6 +2805,7 @@ impl Insn {
             | Self::IndexMethodCreate { .. }
             | Self::IndexMethodDestroy { .. }
             | Self::IndexMethodOptimize { .. }
+            | Self::IncrVacuum { .. }
             | Self::ClearBtree { .. }
             | Self::Destroy { .. }
             | Self::DropTable { .. }

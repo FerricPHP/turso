@@ -101,6 +101,7 @@ pub(crate) fn create_dbsp_state_index(
                 ))
             })?;
         columns.try_push(IndexColumn {
+            after_key: false,
             name: name.clone(),
             order: *order,
             nulls_order: None,

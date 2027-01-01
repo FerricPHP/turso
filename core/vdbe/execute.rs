@@ -157,9 +157,8 @@ use crate::sync::RwLock;
 
 use super::sorter::Sorter;
 use crate::vdbe::vacuum::{
-    mirror_symbols, reject_unsupported_vacuum_auto_vacuum_mode, vacuum_target_build_step,
-    vacuum_target_opts_from_source, VacuumDbHeaderMeta, VacuumTargetBuildConfig,
-    VacuumTargetBuildContext,
+    mirror_symbols, vacuum_target_build_step, vacuum_target_opts_from_source, VacuumDbHeaderMeta,
+    VacuumTargetBuildConfig, VacuumTargetBuildContext,
 };
 
 #[cfg(feature = "json")]
@@ -13516,6 +13515,12 @@ pub(super) fn op_destroy(
             OpDestroyState::DestroyBtree(ref mut cursor) => {
                 let destroyed = cursor.write().btree_destroy();
                 let maybe_former_root_page = return_if_io!(state, destroyed);
+                if let Some(from) = maybe_former_root_page {
+                    // sqlite3RootPageMoved()
+                    connection.with_database_schema_mut(*db, |schema| {
+                        schema.root_page_moved(from as i64, *root);
+                    })?;
+                }
                 state
                     .registers
                     .set_int(*former_root_reg, maybe_former_root_page.unwrap_or(0) as i64);
@@ -13525,6 +13530,25 @@ pub(super) fn op_destroy(
             }
         }
     }
+}
+
+/// `PRAGMA incremental_vacuum`.
+pub(super) fn op_incr_vacuum(
+    program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(IncrVacuum { db, pages }, insn);
+    check_db_write_allowed(program, state, None)?;
+    let pager = connection.get_pager_from_database_index(db)?;
+    #[cfg(feature = "autovacuum")]
+    pager.incremental_vacuum(*pages)?;
+    #[cfg(not(feature = "autovacuum"))]
+    let _ = (pager, pages);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
 }
 
 /// Executes `ClearBtree` by deleting all cells from a persistent b-tree root.
@@ -15363,7 +15387,15 @@ pub(super) fn op_set_cookie(
             Cookie::LargestRootPageNumber => {
                 header.vacuum_mode_largest_root_page = (*value as u32).into();
             }
-            Cookie::IncrementalVacuum => header.incremental_vacuum_enabled = (*value as u32).into(),
+            Cookie::IncrementalVacuum => {
+                header.incremental_vacuum_enabled = (*value as u32).into();
+                if pager.get_auto_vacuum_mode() != crate::storage::pager::AutoVacuumMode::None {
+                    pager.set_auto_vacuum_mode(match value {
+                        0 => crate::storage::pager::AutoVacuumMode::Full,
+                        _ => crate::storage::pager::AutoVacuumMode::Incremental,
+                    });
+                }
+            }
             Cookie::SchemaVersion => {
                 // Only mark schema_did_change on connection for main database (db 0).
                 // Attached databases track their schema independently.
@@ -19903,8 +19935,7 @@ fn op_vacuum_into_inner(
                     "page_size",
                 )?;
                 let source_pager = connection.get_pager_from_database_index(&source_db_id)?;
-                let source_auto_vacuum_mode = source_pager.get_auto_vacuum_mode();
-                reject_unsupported_vacuum_auto_vacuum_mode(source_auto_vacuum_mode)?;
+                let source_auto_vacuum_mode = connection.auto_vacuum_of_vacuum(&source_pager);
                 let header_meta = if let Some(mv_store) = connection.mv_store_for_db(source_db_id) {
                     let tx_id = connection.get_mv_tx_id_for_db(source_db_id);
                     mv_store.with_header(VacuumDbHeaderMeta::from_source_header, tx_id.as_ref())?

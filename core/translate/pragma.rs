@@ -584,19 +584,36 @@ fn update_pragma(
 
             let pager = connection.get_pager_from_database_index(&database_id)?;
 
-            // Like SQLite, the auto-vacuum mode is fixed once page 1 exists,
-            // so the pragma is silently ignored after that.
-            if pager.db_initialized() {
-                return Ok(TransactionMode::None);
-            }
-
             let Some(auto_vacuum_mode) = requested_mode else {
                 return Err(LimboError::InvalidArgument(
                     "invalid auto vacuum mode".to_string(),
                 ));
             };
+            // Like SQLite, whether a database has a pointer map is fixed once
+            // page 1 exists: then only FULL and INCREMENTAL can be exchanged.
+            if pager.db_initialized() {
+                let modes = [pager.get_auto_vacuum_mode(), auto_vacuum_mode];
+                if modes.contains(&AutoVacuumMode::None) || modes[0] == modes[1] {
+                    return Ok(TransactionMode::None);
+                }
+                program.emit_insn(Insn::SetCookie {
+                    db: database_id,
+                    cookie: Cookie::IncrementalVacuum,
+                    value: i32::from(auto_vacuum_mode == AutoVacuumMode::Incremental),
+                    p5: 1,
+                });
+                return Ok(TransactionMode::Write);
+            }
             pager.persist_auto_vacuum_mode(auto_vacuum_mode)?;
             Ok(TransactionMode::None)
+        }
+        PragmaName::IncrementalVacuum => {
+            let pages = u32::try_from(pragma_int_value(&value)).ok();
+            program.emit_insn(Insn::IncrVacuum {
+                db: database_id,
+                pages: pages.filter(|pages| *pages > 0).unwrap_or(u32::MAX),
+            });
+            Ok(TransactionMode::Write)
         }
         PragmaName::IntegrityCheck => unreachable!("integrity_check cannot be set"),
         PragmaName::QuickCheck => unreachable!("quick_check cannot be set"),
@@ -1624,6 +1641,13 @@ fn query_pragma(
             program.emit_result_row(register, 1);
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
+        }
+        PragmaName::IncrementalVacuum => {
+            program.emit_insn(Insn::IncrVacuum {
+                db: database_id,
+                pages: u32::MAX,
+            });
+            Ok(TransactionMode::Write)
         }
         PragmaName::AutoVacuum => {
             let pager = connection.get_pager_from_database_index(&database_id)?;

@@ -800,6 +800,7 @@ fn allocate_window_minmax(
             root_page: 0,
             columns: crate::alloc::vec![
                 IndexColumn {
+                    after_key: false,
                     name: "0".to_string(),
                     order: if matches!(agg, AggFunc::Min) {
                         SortOrder::Desc

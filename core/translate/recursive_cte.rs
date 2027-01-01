@@ -244,6 +244,7 @@ fn open_recursive_cte_cursors(
                 let nulls_override = nulls.filter(|nulls| *nulls != default_nulls);
                 if nulls_override.is_some() {
                     queue_index_columns.try_push(IndexColumn {
+                        after_key: false,
                         name: format!("null-rank-{}", queue_sort_keys.len()),
                         order: SortOrder::Asc,
                         nulls_order: None,
@@ -259,6 +260,7 @@ fn open_recursive_cte_cursors(
                     None => collations[*result_column_index].clone(),
                 };
                 queue_index_columns.try_push(IndexColumn {
+                    after_key: false,
                     name: format!("priority-{}", queue_sort_keys.len()),
                     order: *order,
                     nulls_order: None,
@@ -321,6 +323,7 @@ fn open_recursive_cte_cursors(
         let mut seen_row_index_columns = crate::alloc::try_vec![]?;
         for (result_column_index, collation) in collations.iter().enumerate() {
             seen_row_index_columns.try_push(IndexColumn {
+                after_key: false,
                 name: format!("distinct-{result_column_index}"),
                 order: SortOrder::Asc,
                 nulls_order: None,

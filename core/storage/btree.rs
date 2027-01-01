@@ -333,6 +333,8 @@ enum BalanceSubState {
 struct BalanceState {
     sub_state: BalanceSubState,
     balance_info: Option<BalanceInfo>,
+    /// The page that [BalanceSubState::NonRootDoBalancing] balances with its siblings.
+    unbalanced_page: usize,
     /// Reusable buffers for divider cell payloads.
     /// These persist across balance operations to avoid repeated allocations.
     /// We use Vec<u8> with clear/resize instead of allocating new each time.
@@ -353,6 +355,7 @@ impl Default for BalanceState {
         Self {
             sub_state: BalanceSubState::default(),
             balance_info: None,
+            unbalanced_page: 0,
             reusable_divider_buffers: std::array::from_fn(|_| crate::alloc::vec![]),
             reusable_cell_payloads: crate::alloc::vec![],
             sibling_load_group: None,
@@ -3521,12 +3524,14 @@ impl BTreeCursor {
                         }
                     }
 
-                    let sub_state =
-                        &mut Self::balance_in_progress(self.balance_state.as_deref_mut()).sub_state;
+                    let unbalanced_page = cur_page.get().id();
+                    let balance_state =
+                        Self::balance_in_progress(self.balance_state.as_deref_mut());
                     if do_quick {
-                        *sub_state = BalanceSubState::Quick;
+                        balance_state.sub_state = BalanceSubState::Quick;
                     } else {
-                        *sub_state = BalanceSubState::NonRootPickSiblings;
+                        balance_state.sub_state = BalanceSubState::NonRootPickSiblings;
+                        balance_state.unbalanced_page = unbalanced_page;
                         self.stack.pop();
                     }
                 }
@@ -3641,6 +3646,7 @@ impl BTreeCursor {
                 balance_info,
                 reusable_divider_buffers,
                 reusable_cell_payloads,
+                unbalanced_page,
                 sibling_load_group,
             } = Self::balance_in_progress(self.balance_state.as_deref_mut());
             tracing::debug!(?sub_state);
@@ -3913,6 +3919,14 @@ impl BTreeCursor {
                         let page = page.as_ref().unwrap();
                         self.stack
                             .check_not_in_use(&balance_info.pages_to_balance[..i], page)?;
+                        let id = page.get().id();
+                        let contents = page.get_contents();
+                        let has_no_cells = id != *unbalanced_page && contents.cell_count() == 0;
+                        let parent = self.stack.top_ref().get_contents();
+                        if has_no_cells || contents.is_table() != parent.is_table() {
+                            // A balance would take it out of the tree, and hide the damage.
+                            crate::bail_corrupt_error!("page {id} can't be a child page");
+                        }
                         self.pager.add_dirty(page)?;
 
                         #[cfg(debug_assertions)]
@@ -6814,7 +6828,7 @@ impl BTreeCursor {
         own: Option<&IndexInfo>,
         record: &ImmutableRecordRef<'_>,
     ) -> Result<Option<IndexInfo>> {
-        let Some(own) = own.filter(|own| own.key_info.len() < record.column_count()) else {
+        let Some(own) = own.filter(|own| own.key_len < record.column_count()) else {
             return Ok(None);
         };
         let first_after_key = crate::types::KeyInfo {
@@ -6823,9 +6837,13 @@ impl BTreeCursor {
             nulls_order: None,
         };
         Ok(Some(IndexInfo::new(
-            own.key_info.iter().cloned().chain([first_after_key]),
+            own.key_info
+                .iter()
+                .take(own.key_len)
+                .cloned()
+                .chain([first_after_key]),
             own.has_rowid,
-            own.num_cols + 1,
+            own.key_len + 1,
             own.is_unique,
         )?))
     }
@@ -7697,10 +7715,13 @@ impl CursorTrait for BTreeCursor {
         if matches!(self.state, CursorState::None) {
             self.pager.cursors().invalidate_peers(self);
         }
-        let destroyed = self.destroy_btree_contents(false)?;
-        //  TODO: For now, no-op the result return None always. This will change once [AUTO_VACUUM](https://www.sqlite.org/lang_vacuum.html) is introduced
-        //  At that point, the last root page(call this x) will be moved into the position of the root page of this table and the value returned will be x
-        Ok(destroyed.map(|_| None))
+        return_if_io!(self.destroy_btree_contents(false));
+        #[cfg(feature = "autovacuum")]
+        if self.pager.has_pointer_map() {
+            let moved = self.pager.close_gap_of_root_page(self.root_page as u32)?;
+            return Ok(IOResult::Done(moved.map(|page| page as usize)));
+        }
+        Ok(IOResult::Done(None))
     }
 
     #[cfg_attr(debug_assertions, instrument(skip(self), level = Level::DEBUG))]

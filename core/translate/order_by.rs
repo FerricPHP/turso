@@ -92,6 +92,7 @@ impl EmitOrderBy {
                 let pos_in_table = index_columns.len();
                 // Have enough space pre-allocatoed to push without realloc
                 index_columns.push(IndexColumn {
+                    after_key: false,
                     name: pos_in_table.to_string(),
                     order: *order,
                     nulls_order: None,
@@ -105,6 +106,7 @@ impl EmitOrderBy {
             let pos_in_table = index_columns.len();
             // add sequence number between ORDER BY columns and result column
             index_columns.try_push(IndexColumn {
+                after_key: false,
                 name: pos_in_table.to_string(),
                 order: SortOrder::Asc,
                 nulls_order: None,

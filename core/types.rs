@@ -2806,6 +2806,9 @@ pub struct IndexInfo {
     pub(crate) num_cols: usize,
     /// Indicates whether index rows should be unique.
     pub(crate) is_unique: bool,
+    /// The number of the columns in `key_info` that are the key. A WITHOUT ROWID table can have
+    /// its other columns in `key_info` too ([crate::schema::IndexColumn::after_key]).
+    pub(crate) key_len: usize,
 }
 
 impl Default for IndexInfo {
@@ -2815,6 +2818,7 @@ impl Default for IndexInfo {
             has_rowid: true,
             num_cols: 1,
             is_unique: false,
+            key_len: 0,
         }
     }
 }
@@ -2873,8 +2877,10 @@ impl IndexInfo {
         A: ConcurrentAllocator,
         I: IntoIterator<Item = KeyInfo>,
     {
+        let key_info = Self::key_info_from_iter_in(key_info, alloc)?;
         Ok(Self {
-            key_info: Self::key_info_from_iter_in(key_info, alloc)?,
+            key_len: key_info.len(),
+            key_info,
             has_rowid,
             num_cols,
             is_unique,
@@ -2890,7 +2896,15 @@ impl IndexInfo {
         alloc: A,
     ) -> Result<Self, TryReserveError> {
         let (key_info, has_rowid, num_cols, is_unique) = Self::parts_of_index(index);
-        Self::new_in(key_info, has_rowid, num_cols, is_unique, alloc)
+        let info = Self::new_in(key_info, has_rowid, num_cols, is_unique, alloc)?;
+        Ok(Self {
+            key_len: info.key_len - Self::columns_after_key(index),
+            ..info
+        })
+    }
+
+    fn columns_after_key(index: &Index) -> usize {
+        index.columns.iter().filter(|c| c.after_key).count()
     }
 
     /// Whether this IndexInfo is equal to the one that
@@ -2903,6 +2917,7 @@ impl IndexInfo {
         self.has_rowid == has_rowid
             && self.num_cols == num_cols
             && self.is_unique == is_unique
+            && self.key_len + Self::columns_after_key(index) == self.key_info.len()
             && key_info.eq(self.key_info.iter().cloned())
     }
 

@@ -1210,6 +1210,7 @@ fn resolve_sorted_columns_with_catalog(
                 GeneratedType::Stored { .. } | GeneratedType::NotGenerated => None,
             };
             IndexColumn {
+                after_key: false,
                 name: column_name,
                 order,
                 nulls_order: nulls,
@@ -1230,6 +1231,7 @@ fn resolve_sorted_columns_with_catalog(
             };
             let expr = without_table_qualifiers(&sc.expr)?;
             IndexColumn {
+                after_key: false,
                 name: expr.to_string(),
                 order,
                 nulls_order: nulls,
@@ -1502,12 +1504,22 @@ pub(super) fn translate_drop_index(
         });
     } else {
         // Destroy index btree
-        program.emit_insn(Insn::Destroy {
-            db: database_id,
-            root: index.root_page,
-            former_root_reg: 0,
-            is_temp: 0,
-        });
+        let pager = connection.get_pager_from_database_index(&database_id)?;
+        if pager.has_pointer_map() {
+            crate::translate::schema::emit_destroy_with_pointer_map(
+                program,
+                resolver,
+                database_id,
+                index.root_page,
+            );
+        } else {
+            program.emit_insn(Insn::Destroy {
+                db: database_id,
+                root: index.root_page,
+                former_root_reg: 0,
+                is_temp: 0,
+            });
+        }
     }
 
     // Remove from the Schema any mention of the index

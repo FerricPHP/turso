@@ -723,6 +723,7 @@ fn deleted_keys_index(table: &BTreeTable) -> Result<Index> {
             .stored_key_columns()
             .enumerate()
             .map(|(i, key)| IndexColumn {
+                after_key: false,
                 name: key.column.name.clone(),
                 order: key.order,
                 nulls_order: None,

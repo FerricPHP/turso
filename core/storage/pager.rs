@@ -840,7 +840,7 @@ impl PageInner {
         // btreeInitPage(): MX_CELL.
         let most_cells = (buf.len() - 8) / 6;
         if self.cell_count() > most_cells {
-            crate::bail_corrupt_error!("a page has {} cells", self.cell_count());
+            crate::bail_corrupt_error!("page has {} cells", self.cell_count());
         }
         let page_type = self.page_type()?;
         let start = self.cell_get_raw_start_offset(idx) & (buf.len() - 1);
@@ -849,8 +849,10 @@ impl PageInner {
         let (left_child, mut pos) = match page_type {
             PageType::TableInterior => {
                 return Ok(CellLinks {
+                    start,
                     left_child: Some(word(start)),
                     overflow: None,
+                    overflow_at: 0,
                 });
             }
             PageType::IndexInterior => (Some(word(start)), start + 4),
@@ -874,20 +876,28 @@ impl PageInner {
         let payload_size = payload_size as usize;
         let max_local = payload_overflow_threshold_max(page_type, usable_size);
         let min_local = payload_overflow_threshold_min(page_type, usable_size);
+        let mut overflow_at = 0;
         let overflow = match payload_overflows(payload_size, max_local, min_local, usable_size) {
             None => None,
             Some(size) if pos + size > buf.len() => {
-                crate::bail_corrupt_error!("the cell {idx} extends past the end of its page")
+                crate::bail_corrupt_error!("cell region {idx} extends past the end of its page")
             }
             Some(size) => {
                 let local = size - 4;
-                let rest = payload_size - local;
-                Some(OverflowChain::new(word(pos + local), rest, usable_size))
+                // In 32 bits, as clearCellOverflow() has it: of the largest sizes nothing is left.
+                let rest = (payload_size - local) as u32;
+                let room = (usable_size - 4) as u32;
+                let pages = (rest.wrapping_add(room - 1) / room) as usize;
+                overflow_at = pos + local;
+                let first = word(overflow_at);
+                (pages > 0).then_some(OverflowChain { first, pages })
             }
         };
         Ok(CellLinks {
+            start,
             left_child,
             overflow,
+            overflow_at,
         })
     }
 
@@ -1643,6 +1653,18 @@ impl From<u8> for AutoVacuumMode {
     }
 }
 
+impl AutoVacuumMode {
+    pub(crate) fn of_header(header: &DatabaseHeader) -> Self {
+        if header.vacuum_mode_largest_root_page.get() == 0 {
+            Self::None
+        } else if header.incremental_vacuum_enabled.get() == 0 {
+            Self::Full
+        } else {
+            Self::Incremental
+        }
+    }
+}
+
 const fn auto_vacuum_header_fields(mode: AutoVacuumMode) -> (u32, u32) {
     match mode {
         AutoVacuumMode::None => (0, 0),
@@ -1678,14 +1700,6 @@ enum HeaderRefState {
         page: PageRef,
         completion: Completion,
     },
-}
-
-#[cfg(feature = "autovacuum")]
-#[derive(Debug, Clone, Copy)]
-enum BtreeCreateVacuumFullState {
-    Start,
-    AllocatePage { root_page_num: u32 },
-    PtrMapPut { allocated_page_id: u32 },
 }
 
 #[derive(Debug, Clone)]
@@ -1933,7 +1947,7 @@ pub struct Pager {
     /// in-memory databases, ephemeral tables and ephemeral indexes do not have a WAL.
     pub(crate) wal: Option<Arc<dyn Wal>>,
     /// A page cache for the database.
-    page_cache: Arc<RwLock<PageCache>>,
+    pub(super) page_cache: Arc<RwLock<PageCache>>,
     /// Buffer pool for temporary data storage.
     pub(crate) buffer_pool: Arc<BufferPool>,
     /// I/O interface for input/output operations.
@@ -1954,7 +1968,11 @@ pub struct Pager {
     #[cfg(any(test, feature = "test_helper"))]
     spill_yield: SpillYieldHook,
     /// Dirty pages as a bitmap, naturally sorted by page number.
-    dirty_pages: RwLock<RoaringBitmap>,
+    pub(super) dirty_pages: RwLock<RoaringBitmap>,
+    /// The pages that the transaction wrote, in a database with a pointer map. They stay here
+    /// when they are spilled. See `pointer_map.rs`.
+    #[cfg(feature = "autovacuum")]
+    pub(super) written_pages: Mutex<RoaringBitmap>,
     /// Counts every `add_dirty` call, monotonically: the dirty-page set
     /// itself cannot tell whether a page was dirtied in a time window,
     /// because spills shrink it.
@@ -2073,7 +2091,6 @@ struct VacuumState {
     ptrmap_get_state: PtrMapGetState,
     /// State machine for [Pager::ptrmap_put]
     ptrmap_put_state: PtrMapPutState,
-    btree_create_vacuum_full_state: BtreeCreateVacuumFullState,
 }
 
 #[cfg(feature = "autovacuum")]
@@ -2082,7 +2099,6 @@ impl Default for VacuumState {
         Self {
             ptrmap_get_state: PtrMapGetState::Start,
             ptrmap_put_state: PtrMapPutState::Start,
-            btree_create_vacuum_full_state: BtreeCreateVacuumFullState::Start,
         }
     }
 }
@@ -2230,6 +2246,8 @@ impl Pager {
             #[cfg(any(test, feature = "test_helper"))]
             spill_yield: SpillYieldHook::new(),
             dirty_pages: RwLock::new(RoaringBitmap::new()),
+            #[cfg(feature = "autovacuum")]
+            written_pages: Mutex::new(RoaringBitmap::new()),
             pages_dirtied_count: AtomicU64::new(0),
             subjournal: RwLock::new(None),
             savepoints: Arc::new(RwLock::new(Vec::new())),
@@ -2982,6 +3000,8 @@ impl Pager {
     /// Writes or updates the pointer map entry for a given database page.
     /// `db_page_no_to_update` (1-indexed) is the page whose entry is to be set.
     /// `entry_type` and `parent_page_no` define the new entry.
+    // `pointer_map.rs` writes the map.
+    #[allow(dead_code)]
     #[cfg(feature = "autovacuum")]
     fn ptrmap_put(
         &self,
@@ -3097,123 +3117,12 @@ impl Pager {
             _ if flags.is_index() => PageType::IndexLeaf,
             _ => unreachable!("Invalid flags state"),
         };
-        #[cfg(not(feature = "autovacuum"))]
-        {
-            let page = return_if_io!(self.do_allocate_page(page_type, 0, BtreePageAllocMode::Any));
-            Ok(IOResult::Done(page.get().id() as u32))
-        }
-
-        //  If autovacuum is enabled, we need to allocate a new page number that is greater than the largest root page number
         #[cfg(feature = "autovacuum")]
-        {
-            let auto_vacuum_mode =
-                AutoVacuumMode::from(self.auto_vacuum_mode.load(Ordering::SeqCst));
-            match auto_vacuum_mode {
-                AutoVacuumMode::None => {
-                    let page =
-                        return_if_io!(self.do_allocate_page(page_type, 0, BtreePageAllocMode::Any));
-                    Ok(IOResult::Done(page.get().id() as u32))
-                }
-                AutoVacuumMode::Full => {
-                    loop {
-                        let btree_create_vacuum_full_state = self
-                            .vacuum_state
-                            .read()
-                            .as_ref()
-                            .map_or(BtreeCreateVacuumFullState::Start, |state| {
-                                state.btree_create_vacuum_full_state
-                            });
-                        match btree_create_vacuum_full_state {
-                            BtreeCreateVacuumFullState::Start => {
-                                let (mut root_page_num, page_size) = return_if_io!(self
-                                    .with_header(|header| {
-                                        (
-                                            header.vacuum_mode_largest_root_page.get(),
-                                            header.page_size.get(),
-                                        )
-                                    }));
-
-                                turso_assert_greater_than!(root_page_num, 0, "Largest root page number cannot be 0 because that is set to 1 when creating the database with autovacuum enabled");
-                                root_page_num += 1;
-                                turso_assert_greater_than_or_equal!(
-                                    root_page_num,
-                                    FIRST_PTRMAP_PAGE_NO,
-                                    "can never be less than 2 because we have already incremented"
-                                );
-
-                                while is_ptrmap_page(root_page_num, page_size as usize) {
-                                    root_page_num += 1;
-                                }
-                                turso_assert_greater_than_or_equal!(
-                                    root_page_num,
-                                    3,
-                                    "root page must be >= 3 (number of the first root page)"
-                                );
-                                self.vacuum_state
-                                    .write()
-                                    .get_or_insert_with(Box::default)
-                                    .btree_create_vacuum_full_state =
-                                    BtreeCreateVacuumFullState::AllocatePage { root_page_num };
-                            }
-                            BtreeCreateVacuumFullState::AllocatePage { root_page_num } => {
-                                //  root_page_num here is the desired root page
-                                let page = return_if_io!(self.do_allocate_page(
-                                    page_type,
-                                    0,
-                                    BtreePageAllocMode::Exact(root_page_num),
-                                ));
-                                let allocated_page_id = page.get().id() as u32;
-
-                                return_if_io!(self.with_header_mut(|header| {
-                                    if allocated_page_id
-                                        > header.vacuum_mode_largest_root_page.get()
-                                    {
-                                        tracing::debug!(
-                                            "Updating largest root page in header from {} to {}",
-                                            header.vacuum_mode_largest_root_page.get(),
-                                            allocated_page_id
-                                        );
-                                        header.vacuum_mode_largest_root_page =
-                                            allocated_page_id.into();
-                                    }
-                                }));
-
-                                if allocated_page_id != root_page_num {
-                                    //  TODO(Zaid): Handle swapping the allocated page with the desired root page
-                                }
-
-                                //  TODO(Zaid): Update the header metadata to reflect the new root page number
-                                self.vacuum_state
-                                    .write()
-                                    .get_or_insert_with(Box::default)
-                                    .btree_create_vacuum_full_state =
-                                    BtreeCreateVacuumFullState::PtrMapPut { allocated_page_id };
-                            }
-                            BtreeCreateVacuumFullState::PtrMapPut { allocated_page_id } => {
-                                //  For now map allocated_page_id since we are not swapping it with root_page_num
-                                return_if_io!(self.ptrmap_put(
-                                    allocated_page_id,
-                                    PtrmapType::RootPage,
-                                    0,
-                                ));
-                                self.vacuum_state
-                                    .write()
-                                    .get_or_insert_with(Box::default)
-                                    .btree_create_vacuum_full_state =
-                                    BtreeCreateVacuumFullState::Start;
-                                return Ok(IOResult::Done(allocated_page_id));
-                            }
-                        }
-                    }
-                }
-                AutoVacuumMode::Incremental => {
-                    return Err(LimboError::InternalError(
-                        "Incremental auto-vacuum is not supported".to_string(),
-                    )
-                    .into());
-                }
-            }
+        if self.has_pointer_map() {
+            return Ok(IOResult::Done(self.create_root_page(page_type)?));
         }
+        let page = return_if_io!(self.do_allocate_page(page_type, 0, BtreePageAllocMode::Any));
+        Ok(IOResult::Done(page.get().id() as u32))
     }
 
     /// Allocate a new overflow page.
@@ -3578,6 +3487,14 @@ impl Pager {
         // Must run after the upgrade (and any log restart it performed) so
         // the positions belong to the current WAL generation.
         self.materialize_savepoint_wal_positions();
+        // A VACUUM, of another connection too, can have changed it.
+        #[cfg(feature = "autovacuum")]
+        if self.db_initialized() {
+            let mode = self
+                .io
+                .block(|| self.with_header(AutoVacuumMode::of_header))?;
+            self.set_auto_vacuum_mode(mode);
+        }
         Ok(IOResult::Done(()))
     }
 
@@ -4151,6 +4068,10 @@ impl Pager {
         );
         self.subjournal_page_if_required(page)?;
         self.pages_dirtied_count.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "autovacuum")]
+        if self.has_pointer_map() {
+            self.written_pages.lock().insert(page.get().id() as u32);
+        }
         let mut dirty_pages = self.dirty_pages.write();
         dirty_pages.insert(page.get().id() as u32);
         // Notify cache before marking dirty (page was evictable, now it won't be)
@@ -4777,6 +4698,11 @@ impl Pager {
             if commit_info.state == CommitState::PrepareWal {
                 commit_info.reset();
             }
+        }
+
+        #[cfg(feature = "autovacuum")]
+        if self.has_pointer_map() && self.commit_info.read().state == CommitState::PrepareWal {
+            self.finish_auto_vacuum()?;
         }
 
         // Wait for spill writes before publishing frames
@@ -6353,24 +6279,10 @@ impl Pager {
                     let mut new_db_size = *current_db_size + 1;
 
                     // As in SQLite's allocateBtreePage, a pointer map page is only created
-                    // when the file grows: if the next page is a pointer map page, it is
-                    // allocated too and the page after it is returned.
-                    #[cfg(feature = "autovacuum")]
-                    let mut ptrmap_page_id = None;
-                    #[cfg(feature = "autovacuum")]
-                    if matches!(
-                        AutoVacuumMode::from(self.auto_vacuum_mode.load(Ordering::SeqCst)),
-                        AutoVacuumMode::Full
-                    ) && is_ptrmap_page(new_db_size, header.page_size.get() as usize)
-                    {
-                        ptrmap_page_id = Some(new_db_size);
-                        new_db_size += 1;
-                    }
-
-                    // if new_db_size reaches the pending page, we need to allocate a new one
-                    let pending_byte_page_id = self.pending_byte_page_id();
-                    let skips_pending_byte_page = Some(new_db_size) == pending_byte_page_id;
-                    if skips_pending_byte_page {
+                    // when the file grows. Neither it nor the page with the locks, which
+                    // is assumed to be zeroed, is ever used by a b-tree.
+                    let first_new_page = new_db_size;
+                    while self.is_never_allocated(new_db_size) {
                         new_db_size += 1;
                     }
 
@@ -6380,23 +6292,11 @@ impl Pager {
                         return Err(LimboError::DatabaseFull.into());
                     }
 
-                    #[cfg(feature = "autovacuum")]
-                    if let Some(ptrmap_page_id) = ptrmap_page_id {
-                        let page = allocate_new_page(ptrmap_page_id as i64, &self.buffer_pool);
+                    for id in first_new_page..new_db_size {
+                        let page = allocate_new_page(i64::from(id), &self.buffer_pool);
                         self.add_dirty(&page)?;
-                        let page_key = PageCacheKey::new(ptrmap_page_id as usize);
+                        let page_key = PageCacheKey::new(id as usize);
                         self.page_cache.write().force_insert_page(page_key, page)?;
-                    }
-
-                    if skips_pending_byte_page {
-                        // HIPP special page is assumed to zeroed and should never be read or written to by the BTREE
-                        let richard_hipp_special_page =
-                            allocate_new_page((new_db_size - 1) as i64, &self.buffer_pool);
-                        self.add_dirty(&richard_hipp_special_page)?;
-                        let page_key = PageCacheKey::new(richard_hipp_special_page.get().id());
-                        self.page_cache
-                            .write()
-                            .force_insert_page(page_key, richard_hipp_special_page)?;
                     }
 
                     // FIXME: should reserve page cache entry before modifying the database
@@ -6420,6 +6320,15 @@ impl Pager {
                 }
             }
         }
+    }
+
+    /// Whether no b-tree ever has the page `id`.
+    fn is_never_allocated(&self, id: u32) -> bool {
+        #[cfg(feature = "autovacuum")]
+        if self.has_pointer_map() {
+            return self.is_reserved_page(id);
+        }
+        Some(id) == self.pending_byte_page_id()
     }
 
     pub(super) fn upsert_page_in_cache(
@@ -6534,6 +6443,8 @@ impl Pager {
             .write()
             .discard_uncommitted_pages(&dirty_pages, committed_max_frame);
         dirty_pages.clear();
+        #[cfg(feature = "autovacuum")]
+        self.written_pages.lock().clear();
     }
 
     fn reset_internal_states(&self) {
@@ -6550,7 +6461,6 @@ impl Pager {
         if let Some(vacuum_state) = self.vacuum_state.write().as_deref_mut() {
             vacuum_state.ptrmap_get_state = PtrMapGetState::Start;
             vacuum_state.ptrmap_put_state = PtrMapPutState::Start;
-            vacuum_state.btree_create_vacuum_full_state = BtreeCreateVacuumFullState::Start;
         }
 
         *self.header_ref_state.write() = HeaderRefState::Start;

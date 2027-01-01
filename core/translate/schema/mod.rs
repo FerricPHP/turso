@@ -2299,6 +2299,91 @@ fn validate_drop_table(
     Ok(())
 }
 
+/// Emits the code that frees the b-tree with the root page `root` in a database with a pointer
+/// map. The last root page of the database takes this place, so its row in sqlite_schema gets
+/// this number (destroyRootPage()).
+pub(super) fn emit_destroy_with_pointer_map(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    database_id: usize,
+    root: i64,
+) {
+    let moved_page = program.alloc_register();
+    program.emit_insn(Insn::Destroy {
+        db: database_id,
+        root,
+        former_root_reg: moved_page,
+        is_temp: 0,
+    });
+    let end = program.allocate_label();
+    program.emit_insn(Insn::IfNot {
+        reg: moved_page,
+        target_pc: end,
+        jump_if_null: true,
+    });
+    let schema_table = resolver
+        .schema()
+        .get_btree_table(NamespaceId::ROOT, SQLITE_TABLEID)
+        .expect("every schema has sqlite_schema");
+    let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(schema_table));
+    program.emit_insn(Insn::OpenWrite {
+        cursor_id,
+        root_page: 1i64.into(),
+        db: database_id,
+    });
+    program.emit_insn(Insn::Rewind {
+        cursor_id,
+        pc_if_empty: end,
+    });
+    let (row, next) = (program.allocate_label(), program.allocate_label());
+    program.preassign_label_to_next_insn(row);
+    let columns = program.alloc_registers(5);
+    let root_page = columns + 3;
+    program.emit_column_or_rowid(cursor_id, 3, root_page);
+    program.emit_insn(Insn::Ne {
+        lhs: root_page,
+        rhs: moved_page,
+        target_pc: next,
+        flags: CmpInsFlags::default(),
+        collation: CollationSeq::for_internal_values(),
+    });
+    for column in [0, 1, 2, 4] {
+        program.emit_column_or_rowid(cursor_id, column, columns + column);
+    }
+    program.emit_insn(Insn::Integer {
+        value: root,
+        dest: root_page,
+    });
+    let (rowid, record) = (program.alloc_register(), program.alloc_register());
+    program.emit_insn(Insn::RowId {
+        cursor_id,
+        dest: rowid,
+    });
+    program.emit_insn(Insn::MakeRecord {
+        start_reg: to_u32(columns),
+        count: to_u32(5),
+        dest_reg: to_u32(record),
+        index_name: None,
+        affinity_str: None,
+    });
+    program.emit_insn(Insn::Insert {
+        cursor: cursor_id,
+        key_reg: rowid,
+        record_reg: record,
+        flag: InsertFlags::new(),
+        table_name: SQLITE_TABLEID.into(),
+    });
+    program.emit_insn(Insn::Goto { target_pc: end });
+    program.preassign_label_to_next_insn(next);
+    program.emit_insn(Insn::Next {
+        cursor_id,
+        pc_if_next: row,
+        fullscan: false,
+        is_index: false,
+    });
+    program.preassign_label_to_next_insn(end);
+}
+
 pub(super) fn translate_drop_table(
     tbl_name: ast::QualifiedName,
     resolver: &mut Resolver,
@@ -2410,6 +2495,25 @@ pub(super) fn translate_drop_table(
         }),
     )?;
 
+    // With a pointer map, each Destroy moves the last root page of the database. So that it isn't
+    // one of this table's, the last of these goes first.
+    let moves_root_pages = connection
+        .get_pager_from_database_index(&database_id)?
+        .has_pointer_map();
+    if moves_root_pages {
+        let mut roots: Vec<i64> = indices
+            .iter()
+            .filter(|index| index.index_method.is_none() || index.is_backing_btree_index())
+            .map(|index| index.root_page)
+            .chain(table.btree().map(|table| table.root_page))
+            .collect();
+        roots.sort_unstable_by(|a, b| b.cmp(a));
+        for root in roots {
+            emit_destroy_with_pointer_map(program, resolver, database_id, root);
+        }
+        program.emit_int(0, table_name_and_root_page_register);
+    }
+
     //  2. Destroy the indices within a loop
     for index in &indices {
         if index.index_method.is_some() && !index.is_backing_btree_index() {
@@ -2419,7 +2523,7 @@ pub(super) fn translate_drop_table(
                 db: database_id,
                 cursor_id,
             });
-        } else {
+        } else if !moves_root_pages {
             program.emit_insn(Insn::Destroy {
                 db: database_id,
                 root: index.root_page,
@@ -2437,6 +2541,7 @@ pub(super) fn translate_drop_table(
 
     //  3. Destroy the table structure
     match table.as_ref() {
+        Table::BTree(_) if moves_root_pages => {}
         Table::BTree(table) => {
             program.emit_insn(Insn::Destroy {
                 db: database_id,

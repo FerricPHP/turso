@@ -10,7 +10,10 @@ use crate::schema::ident::Ident;
 use crate::security::roles::RoleId;
 use crate::state_machine::StateMachine;
 use crate::statement::{SqlText, StatementOrigin};
-use crate::storage::{checksum::CHECKSUM_REQUIRED_RESERVED_BYTES, pager::SavepointResult};
+use crate::storage::{
+    checksum::CHECKSUM_REQUIRED_RESERVED_BYTES,
+    pager::{AutoVacuumMode, SavepointResult},
+};
 use crate::sync::{
     atomic::{
         AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering,
@@ -703,6 +706,8 @@ pub struct Connection {
     /// never cleared, so the statement paths that visit the non-main pagers
     /// can skip the catalog locks while no such pager can exist.
     pub(super) has_non_main_pagers: AtomicBool,
+    /// What [Connection::set_auto_vacuum_of_vacuum] was told.
+    auto_vacuum_of_vacuum: RwLock<Option<AutoVacuumMode>>,
     query_only: CompiledFlag,
     /// True while a READ ONLY transaction is active. Cleared when the
     /// transaction ends (COMMIT, ROLLBACK, or any implicit rollback).
@@ -1015,6 +1020,7 @@ impl Connection {
             qualifiers: crate::Qualifiers::default(),
             search_path: RwLock::new(None),
             has_non_main_pagers: AtomicBool::new(false),
+            auto_vacuum_of_vacuum: RwLock::new(None),
             query_only: CompiledFlag::new(false),
             tx_read_only: CompiledFlag::new(false),
             vdbe_trace: AtomicBool::new(false),
@@ -5175,6 +5181,18 @@ impl Connection {
             None => BusyHandler::None,
         };
         self.bump_prepare_context_generation();
+    }
+
+    /// Sets the `auto_vacuum` that the next VACUUM gives its database, 0 to 2, in the place of the
+    /// one that it has. SQLite takes it from a `PRAGMA auto_vacuum` (`db->nextAutovac`).
+    pub fn set_auto_vacuum_of_vacuum(&self, mode: u8) {
+        *self.auto_vacuum_of_vacuum.write() = (mode <= 2).then(|| mode.into());
+    }
+
+    /// The `auto_vacuum` of the database that a VACUUM makes of the one of `source`.
+    pub(crate) fn auto_vacuum_of_vacuum(&self, source: &Pager) -> AutoVacuumMode {
+        let mode = *self.auto_vacuum_of_vacuum.read();
+        mode.unwrap_or_else(|| source.get_auto_vacuum_mode())
     }
 
     /// Sets maximum total accumulated timeout. If the duration is Zero, we unset the busy handler.

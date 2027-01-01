@@ -813,7 +813,10 @@ impl BTreeCell {
             BTreeCell::TableInteriorCell(_) => return None,
         };
         let rest = (payload_size as usize).saturating_sub(local.len());
-        Some(OverflowChain::new(first, rest, usable_size))
+        Some(OverflowChain {
+            first,
+            pages: rest.div_ceil(usable_size - 4),
+        })
     }
 }
 
@@ -825,21 +828,15 @@ pub(super) struct OverflowChain {
     pub pages: usize,
 }
 
-impl OverflowChain {
-    /// The chain that begins at the page `first` and holds `size` bytes of payload.
-    pub fn new(first: u32, size: usize, usable_size: usize) -> Self {
-        Self {
-            first,
-            pages: size.div_ceil(usable_size - 4),
-        }
-    }
-}
-
 /// The pages that a cell points to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CellLinks {
+    /// Where the cell is on its page. The number of the left child comes first in it.
+    pub start: usize,
     pub left_child: Option<u32>,
     pub overflow: Option<OverflowChain>,
+    /// Where the number of the first overflow page is.
+    pub overflow_at: usize,
 }
 
 #[derive(Debug, Clone)]

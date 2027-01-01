@@ -789,6 +789,7 @@ fn finish_in_subquery_plan(
                 in_subquery_collation(lhs_exprs[i], Some(referenced_tables), plan, i, resolver)?
             };
             Ok::<_, crate::LimboError>(IndexColumn {
+                after_key: false,
                 name: c.name(table_references).unwrap_or("").to_string(),
                 order: SortOrder::Asc,
                 nulls_order: None,

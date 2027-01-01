@@ -5050,6 +5050,7 @@ fn ephemeral_index_build(
         };
         let is_key = constraint_refs.iter().any(|c| c.table_col_pos == Some(i));
         Ok(IndexColumn {
+            after_key: false,
             name: c.name.clone(),
             order: SortOrder::Asc,
             nulls_order: None,

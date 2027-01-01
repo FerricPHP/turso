@@ -1751,6 +1751,15 @@ fn insn_to_row(
                 0,
                 "".to_string()
             ),
+            Insn::IncrVacuum { db, pages } => (
+                "IncrVacuum",
+                *db as i64,
+                i64::from(*pages),
+                0,
+                Value::build_text(""),
+                0,
+                format!("iDb={db}"),
+            ),
             Insn::ClearBtree { db, root, count } => (
                 "ClearBtree",
                 *root,

@@ -149,6 +149,7 @@ pub(crate) fn pragma_for(pragma: &PragmaName) -> Pragma {
             PragmaFlags::NoColumns1 | PragmaFlags::Result0,
             &["auto_vacuum"],
         ),
+        IncrementalVacuum => Pragma::new(PragmaFlags::NeedSchema | PragmaFlags::NoColumns, &[]),
         AutomaticIndex => Pragma::new(
             PragmaFlags::NoColumns1 | PragmaFlags::Result0,
             &["automatic_index"],

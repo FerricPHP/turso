@@ -220,15 +220,6 @@ pub(super) fn vacuum_target_opts_from_source(source_db: &Database) -> DatabaseOp
         .with_without_rowid(source_db.experimental_without_rowid_enabled())
 }
 
-pub(super) fn reject_unsupported_vacuum_auto_vacuum_mode(mode: AutoVacuumMode) -> Result<()> {
-    if matches!(mode, AutoVacuumMode::Incremental) {
-        return Err(LimboError::InternalError(
-            "Incremental auto-vacuum is not supported".to_string(),
-        ));
-    }
-    Ok(())
-}
-
 /// Database header metadata that the target build must finalize before commit.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct VacuumDbHeaderMeta {
@@ -1808,7 +1799,6 @@ fn vacuum_in_place_step(
                     )
                     .into());
                 }
-                reject_unsupported_vacuum_auto_vacuum_mode(source_pager.get_auto_vacuum_mode())?;
                 // 6. Reject non-WAL pagers.
                 let wal = source_pager.wal.as_ref().ok_or_else(|| {
                     LimboError::InternalError("VACUUM requires a WAL-mode database".to_string())
@@ -1928,7 +1918,7 @@ fn vacuum_in_place_step(
                     source_db_id: db,
                     header_meta,
                     target_mvcc_enabled: false,
-                    target_auto_vacuum_mode: source_pager.get_auto_vacuum_mode(),
+                    target_auto_vacuum_mode: connection.auto_vacuum_of_vacuum(&source_pager),
                     copy_mvcc_metadata_table: source_db.mvcc_enabled(),
                 };
 

@@ -4517,6 +4517,28 @@ impl Schema {
 
     /// The objects of namespace `id`, to change. The namespace must exist:
     /// the root always does, and any other id comes from this schema.
+    /// Notes that the b-tree with the root page `from` has the root page `to` now.
+    pub(crate) fn root_page_moved(&mut self, from: i64, to: i64) {
+        for objects in self.namespaces.values_mut() {
+            for table in objects.tables.values_mut() {
+                if matches!(&**table, Table::BTree(table) if table.root_page == from) {
+                    if let Table::BTree(table) = Arc::make_mut(table) {
+                        Arc::make_mut(table).root_page = to;
+                    }
+                }
+            }
+            for index in objects.indexes.all_mut() {
+                if index.root_page == from {
+                    Arc::make_mut(index).root_page = to;
+                }
+            }
+        }
+        #[cfg(feature = "conn_raw_api")]
+        if let Some(name) = self.table_names_by_root_page.remove(&from) {
+            self.table_names_by_root_page.insert(to, name);
+        }
+    }
+
     fn namespace_mut(&mut self, id: NamespaceId) -> &mut NamespaceSchema {
         self.namespaces
             .get_mut(&id)
@@ -6117,6 +6139,7 @@ impl BTreeTable {
         for column in index.columns.drain(self.stored_key_columns().count()..) {
             index.primary_key.try_reserve(1)?;
             index.primary_key.push(IndexColumn {
+                after_key: false,
                 collation: CollationSeq::Text(TextCollation::Binary),
                 ..column
             });
@@ -6195,12 +6218,10 @@ impl BTreeTable {
             let is_key = columns.iter().any(|key| key.pos_in_table == position);
             if !is_key && !column.is_virtual_generated() {
                 let collation = column.collation();
-                columns.push(IndexColumn::stored(
-                    position,
-                    column,
-                    SortOrder::Asc,
-                    collation,
-                ));
+                columns.push(IndexColumn {
+                    after_key: true,
+                    ..IndexColumn::stored(position, column, SortOrder::Asc, collation)
+                });
             }
         }
         Ok(Index {
@@ -8882,6 +8903,8 @@ pub struct IndexColumn {
     /// expression as written here, but it is still a column: see
     /// [IndexColumn::expression]. [Index::bound] has the bound expressions.
     pub expr: Option<Box<Expr>>,
+    /// Whether the column is behind the key of a WITHOUT ROWID table, in [BTreeTable::as_index].
+    pub after_key: bool,
 }
 
 impl IndexColumn {
@@ -8896,6 +8919,7 @@ impl IndexColumn {
             explicit_collation: None,
             default: column.default.clone(),
             expr: None,
+            after_key: false,
         }
     }
 }
@@ -8941,6 +8965,7 @@ impl IndexColumn {
             explicit_collation: None,
             default: None,
             expr: None,
+            after_key: false,
         }
     }
 
@@ -8985,6 +9010,7 @@ impl IndexColumn {
                 explicit_collation: None,
                 default: None,
                 expr: None,
+                after_key: false,
             })
             .for_each(|col| cols.push(col));
 
@@ -9197,6 +9223,7 @@ impl Index {
             };
             primary_keys
                 .push_within_capacity(IndexColumn {
+                    after_key: false,
                     name: normalize_ident(table.name.rules(), col_name),
                     order: *order,
                     nulls_order: constraint_columns.get(i).and_then(|c| c.nulls_order),
@@ -9266,6 +9293,7 @@ impl Index {
             };
             unique_cols
                 .push_within_capacity(IndexColumn {
+                    after_key: false,
                     name: normalize_ident(table.name.rules(), col.name.as_str()),
                     order: *sort_order,
                     nulls_order: constraint_columns.get(i).and_then(|c| c.nulls_order),
