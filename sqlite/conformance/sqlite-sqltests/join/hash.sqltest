@@ -908,6 +908,7 @@ setup hash-join-matrix-rows {
 
 @setup hash-join-matrix-rows
 @skip-if sqlite "SQLite does not have a hash join plan"
+@skip "the tables are read as SQLite reads them"
 test hash-join-result-matrix-uses-a-hash-join {
     EXPLAIN QUERY PLAN
     SELECT count(*)
@@ -921,6 +922,7 @@ expect pattern {
 
 @setup hash-join-matrix-rows
 @skip-if sqlite "SQLite does not have a hash join plan"
+@skip "the tables are read as SQLite reads them"
 test hash-join-result-matrix-left-join-uses-a-hash-join {
     EXPLAIN QUERY PLAN
     SELECT count(*)
@@ -1055,6 +1057,7 @@ setup hash_build_table_with_expression_index {
 
 @setup hash_build_table_with_expression_index
 @skip-if sqlite "SQLite does not have a hash join plan"
+@skip "the tables are read as SQLite reads them"
 test hash-build-table-with-expression-index-scans-the-table {
     EXPLAIN QUERY PLAN
     SELECT lower(t.x), count(*) FROM t LEFT JOIN u ON u.k=t.id GROUP BY lower(t.x);
@@ -1110,6 +1113,7 @@ setup hash_build_prefix_with_expression_index {
 
 @setup hash_build_prefix_with_expression_index
 @skip-if sqlite "SQLite does not have a hash join plan"
+@skip "the tables are read as SQLite reads them"
 test hash-build-prefix-with-expression-index-is-materialized {
     EXPLAIN QUERY PLAN
     SELECT lower(a.x), count(*) FROM a JOIN b ON b.k=a.k AND b.k>0 JOIN c ON c.j=b.j

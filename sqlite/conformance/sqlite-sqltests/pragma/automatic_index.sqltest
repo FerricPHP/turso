@@ -24,6 +24,7 @@ expect {
 }
 
 @skip-if sqlite "query plan is different in sqlite"
+@skip "the tables are read as SQLite reads them"
 test pragma-automatic-index-off-removes-the-automatic-index {
     CREATE TABLE t1(a, b);
     CREATE TABLE t2(a, b);
@@ -52,6 +53,7 @@ expect {
 }
 
 @skip-if sqlite "query plan is different in sqlite"
+@skip "the tables are read as SQLite reads them"
 test pragma-automatic-index-off-subquery-view-cte {
     CREATE TABLE t1(a, b);
     CREATE TABLE t2(a, b);

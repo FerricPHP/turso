@@ -3063,6 +3063,31 @@ fn reduce_outer_joins(
     }
 }
 
+/// The condition at `at`, out of likely(), unlikely() and likelihood(). As
+/// sqlite3ExprImpliesNonNullRow() does it, only the first of several conditions comes out of it:
+/// the others are the right sides of an AND.
+fn without_likely(where_clause: &[WhereTerm], at: usize) -> &ast::Expr {
+    let is_of_where = |term: &WhereTerm| term.origin.join_origin().is_none();
+    let mut expr = &where_clause[at].expr;
+    if where_clause.iter().position(is_of_where) != Some(at) {
+        return expr;
+    }
+    loop {
+        expr = match expr {
+            ast::Expr::FunctionCall { name, args, .. }
+                if !args.is_empty()
+                    && ["likely", "unlikely", "likelihood"]
+                        .iter()
+                        .any(|own| name.as_str().eq_ignore_ascii_case(own)) =>
+            {
+                &args[0]
+            }
+            ast::Expr::Parenthesized(inner) if inner.len() == 1 => &inner[0],
+            _ => return expr,
+        };
+    }
+}
+
 /// [reduce_outer_joins] for one table.
 fn reduce_outer_join(
     where_clause: &mut [WhereTerm],
@@ -3103,7 +3128,8 @@ fn reduce_outer_join(
                 };
                 term_can_reduce_join
                     && where_term_rejects_null_row(
-                        operand_of_not_null(where_clause, at).unwrap_or(&term.expr),
+                        operand_of_not_null(where_clause, at)
+                            .unwrap_or_else(|| without_likely(where_clause, at)),
                         table_id,
                         Some(table_references),
                         resolver.catalog.typer_if_any(),

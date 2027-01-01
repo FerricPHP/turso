@@ -1452,9 +1452,9 @@ pub(super) fn plan_bound_select(
         // compute the necessary sort order for the GROUP BY clause
         (group_by.sort_order, group_by.nulls_order) = compute_group_by_sort_order(
             &group_by.exprs,
-            &plan.order_by,
-            &plan.aggregates,
-            resolver,
+            &(plan.order_by.iter())
+                .map(|(expr, direction, nulls)| (&**expr, *direction, *nulls))
+                .collect::<Vec<_>>(),
         );
         debug_assert_eq!(
             group_by.exprs.len(),

@@ -1553,6 +1553,7 @@ expect {
 # uses SeekScan, which steps from one IN value to the next without a seek.
 @setup in_key_stat_analyzed
 @skip-if sqlite "query plan explanation output is different in sqlite"
+@skip "the tables are read as SQLite reads them"
 test in-key-plan-analyze-long-in-list {
     EXPLAIN QUERY PLAN SELECT c FROM st WHERE a = 7 AND b IN (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49);
 }

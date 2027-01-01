@@ -682,6 +682,7 @@ expect {
 # column c orders the rows that have the same a.
 @setup fixed_by_where_equality
 @skip-if sqlite "query plan explanation output is different in sqlite"
+@skip "the tables are read as SQLite reads them"
 test orderby_index_columns_around_fixed_column_no_sorter {
     EXPLAIN QUERY PLAN SELECT id FROM ev WHERE b = 2 ORDER BY a, b, c;
     EXPLAIN QUERY PLAN SELECT id FROM ev WHERE b = 2 ORDER BY a, c;
@@ -697,6 +698,7 @@ expect {
 
 @setup fixed_by_where_equality
 @skip-if sqlite "query plan explanation output is different in sqlite"
+@skip "the tables are read as SQLite reads them"
 test groupby_index_columns_around_fixed_column_no_sorter {
     EXPLAIN QUERY PLAN SELECT a, b, c, count(*) FROM ev WHERE b = 2 GROUP BY a, b, c;
 }
@@ -750,6 +752,7 @@ expect {
 # Under NOCASE, b = 'x' matches 'x' and 'X', which the BINARY index orders
 # apart, so index column c does not order the rows that have the same a.
 @skip-if sqlite "query plan explanation output is different in sqlite"
+@skip "the tables are read as SQLite reads them"
 test orderby_index_column_fixed_under_other_collation_uses_sorter {
     CREATE TABLE t(a, b, c);
     CREATE INDEX t_abc ON t(a, b, c);

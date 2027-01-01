@@ -14,6 +14,7 @@ use crate::translate::expr::{
     translate_jump_unless_true, walk_expr, walk_expr_mut, NoConstantOptReason, WalkControl,
 };
 use crate::translate::expr_context::ExprContext;
+use crate::translate::group_by::compute_group_by_sort_order;
 use crate::translate::order_by::EmitOrderBy;
 use crate::translate::plan::{
     Aggregate, Distinctness, JoinOrderMember, JoinedTable, NameSource, QueryDestination,
@@ -216,6 +217,17 @@ fn split_window_layer(
         subquery_result_columns: &mut subquery_result_columns,
         subquery_id: &subquery_id,
     };
+
+    if let Some(group_by) = &mut outer_plan.group_by {
+        // (The rows come from there in the order of this window.)
+        let partition = current_window.partition_by.iter();
+        let partition = partition.map(|expr| (expr, SortOrder::Asc, None));
+        let order = current_window.order_by.iter();
+        let order = order.map(|(expr, direction, nulls)| (expr, *direction, *nulls));
+        let order: Vec<_> = partition.chain(order).collect();
+        (group_by.sort_order, group_by.nulls_order) =
+            compute_group_by_sort_order(&group_by.exprs, &order);
+    }
 
     // Build the ORDER BY clause for the subquery by concatenating the window’s PARTITION BY
     // columns with its ORDER BY columns.This ensures that rows in the subquery are returned

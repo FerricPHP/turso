@@ -16,6 +16,7 @@ use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{walk_expr, walk_expr_mut, WalkControl};
 use crate::translate::expr_context::ExprContext;
+use crate::translate::group_by::can_return_json_subtype;
 use crate::translate::plan::{
     ColumnUsedMask, JoinOrderMember, JoinOrigin, JoinType, JoinedTable, NameSource, Operation,
     OuterQueryReference, Plan, Scan, SelectPlan, SubqueryOrigin, SubqueryState, TableReferences,
@@ -406,7 +407,8 @@ fn merge_subqueries(plan: &mut SelectPlan, is_arm: bool, resolver: &Resolver<'_>
 fn drop_order_without_use(plan: &mut SelectPlan, at: usize) {
     let is_join = plan.joined_tables().len() > 1;
     let has_order = !plan.order_by.is_empty();
-    let needs_order = needs_ordered_rows(plan);
+    // (The subquery of a window function gives the rows of each partition after each other.)
+    let needs_order = needs_ordered_rows(plan) || plan.window.is_some();
     let Some(sub) = subquery_mut(plan, at) else {
         return;
     };
@@ -528,8 +530,28 @@ fn flatten(
     let has_value =
         |column: usize| !matches!(columns[column], Expr::Column { .. } | Expr::RowId { .. });
     name_collations(plan, id, &has_value, resolver)?;
+    if is_outer {
+        drop_settled_null_tests(plan, at);
+    }
     merge(plan, at, id, is_outer, &columns)?;
     Ok(true)
+}
+
+/// Takes the tests for NOT NULL of columns that are NOT NULL out of the subquery. As conditions of
+/// a LEFT JOIN they would read these columns.
+fn drop_settled_null_tests(plan: &mut SelectPlan, at: usize) {
+    let Some(sub) = subquery_mut(plan, at) else {
+        return;
+    };
+    let Table::BTree(own) = &sub.joined_tables()[0].table else {
+        return;
+    };
+    let own = own.clone();
+    sub.where_clause
+        .retain(|term| match constraints::null_test(&term.expr) {
+            Some((Expr::Column { column, .. }, false)) => !own.columns()[*column].notnull(),
+            _ => true,
+        });
 }
 
 /// Whether a subquery can be merged as far as that depends on itself.
@@ -612,6 +634,10 @@ fn values_of_columns(
         if is_column || !used.columns.contains(&at) {
             values.push(column.expr.clone());
             continue;
+        }
+        if can_return_json_subtype(&column.expr) && is_read_by_json_function(plan, id, at) {
+            // (SQLite has OP_ClrSubtype for that: a value out of a subquery is only a text.)
+            return Ok(None);
         }
         let collation = context.expr_collation(&column.expr)?;
         // It keeps its collation, without that being one that the query names. No expression can
@@ -710,6 +736,37 @@ fn is_compared_by_collation(
     });
     let mut within = plans_within(plan).flat_map(selects_of);
     is_compared || within.any(|plan| is_compared_by_collation(plan, id, at, resolver))
+}
+
+/// Whether a function that tells JSON from other texts reads the column `at` of the table `id`.
+fn is_read_by_json_function(plan: &SelectPlan, id: TableInternalId, at: usize) -> bool {
+    let mut is_read = false;
+    for_each_expr(plan, &mut |expr| {
+        is_read |= is_read_by_json_function_in(expr, id, at);
+    });
+    let mut within = plans_within(plan).flat_map(selects_of);
+    is_read || within.any(|plan| is_read_by_json_function(plan, id, at))
+}
+
+fn is_read_by_json_function_in(expr: &Expr, id: TableInternalId, at: usize) -> bool {
+    let is_it = |expr: &Expr| matches!(expr, Expr::Column { table, column, .. } if *table == id && *column == at);
+    let mut is_read = false;
+    let _ = walk_expr(expr, &mut |expr| {
+        if let Expr::FunctionCall { name, args, .. } = expr {
+            let name = name.as_str();
+            let starts = name.get(..4).unwrap_or(name);
+            if starts.eq_ignore_ascii_case("json") || name.eq_ignore_ascii_case("subtype") {
+                for arg in args {
+                    let _ = walk_expr(arg, &mut |expr| {
+                        is_read |= is_it(expr);
+                        Ok(WalkControl::Continue)
+                    });
+                }
+            }
+        }
+        Ok(WalkControl::Continue)
+    });
+    is_read
 }
 
 /// Names BINARY as the collation of each column of the table `id` for which `has_value`, where a
@@ -986,6 +1043,13 @@ fn push_terms_down(plan: &mut SelectPlan, at: usize, resolver: &Resolver<'_>) ->
     let id = table.internal_id;
     let context = ExprContext::new(Some(&plan.table_references), resolver);
     let mut collations = Vec::with_capacity(sub.columns.len());
+    let first = match sub.plan.as_ref() {
+        Plan::Select(sub) => Some(&**sub),
+        Plan::CompoundSelect { left, .. } => left.first().map(|(first, _)| first),
+        _ => None,
+    };
+    let columns = first.into_iter().flat_map(|first| &first.result_columns);
+    let rowids: Vec<bool> = columns.map(|column| is_rowid(&column.expr)).collect();
     for column in 0..sub.columns.len() {
         let column = Expr::Column {
             database: None,
@@ -1009,7 +1073,12 @@ fn push_terms_down(plan: &mut SelectPlan, at: usize, resolver: &Resolver<'_>) ->
             }
             Ok(WalkControl::Continue)
         })?;
-        if is_of_join && constant.is_constant(resolver) {
+        let reads_json = |at| is_read_by_json_function_in(&term.expr, id, at);
+        if is_of_join
+            && constant.is_constant(resolver)
+            // (See values_of_columns().)
+            && !(0..sub.columns.len()).any(reads_json)
+        {
             terms.push(term.clone());
         }
     }
@@ -1021,13 +1090,13 @@ fn push_terms_down(plan: &mut SelectPlan, at: usize, resolver: &Resolver<'_>) ->
         return Ok(());
     }
     match crate::sync::Arc::make_mut(sub).plan.as_mut() {
-        Plan::Select(sub) => add_terms(sub, id, &terms, &collations, resolver),
+        Plan::Select(sub) => add_terms(sub, id, &terms, &collations, &rowids, resolver),
         Plan::CompoundSelect {
             left, right_most, ..
         } => {
             let arms = left.iter_mut().map(|(arm, _)| arm);
             for arm in arms.chain(std::iter::once(right_most.as_mut())) {
-                add_terms(arm, id, &terms, &collations, resolver)?;
+                add_terms(arm, id, &terms, &collations, &rowids, resolver)?;
             }
             Ok(())
         }
@@ -1151,6 +1220,7 @@ fn add_terms(
     id: TableInternalId,
     terms: &[WhereTerm],
     collations: &[CollationSeq],
+    rowids: &[bool],
     resolver: &Resolver<'_>,
 ) -> Result<()> {
     if std::mem::replace(&mut sub.has_pushed_terms, true) {
@@ -1197,7 +1267,10 @@ fn add_terms(
                 if *table == id {
                     let value = &sub.result_columns[*column].expr;
                     let wanted = &collations[*column];
-                    let is_wanted = context.expr_collation(value)? == *wanted;
+                    // (A rowid has no collation for SQLite, not even BINARY. That shows where a
+                    // named one is in the way, as in a comparison of rows.)
+                    let is_wanted = context.expr_collation(value)? == *wanted
+                        && is_rowid(value) == rowids.get(*column).copied().unwrap_or(false);
                     *expr = value_in_place(value);
                     if !is_wanted {
                         let name = ast::Name::exact(wanted.to_string());
@@ -1490,6 +1563,17 @@ fn replace_in_select(
 }
 
 /// The value of a column as it stands in an expression in place of the column.
+fn is_rowid(value: &Expr) -> bool {
+    matches!(
+        value,
+        Expr::RowId { .. }
+            | Expr::Column {
+                is_rowid_alias: true,
+                ..
+            }
+    )
+}
+
 fn value_in_place(value: &Expr) -> Expr {
     match value {
         Expr::Column { .. } | Expr::RowId { .. } | Expr::Literal(_) | Expr::Parenthesized(_) => {

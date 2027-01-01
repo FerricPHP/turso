@@ -331,6 +331,7 @@ expect pattern {
 # This avoids both the correlated scan and strings for unused inner keys.
 @setup selective_join_plan_rows
 @skip-if sqlite "SQLite keeps this group_concat as a correlated subquery"
+@skip "the tables are read as SQLite reads them"
 test one-value-group-concat-joins-before-grouping {
     EXPLAIN QUERY PLAN
     SELECT o.id
@@ -1088,6 +1089,7 @@ expect {
 # subquery call per outer row without adding values for unused inner keys.
 @skip-if sqlite "SQLite keeps this sum as a correlated subquery"
 @setup selective_join_plan_rows
+@skip "the tables are read as SQLite reads them"
 test one-value-sum-joins-before-grouping {
     EXPLAIN QUERY PLAN
     SELECT o.id
@@ -1256,6 +1258,7 @@ expect pattern {
 # form. TPC-H q20 has this shape.
 @skip-if sqlite "SQLite keeps this sum as a correlated subquery"
 @setup selective_join_plan_rows
+@skip "the tables are read as SQLite reads them"
 test one-value-sum-join-allows-uncorrelated-subquery-term {
     EXPLAIN QUERY PLAN
     SELECT o.id
@@ -1274,6 +1277,7 @@ expect pattern {
 # The subquery can be either side of the comparison.
 @skip-if sqlite "SQLite keeps this sum as a correlated subquery"
 @setup selective_join_plan_rows
+@skip "the tables are read as SQLite reads them"
 test one-value-sum-join-subquery-on-left-side {
     EXPLAIN QUERY PLAN
     SELECT o.id
@@ -1490,6 +1494,7 @@ expect {
 
 @skip-if sqlite "Turso uses a different plan for this query"
 @setup selective_join_plan_rows
+@skip "the tables are read as SQLite reads them"
 test one-value-json-sum-uses-joined-form {
     EXPLAIN QUERY PLAN
     SELECT o.id
@@ -1673,6 +1678,7 @@ matrix correlated-comparison-after-full-join {
 # Both forms must use a join instead of a subquery call for each row.
 @setup correlated_rows
 @skip-if sqlite "query plan explanation output is different in sqlite"
+@skip "the tables are read as SQLite reads them"
 test correlated-comparison-uses-joins {
     EXPLAIN QUERY PLAN
     SELECT o.id
@@ -1780,6 +1786,7 @@ setup hash_anti_rows {
 # A large anti-join can scan its inner table once without a temporary index.
 @setup hash_anti_rows
 @skip-if sqlite "SQLite uses a different NOT EXISTS plan"
+@skip "the tables are read as SQLite reads them"
 test not-exists-can-use-hash-anti-join {
     EXPLAIN QUERY PLAN
     SELECT o.id

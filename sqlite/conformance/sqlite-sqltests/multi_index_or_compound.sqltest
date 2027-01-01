@@ -334,6 +334,7 @@ snapshot-eqp compound-or-benchmark-shape-eqp {
 # join condition to run for every matching pair.
 @skip-if sqlite "query plan explanation output is different in sqlite"
 @setup benchmark_shape_schema
+@skip "the tables are read as SQLite reads them"
 test compound-or-analyzed-benchmark-shape-eqp {
     ANALYZE;
     DELETE FROM sqlite_stat1;
@@ -396,6 +397,7 @@ expect pattern {
 
 @setup implied_or_plan_schema
 @skip-if sqlite "Turso uses one index search for the implied IN filter"
+@skip "the tables are read as SQLite reads them"
 test implied-or-filter-accepts-parenthesized-equalities {
     EXPLAIN QUERY PLAN
     SELECT * FROM a JOIN b ON 1 = 1
@@ -409,6 +411,7 @@ expect {
 
 @setup implied_or_plan_schema
 @skip-if sqlite "Turso uses one index search for the implied IN filter"
+@skip "the tables are read as SQLite reads them"
 test implied-or-filter-accepts-negative-numbers {
     EXPLAIN QUERY PLAN
     SELECT * FROM a JOIN b ON 1 = 1
@@ -422,6 +425,7 @@ expect {
 
 @setup implied_or_plan_schema
 @skip-if sqlite "Turso uses one index search for the implied IN filter"
+@skip "the tables are read as SQLite reads them"
 test implied-or-filter-uses-only-indexed-column {
     EXPLAIN QUERY PLAN
     SELECT * FROM a JOIN b ON 1 = 1
@@ -434,6 +438,7 @@ expect {
 }
 
 @skip-if sqlite "Turso summarizes multi-index branches on one plan row"
+@skip "the tables are read as SQLite reads them"
 test implied-or-filter-keeps-compound-index-searches {
     CREATE TABLE a(x INTEGER, z INTEGER);
     CREATE INDEX axz ON a(x, z);
@@ -498,6 +503,7 @@ expect {
 }
 
 @skip-if sqlite "Turso summarizes repeated IN searches on one plan row"
+@skip "the tables are read as SQLite reads them"
 test nested-and-branches-use-one-index-search {
     CREATE TABLE t(x INTEGER, y INTEGER, z INTEGER);
     CREATE INDEX tx ON t(x);

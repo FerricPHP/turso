@@ -16,6 +16,7 @@
 
 use super::constraints::{BinaryExprSide, Constraint, ConstraintOperator, TableConstraints};
 use super::cost::log_est;
+use super::lift_common_subexpressions::{add_first_of_rows, first_of_rows};
 use super::order::{ColumnTarget, OrderTarget, OrderTargetPurpose};
 use super::{constraints, cost_params::CostModelParams, AvailableIndexes};
 use crate::ast::{
@@ -25,7 +26,9 @@ use crate::schema::{ident::Ident, BTreeTable, Index, Schema, Table};
 use crate::stats::TableStat;
 use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
-use crate::translate::expr::{expr_references_any_subquery, get_expr_affinity, unwrap_parens};
+use crate::translate::expr::{
+    expr_references_any_subquery, get_expr_affinity, unwrap_parens, walk_expr, WalkControl,
+};
 use crate::translate::expr_context::{ExprContext, TableMetadata};
 use crate::translate::expression_index::index_expression_position;
 use crate::translate::integrity_check::place_of_primary_key;
@@ -281,6 +284,10 @@ struct Term {
     is_settled: bool,
     /// Of a LIKE or GLOB: the range of the texts that begin as its pattern does.
     prefix: Option<Prefix>,
+    /// How often it holds, if the query says it (truthProb).
+    truth: Option<i32>,
+    /// Whether the query has it only in another one (TERM_SLICE).
+    is_part: bool,
 }
 
 /// The left side of a condition.
@@ -309,6 +316,8 @@ struct Search<'c> {
     /// Its place in the WHERE clause. None for the constraint of an IS NOT NULL.
     at: usize,
     constraint: Option<&'c Constraint>,
+    /// That of its term.
+    truth: Option<i32>,
 }
 
 /// What a part of the WHERE clause has: the whole clause, or a disjunct of an OR.
@@ -378,6 +387,12 @@ fn terms_of(
         }
         let (mut reduces, mut is_mirrored) = (0, false);
         match expr {
+            Expr::Binary(..) if first_of_rows(expr).is_some() => {
+                if let Some(Expr::Binary(a, _, b)) = first_of_rows(expr) {
+                    let is_indexed = |side: &Expr| is_indexed(query, without_collation(side));
+                    is_mirrored = is_indexed(&a) && is_indexed(&b);
+                }
+            }
             Expr::Binary(a, op, b_side) if is_search(*op) => {
                 let b = b_side;
                 let (a, b) = (without_collation(a), without_collation(b));
@@ -420,13 +435,18 @@ fn terms_of(
             is_mirrored,
             is_settled,
             prefix: prefix_of(query.tables, query.like_rules, expr)?,
+            truth: match term.source {
+                TermSource::Guessed(truth) => Some(truth),
+                _ => None,
+            },
+            is_part: term.source == TermSource::PartOfRows,
         });
     }
     Ok(all)
 }
 
-/// The ranges of an index that a condition means without saying so: those of a LIKE or GLOB, and
-/// that of an IS NOT NULL. They are for a part of an OR that is searched for by itself.
+/// The ranges of an index that a condition means without saying so: those of a LIKE or GLOB, that
+/// of an IS NOT NULL, and that of two rows that are compared. They are for a part of an OR that is searched for by itself.
 pub(super) fn ranges_of(
     tables: &TableReferences,
     rules: LikeRules,
@@ -436,9 +456,10 @@ pub(super) fn ranges_of(
     if let (Expr::Like { lhs, .. }, Some(prefix)) = (expr, prefix_of(tables, rules, expr)?) {
         return Ok(prefix.terms(unwrap_parens(lhs)?.clone()).into());
     }
+    let of_rows = first_of_rows(expr);
     let is_not_null = not_null_column(expr).is_some();
-    let term = is_not_null.then(|| WhereTerm {
-        expr: expr.clone(),
+    let term = (is_not_null || of_rows.is_some()).then(|| WhereTerm {
+        expr: of_rows.unwrap_or_else(|| expr.clone()),
         origin: WhereTermOrigin::Where,
         consumed: true,
         source: TermSource::Query,
@@ -660,14 +681,21 @@ struct FixedColumn {
 
 fn fixed_columns(query: &Query<'_>) -> Result<Fixed> {
     let mut fixed = Fixed::default();
-    let is_own = |term: &&WhereTerm| !term.consumed && term.source != TermSource::EndOfBetween;
+    let is_own = |term: &&WhereTerm| {
+        !term.consumed
+            && !matches!(
+                term.source,
+                TermSource::EndOfBetween | TermSource::PartOfRows
+            )
+    };
     if query.where_clause.iter().filter(is_own).count() < 2 {
         return Ok(fixed);
     }
     let affinities = TableMetadata::new(Some(query.tables));
     let collations = ExprContext::new(Some(query.tables), query.resolver);
     for (at, term) in query.where_clause.iter().enumerate() {
-        if term.consumed || term.origin.is_outer_join() {
+        let is_part = term.source == TermSource::PartOfRows;
+        if term.consumed || is_part || term.origin.is_outer_join() {
             continue;
         }
         let sides = match unwrap_parens(&term.expr)? {
@@ -876,6 +904,11 @@ fn searches_of<'c>(
                 .iter()
                 .position(|t| t.at == at || t.second == Some(at) || t.list == Some(at));
             let of_or = where_clause[at].source == TermSource::Or;
+            let found = found.or_else(|| match where_clause[at].source {
+                TermSource::FirstOfRows(whole) => terms.iter().position(|t| t.at == whole),
+                _ => None,
+            });
+            let of_rows = matches!(where_clause[at].source, TermSource::FirstOfRows(_));
             let Some(place) = found.or_else(|| of_or.then_some(0)) else {
                 continue;
             };
@@ -905,7 +938,9 @@ fn searches_of<'c>(
                 (true, usize::MAX, 0)
             } else if term.second.is_some() {
                 (true, usize::MAX - place, usize::from(term.at != at))
-            } else if term.at != at || (side == BinaryExprSide::Lhs && term.is_mirrored) {
+            } else if (term.at != at && !of_rows)
+                || (side == BinaryExprSide::Lhs && term.is_mirrored)
+            {
                 (true, usize::MAX - place, 0)
             } else {
                 (false, place, 0)
@@ -922,6 +957,7 @@ fn searches_of<'c>(
                 is_of_outer_join: outer.is_some(),
                 at,
                 constraint: Some(constraint),
+                truth: if of_or { None } else { term.truth },
             };
             all.push((order, search));
         }
@@ -967,6 +1003,7 @@ fn searches_of<'c>(
             is_of_outer_join,
             at: term.at,
             constraint: None,
+            truth: term.truth,
         };
         all.push(((true, usize::MAX - place, 0), search));
     }
@@ -1230,6 +1267,7 @@ struct Used {
     search: usize,
     term: usize,
     op: Option<Op>,
+    truth: Option<i32>,
 }
 
 impl Loop {
@@ -1259,7 +1297,9 @@ fn terms_of_part(part: &Expr, origin: WhereTermOrigin) -> Vec<WhereTerm> {
         },
         merge: 0,
     });
-    terms.collect()
+    let mut terms: Vec<WhereTerm> = terms.collect();
+    add_first_of_rows(&mut terms);
+    terms
 }
 
 /// An order of some tables (WherePath).
@@ -1329,6 +1369,7 @@ impl Search<'_> {
             search: self.id,
             term: self.term,
             op: self.op,
+            truth: self.truth,
         }
     }
 }
@@ -1765,6 +1806,7 @@ impl Builder<'_, '_> {
                     search: usize::MAX,
                     term: term.id,
                     op: None,
+                    truth: None,
                 }));
             }
         }
@@ -1885,15 +1927,34 @@ impl Builder<'_, '_> {
             if scan.is(COLUMN_RANGE) {
                 // whereRangeScanEst()
                 let bounds = i32::from(scan.is(BOTTOM_LIMIT)) + i32::from(scan.is(TOP_LIMIT));
-                let both = if bounds == 2 { 20 } else { 0 };
-                let values = bounds - i32::from(scan.is(ABOVE_NULL));
-                let less = (saved.out - 20 * values - both).max(10);
+                let other = saved.terms.last().copied().flatten();
+                let other = other.filter(|_| saved.is(BOTTOM_LIMIT));
+                let other = match op {
+                    Op::Prefix => Some(search.used()),
+                    _ => other,
+                };
+                let limits = [Some(search.used()), other];
+                // whereRangeAdjust()
+                let of_limit = |limit: Used| match (limit.truth, limit.op) {
+                    (Some(truth), _) => truth,
+                    (None, Some(Op::NotNull)) => 0,
+                    _ => -20,
+                };
+                let is_given = limits.iter().flatten().any(|limit| limit.truth.is_some());
+                let both = if bounds == 2 && !is_given { 20 } else { 0 };
+                let of_limits: i32 = limits.into_iter().flatten().map(of_limit).sum();
+                let less = (saved.out + of_limits - both).max(10);
                 scan.out = less.min(saved.out - bounds);
             } else {
                 scan.equal += 1;
-                scan.out += info.rows_of_key(scan.equal) - info.rows_of_key(scan.equal - 1);
-                if op == Op::IsNull {
-                    scan.out += 10;
+                match search.truth.filter(|_| key.column.is_some()) {
+                    Some(truth) => scan.out += truth - more,
+                    None => {
+                        scan.out += info.rows_of_key(scan.equal) - info.rows_of_key(scan.equal - 1);
+                        if op == Op::IsNull {
+                            scan.out += 10;
+                        }
+                    }
                 }
             }
             let step = if info.is_rowid { 16 } else { info.step };
@@ -1945,7 +2006,15 @@ impl Builder<'_, '_> {
         let allowed = scan.needs | own;
         let mut least = 0;
         for term in &clause.terms {
-            if term.tables & !allowed != 0 || term.tables & own == 0 || scan.uses(term.id) {
+            if term.is_part
+                || term.tables & !allowed != 0
+                || term.tables & own == 0
+                || scan.uses(term.id)
+            {
+                continue;
+            }
+            if let Some(truth) = term.truth {
+                scan.out += truth;
                 continue;
             }
             scan.out -= 1;
@@ -2285,6 +2354,7 @@ impl Builder<'_, '_> {
                         search: term.id,
                         term: term.id,
                         op: None,
+                        truth: None,
                     })],
                 };
                 self.insert(scan, or_set);
@@ -2781,6 +2851,32 @@ fn table_info(query: &Query<'_>, at: usize, table: &JoinedTable) -> Result<Table
         let others = made.indexes.iter().filter_map(|info| info.index.as_ref());
         let place = place_of_primary_key(others.map(|index| index.name.as_str()));
         made.indexes.insert(place, info);
+    }
+    if query.is_for_write {
+        // (What UPDATE sets and what RETURNING gives is not read in the loop.)
+        let mut read = Vec::new();
+        for term in query.where_clause {
+            walk_expr(&term.expr, &mut |expr| {
+                if let Expr::Column {
+                    table: id, column, ..
+                } = expr
+                {
+                    if *id == table.internal_id {
+                        read.push(*column);
+                    }
+                }
+                Ok(WalkControl::Continue)
+            })?;
+        }
+        for info in made.indexes.iter_mut().filter(|info| !info.is_primary_key) {
+            if let Some(index) = &info.index {
+                let has = |column: &usize| {
+                    made.rowid_column == Some(*column)
+                        || JoinedTable::index_provides_column(index, &btree, *column)
+                };
+                info.is_covering = read.iter().all(has);
+            }
+        }
     }
     Ok(made)
 }

@@ -470,6 +470,14 @@ pub(super) enum TermSource {
     EndOfBetween,
     /// An OR of two ranges that are one (case 2 of exprAnalyzeOrTerm() in SQLite).
     Or,
+    /// A condition in likely(), unlikely() or likelihood(), and how often it holds: the logarithm
+    /// that SQLite takes (WhereTerm.truthProb).
+    Guessed(i32),
+    /// The comparison of the first values of two rows that `<`, `<=`, `>` or `>=` compares. The
+    /// term that has the rows has this place in the WHERE clause.
+    FirstOfRows(usize),
+    /// The comparison of two of the values of `(a, b) = (1, 2)`.
+    PartOfRows,
 }
 
 impl WhereTerm {
@@ -4443,7 +4451,7 @@ impl JoinedTable {
         })
     }
 
-    fn index_provides_column(index: &Index, btree: &BTreeTable, column: usize) -> bool {
+    pub(super) fn index_provides_column(index: &Index, btree: &BTreeTable, column: usize) -> bool {
         index.column_table_pos_to_index_pos(column).is_some()
             && !btree.columns()[column].is_virtual_generated()
     }

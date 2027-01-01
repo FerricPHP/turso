@@ -607,9 +607,12 @@ pub(super) fn emit_table_read_start(
                                     table_has_rowid,
                                     num_seek_keys,
                                     seek_def,
+                                    // (The values of a subquery stay as they are: those of a
+                                    // UNION ALL can have other types than its first query.)
                                     affinity_str: plan::synthesized_seek_affinity_str(
                                         index, seek_def,
                                     )
+                                    .filter(|_| table_columns.is_some())
                                     .as_ref(),
                                     table_columns,
                                     table_ref_id: table.internal_id,

@@ -297,52 +297,24 @@ pub(super) fn is_orderby_agg_or_const(
     e.is_constant(resolver)
 }
 
-/// Computes the traversal order of GROUP BY keys so that the final
-/// ORDER BY matches SQLite's tie-breaking semantics.
-///
-/// If there are no GROUP BY keys or no ORDER BY terms, all keys default to ascending.
-///
-/// If *every* ORDER BY term is an aggregate or a constant then we mirror the
-/// direction of the first ORDER BY term across all GROUP BY keys.
-///
-/// Otherwise (mixed ORDER BY: at least one non-aggregate, non-constant term),
-/// we try to mirror explicit directions for any GROUP BY expression that
-/// appears in ORDER BY, and the remaining keys default to `ASC`.
+/// The directions that the keys of GROUP BY are sorted in. As in SQLite's sqlite3Select(), they are
+/// those of ORDER BY, each in its place, if both have as many terms, whatever the terms are: the
+/// sort for ORDER BY leaves groups that are equal to it in this order.
 pub(super) fn compute_group_by_sort_order(
     group_by_exprs: &[ast::Expr],
-    order_by: &[(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)],
-    aggs: &[Aggregate],
-    resolver: &Resolver,
+    order_by: &[(&ast::Expr, SortOrder, Option<ast::NullsOrder>)],
 ) -> (Vec<SortOrder>, Vec<Option<ast::NullsOrder>>) {
-    let groupby_len = group_by_exprs.len();
-    if groupby_len == 0 || order_by.is_empty() {
-        return (vec![SortOrder::Asc; groupby_len], vec![None; groupby_len]);
+    if group_by_exprs.len() != order_by.len() {
+        let count = group_by_exprs.len();
+        return (vec![SortOrder::Asc; count], vec![None; count]);
     }
-    let only_agg_or_const = order_by
-        .iter()
-        .all(|(e, _, _)| is_orderby_agg_or_const(resolver, e, aggs));
-
-    if only_agg_or_const {
-        let first_direction = order_by[0].1;
-        let first_nulls = order_by[0].2;
-        return (
-            vec![first_direction; groupby_len],
-            vec![first_nulls; groupby_len],
-        );
-    }
-
-    let mut sort_order = vec![SortOrder::Asc; groupby_len];
-    let mut nulls_order = vec![None; groupby_len];
-    for (idx, groupby_expr) in group_by_exprs.iter().enumerate() {
-        if let Some((_, direction, nulls)) = order_by
-            .iter()
-            .find(|(expr, _, _)| exprs_are_equivalent(expr, groupby_expr))
-        {
-            sort_order[idx] = *direction;
-            nulls_order[idx] = *nulls;
-        }
-    }
-    (sort_order, nulls_order)
+    let terms = group_by_exprs.iter().zip(order_by);
+    terms
+        .map(|(key, (expr, direction, nulls))| {
+            let is_same = exprs_are_equivalent(expr, key);
+            (*direction, nulls.filter(|_| is_same))
+        })
+        .unzip()
 }
 
 /// Extracts unique leaf column references from all aggregate function arguments.
@@ -576,7 +548,7 @@ fn collect_result_columns<'a>(
     Ok(())
 }
 
-fn can_return_json_subtype(expr: &ast::Expr) -> bool {
+pub(crate) fn can_return_json_subtype(expr: &ast::Expr) -> bool {
     let mut can_return_subtype = false;
     walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
         can_return_subtype |= match expr {

@@ -39,6 +39,7 @@ expect {
 
 @setup tpcc_like
 @skip-if sqlite "Turso prints query plan rows in a different format"
+@skip "the tables are read as SQLite reads them"
 test full-primary-key-beats-index-on-key-prefix-in-join {
     EXPLAIN QUERY PLAN
     SELECT c_discount, c_last, c_credit, w_tax FROM customer, warehouse

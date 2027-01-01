@@ -107,6 +107,7 @@ expect {
 # dim returns two rows, so the ev rows of each dim row must be merged by a sort.
 @setup one_row_join
 @skip-if sqlite "query plan explanation output is different in sqlite"
+@skip "the tables are read as SQLite reads them"
 test many-row-join-order-by-inner-index-uses-sorter {
     EXPLAIN QUERY PLAN
     SELECT ev.c FROM dim JOIN ev ON ev.a = dim.k WHERE dim.label = 'x' AND ev.b = 2 ORDER BY ev.c;

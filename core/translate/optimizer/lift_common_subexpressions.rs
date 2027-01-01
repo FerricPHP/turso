@@ -1,15 +1,17 @@
-use crate::ast::{Expr, Operator, TableInternalId, UnaryOperator};
+use crate::ast::{Expr, Literal, Operator, TableInternalId, UnaryOperator};
 use crate::{turso_assert, turso_assert_greater_than};
 
 use crate::{
     translate::{
         expr::{as_comparison, unwrap_parens, unwrap_parens_owned},
         plan::{TermSource, WhereTerm},
+        planner::{between_ends, break_predicate_at_and_boundaries, mark_between_ends},
     },
     util::exprs_are_equivalent,
     Result,
 };
 
+use super::cost::log_est;
 use super::AvailableIndexes;
 
 /// Adds implied `IN` filters and moves shared `AND` terms out of `OR` expressions.
@@ -25,6 +27,10 @@ pub(super) fn rewrite_or_terms(
     available_indexes: &AvailableIndexes,
     is_free: bool,
 ) -> Result<()> {
+    if !is_free {
+        look_through_likely(where_clause);
+        split_equal_rows(where_clause);
+    }
     let mut term_index = 0;
     while term_index < where_clause.len() {
         if !matches!(
@@ -135,7 +141,170 @@ pub(super) fn rewrite_or_terms(
 
         term_index += 1;
     }
+    if !is_free {
+        add_first_of_rows(where_clause);
+    }
     Ok(())
+}
+
+/// Takes the conditions out of likely(), unlikely() and likelihood(), which say only how often
+/// one holds (sqlite3ExprSkipCollateAndLikely()).
+fn look_through_likely(where_clause: &mut Vec<WhereTerm>) {
+    let mut at = 0;
+    while at < where_clause.len() {
+        let term = &mut where_clause[at];
+        let truth = take_out_of_likely(&mut term.expr);
+        let Some(truth) = truth.filter(|_| !term.consumed) else {
+            at += 1;
+            continue;
+        };
+        if !matches!(term.expr, Expr::Binary(_, Operator::And, _)) {
+            term.source = TermSource::Guessed(truth);
+            at += 1;
+            continue;
+        }
+        // (Each of the parts is a term, and none of them has the guess.)
+        let whole = where_clause.remove(at);
+        let mut parts: Vec<Expr> = Vec::new();
+        break_predicate_at_and_boundaries(whole.expr.clone(), &mut parts);
+        let parts = parts.into_iter().map(|expr| WhereTerm {
+            expr,
+            ..whole.clone()
+        });
+        let mut parts: Vec<WhereTerm> = parts.collect();
+        let ends = between_ends(&whole.expr);
+        mark_between_ends(&mut parts, &ends);
+        if ends == [false, true] {
+            // (A BETWEEN is one condition.)
+            parts[0].source = TermSource::Guessed(truth);
+        }
+        at += parts.len();
+        where_clause.splice(at - parts.len()..at - parts.len(), parts);
+    }
+}
+
+/// Returns how often the condition holds, if it was in such a function. The parts of an OR are
+/// taken out too.
+fn take_out_of_likely(expr: &mut Expr) -> Option<i32> {
+    let mut truth = None;
+    loop {
+        match expr {
+            Expr::Parenthesized(inner) if inner.len() == 1 => {
+                let found = take_out_of_likely(&mut inner[0]);
+                truth = truth.or(found);
+                if found.is_some() {
+                    *expr = *inner.pop().expect("there is one");
+                }
+                return truth;
+            }
+            Expr::Binary(left, Operator::Or, right) => {
+                take_out_of_likely(left);
+                take_out_of_likely(right);
+                return truth;
+            }
+            Expr::FunctionCall {
+                name,
+                args,
+                filter_over,
+                ..
+            } if filter_over.over_clause.is_none() && filter_over.filter_clause.is_none() => {
+                let guess = match (name.as_str().to_ascii_lowercase().as_str(), &args[..]) {
+                    ("likely", [_]) => 0.9375,
+                    ("unlikely", [_]) => 0.0625,
+                    ("likelihood", [_, guess]) => match &**guess {
+                        Expr::Literal(Literal::Numeric(text)) => text.parse::<f64>().ok()?,
+                        _ => return truth,
+                    },
+                    _ => return truth,
+                };
+                // sqlite3LogEst(guess * 2^27) - 270
+                let guess = log_est((guess * 134_217_728.0) as u32) - 270;
+                truth = truth.or(Some(guess));
+                *expr = *args.swap_remove(0);
+            }
+            _ => return truth,
+        }
+    }
+}
+
+/// Makes `a = 1` and `b = 2` of `(a, b) = (1, 2)`, in the place of that (tag-20220128a in SQLite).
+fn split_equal_rows(where_clause: &mut Vec<WhereTerm>) {
+    for at in (0..where_clause.len()).rev() {
+        let term = &where_clause[at];
+        let Ok(Expr::Binary(left, operator @ (Operator::Equals | Operator::Is), right)) =
+            unwrap_parens(&term.expr)
+        else {
+            continue;
+        };
+        let (Some(left), Some(right)) = (values_of_row(left), values_of_row(right)) else {
+            continue;
+        };
+        if term.consumed || left.len() != right.len() {
+            continue;
+        }
+        let (origin, merge) = (term.origin, term.merge);
+        let pairs = left.iter().zip(right);
+        let parts = pairs.map(|(left, right)| WhereTerm {
+            expr: Expr::Binary(left.clone(), *operator, right.clone()),
+            origin,
+            consumed: false,
+            source: TermSource::PartOfRows,
+            merge,
+        });
+        let parts: Vec<WhereTerm> = parts.collect();
+        where_clause[at].consumed = true;
+        where_clause.extend(parts);
+    }
+}
+
+fn values_of_row(row: &Expr) -> Option<&[Box<Expr>]> {
+    match row {
+        Expr::Parenthesized(values) if values.len() > 1 => Some(values),
+        Expr::Parenthesized(inner) => match &*inner[0] {
+            Expr::Parenthesized(values) if values.len() > 1 => Some(values),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Adds `a >= 1` for `(a, b) > (1, 2)`, which an index can have: SQLite searches by the first
+/// values of rows that are compared, and by the others as far as the index has them too. The
+/// comparison of the rows is still tested.
+pub(super) fn add_first_of_rows(where_clause: &mut Vec<WhereTerm>) {
+    for at in 0..where_clause.len() {
+        let term = &where_clause[at];
+        if term.consumed {
+            continue;
+        }
+        if let Some(expr) = first_of_rows(&term.expr) {
+            where_clause.push(WhereTerm {
+                expr,
+                origin: term.origin,
+                consumed: true,
+                source: TermSource::FirstOfRows(at),
+                merge: term.merge,
+            });
+        }
+    }
+}
+
+/// The condition for the first values that a comparison of two rows implies.
+pub(super) fn first_of_rows(expr: &Expr) -> Option<Expr> {
+    let Expr::Binary(left, operator, right) = unwrap_parens(expr).ok()? else {
+        return None;
+    };
+    let operator = match operator {
+        Operator::Less | Operator::LessEquals => Operator::LessEquals,
+        Operator::Greater | Operator::GreaterEquals => Operator::GreaterEquals,
+        _ => return None,
+    };
+    // (As in exprMightBeIndexed(), no index helps if the first value names a collation.)
+    let first = |row: &Expr| {
+        let value = &values_of_row(row)?[0];
+        (!matches!(**value, Expr::Collate(..))).then(|| value.clone())
+    };
+    Some(Expr::Binary(first(left)?, operator, first(right)?))
 }
 
 /// The conditions that hold for both sides of an OR, of each two that compare the same: `x <= 5`
