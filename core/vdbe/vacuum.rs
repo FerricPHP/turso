@@ -7,10 +7,12 @@ use crate::error::LimboError;
 use crate::io::{Buffer, Completion, CompletionGroup, WriteBatch as IOWriteBatch};
 use crate::schema::{BTreeTable, Schema, SequencesByNamespace};
 use crate::security::roles::SessionRole;
+use crate::storage::copy_tree::{copy_tree, Tree};
 use crate::storage::pager::{AutoVacuumMode, Page, PageRef, Pager};
 use crate::storage::sqlite3_ondisk::{
     CacheSize, DatabaseHeader, PageSize, RawVersion, TextEncoding, WAL_FRAME_HEADER_SIZE,
 };
+use crate::translate::transfer::has_collation_of_application;
 use crate::types::{IOCompletions, IOResult};
 use crate::util::IOExt;
 use crate::vdbe::Row;
@@ -456,6 +458,8 @@ pub(super) struct VacuumTargetBuildConfig {
     pub(super) target_auto_vacuum_mode: AutoVacuumMode,
     /// Whether to copy the source MVCC metadata table into the target image.
     pub(super) copy_mvcc_metadata_table: bool,
+    /// Whether the rows of tables without a rowid alias and an index keep their rowids.
+    pub(super) keeps_rowids: bool,
 }
 
 /// Context for the vacuum target build. Holds the target connection and all
@@ -469,7 +473,10 @@ pub(crate) struct VacuumTargetBuildContext {
     tables_to_create: Vec<usize>,
     /// Storage-backed tables whose data to copy.
     tables_to_copy: Vec<usize>,
-    /// User-defined secondary indexes to CREATE
+    /// The user-defined indexes that are created before the data comes, because their b-trees are
+    /// copied.
+    indexes_to_copy: Vec<usize>,
+    /// User-defined secondary indexes to CREATE when the data is there.
     indexes_to_create: Vec<usize>,
     /// Triggers, views, and rootpage = 0 objects
     post_data_entries: Vec<usize>,
@@ -483,6 +490,7 @@ impl VacuumTargetBuildContext {
             schema_entries: Vec::new(),
             tables_to_create: Vec::new(),
             tables_to_copy: Vec::new(),
+            indexes_to_copy: Vec::new(),
             indexes_to_create: Vec::new(),
             post_data_entries: Vec::new(),
         }
@@ -548,7 +556,8 @@ enum VacuumTargetBuildPhase {
         table_idx: usize,
     },
     /// Prepare CREATE INDEX statement on the target (idx into indexes_to_create)
-    PrepareCreateIndex { idx: usize },
+    /// `before_data` for those of `indexes_to_copy`.
+    PrepareCreateIndex { idx: usize, before_data: bool },
     /// Prepare post-data schema objects (triggers, views, rootpage = 0 entries)
     PreparePostData { idx: usize },
     /// Finalize database header metadata before committing the target database.
@@ -668,11 +677,15 @@ pub(super) fn vacuum_target_build_step(
                         // The user-visible custom-index CREATE in post_data_entries
                         // recreates and backfills those backing indexes from the copied rows.
                         // for now, we will skip them
-                        state.indexes_to_create = indexes_create
-                            .into_iter()
-                            .filter(|entry_ordinal| {
-                                let entry = &state.schema_entries[*entry_ordinal];
-                                !config
+                        let copies_trees = !config.target_mvcc_enabled
+                            && config
+                                .source_conn
+                                .mv_store_for_db(config.source_db_id)
+                                .is_none();
+                        for entry_ordinal in indexes_create {
+                            let entry = &state.schema_entries[entry_ordinal];
+                            let index =
+                                config
                                     .source_conn
                                     .with_schema(config.source_db_id, |schema| {
                                         schema
@@ -681,10 +694,22 @@ pub(super) fn vacuum_target_build_step(
                                                 &entry.tbl_name,
                                                 &entry.name,
                                             )
-                                            .is_some_and(|idx| idx.is_backing_btree_index())
-                                    })
-                            })
-                            .collect();
+                                            .cloned()
+                                    });
+                            if index.as_ref().is_some_and(|i| i.is_backing_btree_index()) {
+                                continue;
+                            }
+                            // An application can order the keys in another way today.
+                            let is_copied = copies_trees
+                                && index.is_some_and(|i| {
+                                    i.index_method.is_none() && !has_collation_of_application(&i)
+                                });
+                            if is_copied {
+                                state.indexes_to_copy.push(entry_ordinal);
+                            } else {
+                                state.indexes_to_create.push(entry_ordinal);
+                            }
+                        }
                         state.post_data_entries = post_data;
 
                         state.phase = VacuumTargetBuildPhase::PrepareCreateTable { idx: 0 };
@@ -753,8 +778,10 @@ pub(super) fn vacuum_target_build_step(
                             }
                         })?;
                     }
-                    // Done creating tables, start copying data
-                    state.phase = VacuumTargetBuildPhase::StartCopyTable { table_idx: 0 };
+                    state.phase = VacuumTargetBuildPhase::PrepareCreateIndex {
+                        idx: 0,
+                        before_data: true,
+                    };
                     continue;
                 }
 
@@ -793,7 +820,10 @@ pub(super) fn vacuum_target_build_step(
                 let tables_len = state.tables_to_copy.len();
                 if table_idx >= tables_len {
                     // Done copying all tables, proceed to deferred indexes.
-                    state.phase = VacuumTargetBuildPhase::PrepareCreateIndex { idx: 0 };
+                    state.phase = VacuumTargetBuildPhase::PrepareCreateIndex {
+                        idx: 0,
+                        before_data: false,
+                    };
                     continue;
                 }
 
@@ -844,6 +874,12 @@ pub(super) fn vacuum_target_build_step(
                 let entry_ordinal = state.tables_to_copy[table_idx];
                 let entry = &state.schema_entries[entry_ordinal];
                 let table_name = &entry.name;
+                if copy_trees_of_table(config, &state.target_conn, table_name)? {
+                    state.phase = VacuumTargetBuildPhase::StartCopyTable {
+                        table_idx: table_idx + 1,
+                    };
+                    continue;
+                }
                 // A table of a namespace is copied by the name that
                 // names it in SQL: its namespace and its bare name, which
                 // the target knows too, since its namespaces were named above.
@@ -986,15 +1022,21 @@ pub(super) fn vacuum_target_build_step(
             },
 
             // Phase 3: Create user-defined secondary indexes.
-            VacuumTargetBuildPhase::PrepareCreateIndex { idx } => {
-                let entries_len = state.indexes_to_create.len();
-                if idx >= entries_len {
-                    // Done creating indexes, move to post-data objects
-                    state.phase = VacuumTargetBuildPhase::PreparePostData { idx: 0 };
+            VacuumTargetBuildPhase::PrepareCreateIndex { idx, before_data } => {
+                let indexes = if before_data {
+                    &state.indexes_to_copy
+                } else {
+                    &state.indexes_to_create
+                };
+                let Some(&entry_ordinal) = indexes.get(idx) else {
+                    state.phase = if before_data {
+                        VacuumTargetBuildPhase::StartCopyTable { table_idx: 0 }
+                    } else {
+                        // Done creating indexes, move to post-data objects
+                        VacuumTargetBuildPhase::PreparePostData { idx: 0 }
+                    };
                     continue;
-                }
-
-                let entry_ordinal = state.indexes_to_create[idx];
+                };
                 let entry = &state.schema_entries[entry_ordinal];
                 // Backing-btree indexes for custom index methods were filtered
                 // out when indexes_to_create was built. The remaining CREATE
@@ -1011,7 +1053,10 @@ pub(super) fn vacuum_target_build_step(
                 let target_stmt = target_stmt?;
                 state.phase = VacuumTargetBuildPhase::RunOnTarget {
                     stmt: Box::new(target_stmt),
-                    next: Box::new(VacuumTargetBuildPhase::PrepareCreateIndex { idx: idx + 1 }),
+                    next: Box::new(VacuumTargetBuildPhase::PrepareCreateIndex {
+                        idx: idx + 1,
+                        before_data,
+                    }),
                 };
                 continue;
             }
@@ -1056,6 +1101,65 @@ pub(super) fn vacuum_target_build_step(
             }
         }
     }
+}
+
+/// Copies the b-trees of the table `name` and of its indexes to the target, where they are empty.
+/// Returns false when the rows have to be inserted instead.
+fn copy_trees_of_table(
+    config: &VacuumTargetBuildConfig,
+    target: &Arc<Connection>,
+    name: &str,
+) -> Result<bool> {
+    let source = &config.source_conn;
+    if config.target_mvcc_enabled || source.mv_store_for_db(config.source_db_id).is_some() {
+        return Ok(false);
+    }
+    let objects = |schema: &Schema| {
+        let table = schema.get_btree_table(NamespaceId::ROOT, name)?;
+        let indexes = schema.get_indices(NamespaceId::ROOT, name).cloned();
+        Some((table, indexes.collect::<Vec<_>>()))
+    };
+    let from = source.with_schema(config.source_db_id, objects);
+    let to = target.with_schema(crate::MAIN_DB_ID, objects);
+    let (Some((from, from_indexes)), Some((to, to_indexes))) = (from, to) else {
+        return Ok(false);
+    };
+    // Each index that the target has already gets its entries from here.
+    let mut trees = Vec::new();
+    for index in &to_indexes {
+        let same = from_indexes
+            .iter()
+            .find(|from| from.name.as_str() == index.name.as_str());
+        match same {
+            Some(from) if index.index_method.is_none() && !has_collation_of_application(from) => {
+                trees.push((from.root_page, index.root_page));
+            }
+            _ => return Ok(false),
+        }
+    }
+    let has_rowid_alias = from.columns().iter().any(|column| column.is_rowid_alias());
+    let new_rowids =
+        !config.keeps_rowids && from.has_rowid && !has_rowid_alias && from_indexes.is_empty();
+    let from_pager = source.get_pager_from_database_index(&config.source_db_id)?;
+    let to_pager = target.get_pager();
+    let copy = |from: i64, to: i64, new_rowids: bool| {
+        let (from, to) = (
+            Tree {
+                pager: &from_pager,
+                root: from,
+            },
+            Tree {
+                pager: &to_pager,
+                root: to,
+            },
+        );
+        copy_tree(&from, &to, new_rowids)
+    };
+    copy(from.root_page, to.root_page, new_rowids)?;
+    for (from, to) in trees {
+        copy(from, to, false)?;
+    }
+    Ok(true)
 }
 
 /// System tables (sqlite_stat1, sqlite_sequence, __turso_internal_*, etc.)
@@ -1920,6 +2024,7 @@ fn vacuum_in_place_step(
                     target_mvcc_enabled: false,
                     target_auto_vacuum_mode: connection.auto_vacuum_of_vacuum(&source_pager),
                     copy_mvcc_metadata_table: source_db.mvcc_enabled(),
+                    keeps_rowids: connection.vacuum_keeps_rowids().unwrap_or(false),
                 };
 
                 let target_build_context = VacuumTargetBuildContext::new(new_temp_db.conn.clone());

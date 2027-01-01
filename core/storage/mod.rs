@@ -11,6 +11,7 @@
 //! remote. The `Wal` struct is responsible for managing the write-ahead log
 //! for the database, also either local or remote.
 pub(crate) mod btree;
+pub(crate) mod copy_tree;
 #[cfg(feature = "test_helper")]
 pub use btree::CursorTrait;
 #[cfg(injected_yields)]

@@ -706,6 +706,8 @@ pub struct Connection {
     /// never cleared, so the statement paths that visit the non-main pagers
     /// can skip the catalog locks while no such pager can exist.
     pub(super) has_non_main_pagers: AtomicBool,
+    /// What [Connection::set_vacuum_keeps_rowids] was told.
+    vacuum_keeps_rowids: RwLock<Option<bool>>,
     /// What [Connection::set_auto_vacuum_of_vacuum] was told.
     auto_vacuum_of_vacuum: RwLock<Option<AutoVacuumMode>>,
     query_only: CompiledFlag,
@@ -1020,6 +1022,7 @@ impl Connection {
             qualifiers: crate::Qualifiers::default(),
             search_path: RwLock::new(None),
             has_non_main_pagers: AtomicBool::new(false),
+            vacuum_keeps_rowids: RwLock::new(None),
             auto_vacuum_of_vacuum: RwLock::new(None),
             query_only: CompiledFlag::new(false),
             tx_read_only: CompiledFlag::new(false),
@@ -5181,6 +5184,16 @@ impl Connection {
             None => BusyHandler::None,
         };
         self.bump_prepare_context_generation();
+    }
+
+    /// Sets whether a VACUUM and a VACUUM INTO keep the rowids of tables that have no rowid alias
+    /// and no index. With None it is as in SQLite: VACUUM INTO keeps them, and VACUUM doesn't.
+    pub fn set_vacuum_keeps_rowids(&self, keeps: Option<bool>) {
+        *self.vacuum_keeps_rowids.write() = keeps;
+    }
+
+    pub(crate) fn vacuum_keeps_rowids(&self) -> Option<bool> {
+        *self.vacuum_keeps_rowids.read()
     }
 
     /// Sets the `auto_vacuum` that the next VACUUM gives its database, 0 to 2, in the place of the

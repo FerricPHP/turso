@@ -13532,6 +13532,35 @@ pub(super) fn op_destroy(
     }
 }
 
+pub(super) fn op_copy_tree(
+    program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        CopyTree {
+            from,
+            to,
+            new_rowids,
+            counts_rows,
+        },
+        insn
+    );
+    check_db_write_allowed(program, state, None)?;
+    let copied = crate::translate::transfer::copy(connection, *from, *to, *new_rowids)?;
+    state.record_rows_written(copied.entries);
+    if *counts_rows {
+        state.record_statement_changes(copied.entries as i64);
+        if let Some(rowid) = copied.last_rowid {
+            connection.update_last_rowid(rowid);
+        }
+    }
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
 /// `PRAGMA incremental_vacuum`.
 pub(super) fn op_incr_vacuum(
     program: &Program,
@@ -20040,6 +20069,7 @@ fn op_vacuum_into_inner(
                     target_mvcc_enabled: source_db.mvcc_enabled(),
                     target_auto_vacuum_mode: source_auto_vacuum_mode,
                     copy_mvcc_metadata_table: false,
+                    keeps_rowids: connection.vacuum_keeps_rowids().unwrap_or(true),
                 };
 
                 vacuum_state._output_db = Some(output_db);

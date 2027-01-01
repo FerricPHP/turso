@@ -1751,6 +1751,20 @@ fn insn_to_row(
                 0,
                 "".to_string()
             ),
+            Insn::CopyTree {
+                from,
+                to,
+                new_rowids,
+                counts_rows,
+            } => (
+                "CopyTree",
+                from.root,
+                to.root,
+                i64::from(*new_rowids),
+                Value::build_text(""),
+                i64::from(*counts_rows),
+                format!("iDb={} to iDb={}", from.db, to.db),
+            ),
             Insn::IncrVacuum { db, pages } => (
                 "IncrVacuum",
                 *db as i64,

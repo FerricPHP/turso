@@ -237,6 +237,13 @@ impl InsertFlags {
     }
 }
 
+/// A b-tree of a database, for [Insn::CopyTree].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopiedTree {
+    pub db: usize,
+    pub root: i64,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum RegisterOrLiteral<T: Copy + std::fmt::Display> {
     Register(usize),
@@ -1735,6 +1742,15 @@ pub enum Insn {
         pc_if_empty: BranchOffset,
     },
 
+    /// Copies the b-tree `from` into the empty one `to`, cell by cell. Its rows get the rowids
+    /// from 1 on with `new_rowids`. With `counts_rows` they are rows that an INSERT added.
+    CopyTree {
+        from: CopiedTree,
+        to: CopiedTree,
+        new_rowids: bool,
+        counts_rows: bool,
+    },
+
     /// Takes up to `pages` free pages off the end of a database with a pointer map.
     IncrVacuum {
         db: usize,
@@ -2646,6 +2662,7 @@ impl InsnVariants {
             InsnVariants::IndexMethodDestroy => execute::op_index_method_run,
             InsnVariants::IndexMethodOptimize => execute::op_index_method_run,
             InsnVariants::IndexMethodQuery => execute::op_index_method_query,
+            InsnVariants::CopyTree => execute::op_copy_tree,
             InsnVariants::IncrVacuum => execute::op_incr_vacuum,
             InsnVariants::ClearBtree => execute::op_clear_btree,
             InsnVariants::Destroy => execute::op_destroy,
@@ -2805,6 +2822,7 @@ impl Insn {
             | Self::IndexMethodCreate { .. }
             | Self::IndexMethodDestroy { .. }
             | Self::IndexMethodOptimize { .. }
+            | Self::CopyTree { .. }
             | Self::IncrVacuum { .. }
             | Self::ClearBtree { .. }
             | Self::Destroy { .. }

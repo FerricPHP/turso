@@ -48,6 +48,7 @@ pub(crate) mod stored_names;
 mod subprogram;
 mod subquery;
 mod transaction;
+pub(crate) mod transfer;
 pub(crate) mod trigger;
 pub(crate) mod trigger_exec;
 pub(crate) mod typing;
@@ -679,7 +680,9 @@ fn translate_statement(
         && !program.flags.is_subprogram()
     {
         match &stmt {
-            Statement::Query(BoundStatement::Insert(_)) => Some("rows inserted"),
+            Statement::Query(BoundStatement::Insert(_) | BoundStatement::Transfer(..)) => {
+                Some("rows inserted")
+            }
             Statement::Query(BoundStatement::Update(_)) => Some("rows updated"),
             Statement::Query(BoundStatement::Delete(_)) => Some("rows deleted"),
             _ => None,
@@ -759,6 +762,8 @@ fn check_tx_read_only(connection: &Connection) -> Result<()> {
 enum BoundStatement {
     Select(Box<select::BoundQuery>),
     Insert(Box<insert::BoundInsert>),
+    /// The copy of the b-trees, and the usual INSERT where that only works with an empty table.
+    Transfer(Box<transfer::Transfer>, Option<Box<insert::BoundInsert>>),
     Update(Box<update::BoundUpdate>),
     Delete(Box<delete::BoundDelete>),
 }
@@ -790,20 +795,42 @@ fn bind_statement(
             returning,
             overriding_system_value,
             default_columns,
-        } => BoundStatement::Insert(Box::new(insert::bind_insert_statement(
-            resolver,
-            or_conflict,
-            tbl_name,
-            columns,
-            default_columns,
-            body,
-            returning,
-            with,
-            overriding_system_value,
-            binder,
-            connection,
-            root,
-        )?)),
+        } => {
+            let transfer = transfer::Transfer::plan(
+                &transfer::Insert {
+                    with: with.is_some(),
+                    on_conflict: or_conflict,
+                    table: &tbl_name,
+                    columns: &columns,
+                    body: &body,
+                    returning: &returning,
+                },
+                resolver,
+                connection,
+            )?;
+            if transfer.as_ref().is_some_and(|t| !t.needs_empty_table) {
+                let transfer = transfer.expect("it is there");
+                return Ok(BoundStatement::Transfer(Box::new(transfer), None));
+            }
+            let insert = Box::new(insert::bind_insert_statement(
+                resolver,
+                or_conflict,
+                tbl_name,
+                columns,
+                default_columns,
+                body,
+                returning,
+                with,
+                overriding_system_value,
+                binder,
+                connection,
+                root,
+            )?);
+            match transfer {
+                Some(transfer) => BoundStatement::Transfer(Box::new(transfer), Some(insert)),
+                None => BoundStatement::Insert(insert),
+            }
+        }
         ast::Stmt::Update(update) => {
             if update.where_clause.is_none() && connection.get_dml_require_where() {
                 bail_parse_error!("UPDATE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled");
@@ -854,6 +881,14 @@ fn compile_statement(
         }
         BoundStatement::Insert(insert) => {
             insert::compile_insert(*insert, resolver, program, connection)
+        }
+        BoundStatement::Transfer(transfer, insert) => {
+            let end = transfer.emit(program, resolver)?;
+            if let Some(insert) = insert {
+                insert::compile_insert(*insert, resolver, program, connection)?;
+            }
+            program.preassign_label_to_next_insn(end);
+            Ok(())
         }
         BoundStatement::Update(update) => {
             let plan = update::plan_update(*update, resolver, program, connection)?;
