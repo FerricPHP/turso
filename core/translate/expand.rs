@@ -1500,6 +1500,7 @@ pub(super) fn function_scan_table(
         is_droppable: false,
         innocuous: true,
         ident_rules: resolver.schema().ident_rules(),
+        created_with: None,
     }));
     Ok(JoinedTable {
         op: Operation::Scan(Scan::VirtualTable {

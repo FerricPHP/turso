@@ -37,6 +37,8 @@ pub struct VirtualTable {
     pub innocuous: bool,
     /// The rules that compare the names of the columns.
     pub(crate) ident_rules: &'static dyn crate::schema::ident::IdentRules,
+    /// The module of a table that `CREATE VIRTUAL TABLE` made, and its arguments.
+    pub created_with: Option<Arc<(String, std::vec::Vec<Value>)>>,
 }
 
 impl VirtualTable {
@@ -91,6 +93,7 @@ impl VirtualTable {
             is_droppable: false,
             innocuous: true,
             ident_rules,
+            created_with: None,
         })
     }
 
@@ -142,6 +145,7 @@ impl VirtualTable {
             is_droppable: false,
             innocuous: module.is_some_and(|module| module.implementation.innocuous()),
             ident_rules: dialect.ident_rules(),
+            created_with: None,
         };
         Ok(Arc::new(vtab))
     }
@@ -170,6 +174,7 @@ impl VirtualTable {
         syms: &SymbolTable,
     ) -> crate::Result<Arc<VirtualTable>> {
         let module = syms.vtab_modules.get(module_name);
+        let created_with = Arc::new((module_name.to_owned(), args.to_vec()));
         let (vtab_type, schema) =
             crate::ext::create_virtual_table(module_name, module, args, VTabKind::VirtualTable)?;
         let table_name = tbl_name.unwrap_or(module_name);
@@ -184,6 +189,7 @@ impl VirtualTable {
             is_droppable: true,
             innocuous: module.is_some_and(|module| module.implementation.innocuous()),
             ident_rules: dialect.ident_rules(),
+            created_with: Some(created_with),
         };
         Ok(Arc::new(vtab))
     }

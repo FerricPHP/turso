@@ -56,6 +56,8 @@ pub struct TriggerBodyBuilder<'a> {
     assigned_new_columns: ColumnMask,
     conflict_override: Option<ast::ResolveType>,
     database: Option<ast::Name>,
+    /// The database of the table.
+    table_database: usize,
     /// Whether code of the body can raise an error that undoes the firing
     /// statement (ABORT). The analysis of an INSERT, UPDATE or DELETE sets the
     /// flag of the program in place of adding to it, so each operation sets
@@ -152,6 +154,7 @@ impl<'a> TriggerBodyBuilder<'a> {
             assigned_new_columns: ColumnMask::default(),
             conflict_override: key.conflict_override,
             database,
+            table_database: namespace.database_id,
             may_abort: false,
             first_open_cursor: 0,
         }))
@@ -365,6 +368,11 @@ impl<'a> TriggerBodyBuilder<'a> {
     /// main or the temp database.
     pub fn trigger_database(&self) -> Option<&ast::Name> {
         self.database.as_ref()
+    }
+
+    /// The number of the database that has the table of the trigger.
+    pub fn table_database_id(&self) -> usize {
+        self.table_database
     }
 
     /// Ends the body. This function is not inlined, so that its values are not

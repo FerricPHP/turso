@@ -2996,7 +2996,7 @@ impl Connection {
         self.last_insert_rowid.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn update_last_rowid(&self, rowid: i64) {
+    pub fn update_last_rowid(&self, rowid: i64) {
         self.last_insert_rowid.store(rowid, Ordering::SeqCst);
     }
 
@@ -3547,7 +3547,7 @@ impl Connection {
     }
 
     /// Mutate the schema for a specific database (main or attached).
-    pub(crate) fn with_database_schema_mut<T>(
+    pub fn with_database_schema_mut<T>(
         &self,
         database_id: usize,
         f: impl FnOnce(&mut Schema) -> T,

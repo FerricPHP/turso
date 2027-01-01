@@ -3877,6 +3877,17 @@ impl Program {
             // We don't want to commit on nested statements. Let parent handle it.
             return Ok(IOResult::Done(()));
         }
+        if !rollback
+            && matches!(program_state.commit_state, CommitState::Ready)
+            && connection.auto_commit.load(Ordering::SeqCst)
+        {
+            if let Some(hooks) = connection.hooks() {
+                if let Err(error) = hooks.before_commit(connection) {
+                    self.rollback_current_txn(connection, pager);
+                    return Err(error.into());
+                }
+            }
+        }
         let res = if let Some(mv_store) = mv_store {
             self.commit_txn_mvcc(connection, pager, program_state, mv_store, rollback)
         } else {

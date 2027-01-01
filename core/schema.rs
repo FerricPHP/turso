@@ -4671,6 +4671,7 @@ impl TryClone for VirtualTable {
             is_droppable: self.is_droppable,
             innocuous: self.innocuous,
             ident_rules: self.ident_rules,
+            created_with: self.created_with.clone(),
         })
     }
 }
