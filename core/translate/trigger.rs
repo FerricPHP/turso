@@ -185,6 +185,15 @@ pub(super) fn translate_create_trigger(
         bail_parse_error!("cannot create trigger on system table");
     }
 
+    // SQLite says this before it compares the name.
+    let is_virtual = |s: &crate::schema::Schema| {
+        s.get_table(target_table_namespace.id, tbl_name.name.as_str())
+            .is_some_and(|table| table.virtual_table().is_some())
+    };
+    if resolver.with_schema(target_table_database_id, is_virtual) {
+        bail_parse_error!("cannot create triggers on virtual tables");
+    }
+
     // Check if trigger already exists
     if resolver.with_schema(database_id, |s| {
         s.get_trigger(namespace.id, &normalized_trigger_name)
