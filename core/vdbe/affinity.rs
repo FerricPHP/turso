@@ -90,7 +90,7 @@ pub(crate) const SQLITE_AFF_BLOB: char = 'A';
 const SQLITE_AFF_TEXT: char = 'B';
 const SQLITE_AFF_NUMERIC: char = 'C';
 const SQLITE_AFF_INTEGER: char = 'D';
-const SQLITE_AFF_REAL: char = 'E';
+pub(super) const SQLITE_AFF_REAL: char = 'E';
 
 impl Affinity {
     pub(crate) fn from_repr(repr: u32) -> Option<Self> {

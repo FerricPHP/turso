@@ -2,7 +2,7 @@ use super::gencol::{compute_generated_columns, emit_row_from_cursor};
 use super::new_values::{
     emit_generated_column_type_check, emit_input_conversion, emit_row_affinity, StatementValues,
 };
-use super::TranslateCtx;
+use super::{stored_entry_affinities, stored_record_affinities, TranslateCtx};
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast::{ResolveType, TriggerEvent, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
@@ -2393,7 +2393,9 @@ fn emit_update_index_and_fk_checks(
             count: to_u32(index.entry_len()),
             dest_reg: to_u32(*record_reg),
             index_name: Some(index.name.as_str().into()),
-            affinity_str: None,
+            affinity_str: target_btree
+                .as_deref()
+                .and_then(|table| stored_entry_affinities(index, table)),
         });
 
         // Handle unique constraint BEFORE IdxDelete (matches SQLite order).
@@ -2655,7 +2657,12 @@ fn emit_update_index_and_fk_checks(
         count: to_u32(layout.num_non_virtual_cols()),
         dest_reg: to_u32(table_record_reg),
         index_name: None,
-        affinity_str: None,
+        affinity_str: stored_record_affinities(
+            layout
+                .record_columns(target_table.table.columns())
+                .iter()
+                .map(|column| column.affinity()),
+        ),
     });
 
     // This is the first point where FK counter changes are safe:

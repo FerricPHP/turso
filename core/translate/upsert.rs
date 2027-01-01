@@ -20,7 +20,8 @@ use crate::error::{SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_ERROR};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, Column, ColumnLayout, ROWID_SENTINEL};
 use crate::translate::emitter::{
-    emit_check_constraints, emit_make_record, RegisterColumn, UpdateRowSource,
+    emit_check_constraints, emit_make_record, stored_entry_affinities, RegisterColumn,
+    UpdateRowSource,
 };
 use crate::translate::expr::{unwrap_parens, BindScope, QueryBindContext};
 use crate::translate::expression_index::expression_index_column_usage;
@@ -1240,7 +1241,9 @@ pub(super) fn emit_upsert(
                 count: to_u32(idx_meta.entry_len()),
                 dest_reg: to_u32(rec),
                 index_name: Some(idx_meta.name.as_str().into()),
-                affinity_str: None,
+                affinity_str: table
+                    .btree()
+                    .and_then(|table| stored_entry_affinities(&idx_meta, &table)),
             });
 
             if idx_meta.unique {

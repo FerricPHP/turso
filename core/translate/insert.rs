@@ -28,8 +28,8 @@ use crate::{
     translate::{
         emitter::{
             emit_cdc_autocommit_commit, emit_cdc_insns, emit_cdc_patch_record,
-            emit_check_constraints, emit_make_record, prepare_cdc_if_necessary, OperationMode,
-            Resolver,
+            emit_check_constraints, emit_make_record, prepare_cdc_if_necessary,
+            stored_entry_affinities, stored_record_affinities, OperationMode, Resolver,
         },
         expand::CteScope,
         expr::{
@@ -1103,12 +1103,16 @@ pub(super) fn compile_insert(
         );
     } else {
         // The values have the affinity of their columns since the input conversion.
+        let columns = ctx
+            .table
+            .column_layout()?
+            .record_columns(ctx.table.columns());
         program.emit_insn(Insn::MakeRecord {
             start_reg: to_u32(insertion.base_reg),
             count: to_u32(insertion.num_non_virtual_cols),
             dest_reg: to_u32(insertion.record_register()),
             index_name: None,
-            affinity_str: None,
+            affinity_str: stored_record_affinities(columns.iter().map(|c| c.affinity())),
         });
     }
 
@@ -1675,7 +1679,7 @@ fn emit_index_records(
             count: to_u32(index.entry_len()),
             dest_reg: to_u32(record_reg),
             index_name: Some(index.name.as_str().into()),
-            affinity_str: None,
+            affinity_str: stored_entry_affinities(index, ctx.table),
         });
         if let Some((_, not_in_index)) = partial_index {
             program.preassign_label_to_next_insn(not_in_index);

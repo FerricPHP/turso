@@ -48,6 +48,7 @@ use crate::types::{StorageClass, StrictType};
 use crate::util::{escape_sql_string_literal, normalize_ident, trim_ascii_whitespace};
 use crate::vdbe::affinity::{
     apply_numeric_affinity, real_to_i64, try_for_float, Affinity, NumericParseResult, ParsedNumber,
+    SQLITE_AFF_REAL,
 };
 use crate::vdbe::hash_table::{
     HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
@@ -2789,6 +2790,12 @@ pub(super) fn op_make_record<C, P>(
         }
         state.registers.apply_affinities(start_reg, affinity_str);
     }
+    // Only where a REAL can't be NaN are the whole numbers of REAL columns stored as SQLite does
+    // it: in PostgreSQL, -0.0 is another value than 0.
+    let real_columns = affinity_str.as_ref().filter(|affinities| {
+        affinities.contains(SQLITE_AFF_REAL)
+            && state.registers.nan_policy() != crate::types::NanPolicy::Preserve
+    });
 
     if dest_reg.wrapping_sub(start_reg) < count {
         return Err(LimboError::InternalError(format!(
@@ -2812,7 +2819,21 @@ pub(super) fn op_make_record<C, P>(
             || !regs.iter().any(|register| register.get_value().is_nan()),
         "a NaN is about to be written to a record in a dialect that has no NaN"
     );
-    let record = ImmutableRecord::build_from_registers(regs, buf)?;
+    let record = match real_columns {
+        None => ImmutableRecord::build_from_registers(regs, buf)?,
+        Some(affinities) => {
+            let values = regs.iter().zip(affinities.as_bytes());
+            let values = values.map(|(register, &affinity)| {
+                let value = register.get_value().as_value_ref();
+                if char::from(affinity) == SQLITE_AFF_REAL {
+                    value.as_stored_in_real_column()
+                } else {
+                    value
+                }
+            });
+            ImmutableRecord::build(values, buf)?
+        }
+    };
     state.registers.put_record(dest_reg, record);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)

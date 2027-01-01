@@ -2598,6 +2598,25 @@ impl<'a> Clone for ValueIterator<'a> {
 }
 
 impl<'a> ValueRef<'a> {
+    /// The value that the record of a row has for this one in a column with REAL affinity. SQLite
+    /// stores a whole number as an integer there if that takes less than 8 bytes, and makes it a
+    /// real again when it reads the column (sqlite3VdbeMakeRecord(), MEM_IntReal). A -0.0 that is
+    /// left is one of a STRICT table, which keeps it.
+    #[inline]
+    pub(crate) fn as_stored_in_real_column(self) -> Self {
+        if let ValueRef::Numeric(Numeric::Float(real)) = self {
+            let real = f64::from(real);
+            let integer = real as i64;
+            if integer as f64 == real
+                && (I48_LOW..=I48_HIGH).contains(&integer)
+                && !(integer == 0 && real.is_sign_negative())
+            {
+                return ValueRef::Numeric(Numeric::Integer(integer));
+            }
+        }
+        self
+    }
+
     /// Constructs a REAL without applying SQL dialect rules.
     pub const fn from_f64(f: f64) -> Self {
         Self::Numeric(Numeric::Float(Double::new(f)))
@@ -6022,6 +6041,7 @@ mod tests {
             table_name: "t".to_string(),
             root_page: 2,
             columns: IndexColumn::new_many(["a"]),
+            primary_key: Default::default(),
             unique: false,
             ephemeral: false,
             has_rowid: true,
@@ -6041,7 +6061,6 @@ mod tests {
             one_column.clone(),
             variant(|index| index.unique = true),
             variant(|index| index.has_rowid = false),
-            primary_key: Default::default(),
             variant(|index| index.columns[0].order = SortOrder::Desc),
             variant(|index| index.columns[0].collation = CollationSeq::NOCASE),
             variant(|index| index.columns[0].nulls_order = Some(NullsOrder::Last)),

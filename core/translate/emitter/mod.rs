@@ -1454,6 +1454,31 @@ pub(super) fn emit_cdc_patch_record(
     Some(record_reg)
 }
 
+/// The affinities for a record that is stored, when its values have the affinity of their columns
+/// already. Only [Affinity::Real] does something then: MakeRecord stores the whole numbers of such
+/// a column as integers. `affinities` has one for each value. None if no value needs it.
+pub(super) fn stored_record_affinities(
+    affinities: impl IntoIterator<Item = Affinity>,
+) -> Option<CompactString> {
+    let mut has_real = false;
+    let affinities = affinities.into_iter().map(|affinity| {
+        let is_real = affinity == Affinity::Real;
+        has_real |= is_real;
+        if is_real { affinity } else { Affinity::Blob }.aff_mask()
+    });
+    let affinities: CompactString = affinities.collect();
+    has_real.then_some(affinities)
+}
+
+/// [stored_record_affinities] for an entry of `index`. An expression has no affinity.
+pub(super) fn stored_entry_affinities(index: &Index, table: &BTreeTable) -> Option<CompactString> {
+    let columns = index.entry_columns().map(|column| match column.expr {
+        Some(_) => Affinity::Blob,
+        None => table.columns()[column.pos_in_table].affinity(),
+    });
+    stored_record_affinities(columns.chain(index.has_rowid.then_some(Affinity::Blob)))
+}
+
 /// Makes the record of a row. `cols` are its columns in the order of the record
 /// (see [ColumnLayout::record_columns]).
 pub(super) fn emit_make_record<'a>(
