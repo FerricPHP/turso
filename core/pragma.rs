@@ -390,8 +390,16 @@ impl PragmaVirtualTable {
             })
             .collect();
 
+        // (pragmaVtabBestIndex(): without its argument it is the last choice.)
+        let (estimated_cost, estimated_rows) = if self.max_arg_count > 0 && arg0_idx.is_none() {
+            (2_147_483_647.0, 2_147_483_647)
+        } else {
+            (1.0, 25)
+        };
         Ok(IndexInfo {
             constraint_usages,
+            estimated_cost,
+            estimated_rows,
             ..Default::default()
         })
     }

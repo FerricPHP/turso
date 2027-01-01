@@ -87,10 +87,19 @@ impl ExtensionTable {
         }
     }
 
-    pub(crate) fn open(&self, connection: Arc<Connection>, id: u64) -> Result<ExtensionCursor> {
+    pub(crate) fn open(
+        &self,
+        connection: Arc<Connection>,
+        database_id: usize,
+        id: u64,
+    ) -> Result<ExtensionCursor> {
         match self {
             Self::C(table) => Ok(ExtensionCursor::C(table.open(connection, id)?)),
-            Self::Native(table) => Ok(ExtensionCursor::Native(table.open(connection, id)?)),
+            Self::Native(table) => Ok(ExtensionCursor::Native(table.open(
+                connection,
+                database_id,
+                id,
+            )?)),
         }
     }
 

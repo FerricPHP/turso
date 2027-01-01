@@ -14,6 +14,7 @@ use super::{
     cost_params::CostModelParams,
     multi_index::MultiIndexTableWork,
     order::OrderTarget,
+    sqlite_planner::Planned,
     AvailableIndexes, IndexMethodCandidate,
 };
 use crate::alloc::{TryClone, TursoIteratorExt};
@@ -58,6 +59,9 @@ pub(crate) struct JoinPlanningContext<'a> {
     /// Whether the statement changes the rows that it finds. It doesn't scan an index in place of
     /// the table then (WHERE_ONEPASS_DESIRED).
     pub(super) is_for_write: bool,
+    /// The order of the tables and the way to read each, as SQLite has it. Without it, the
+    /// planner finds its own.
+    pub(super) planned: Option<&'a [Planned]>,
     pub(super) resolver: &'a Resolver<'a>,
     pub schema: &'a Schema,
     pub(super) analyze_stats: &'a AnalyzeStats,
@@ -723,7 +727,10 @@ fn join_lhs_and_rhs(
         // Without these two conditions, allow_hash_join below is false for
         // every build table, and the checks of the build table only give
         // values to the debug log.
-        let hash_join_is_possible = !rhs_has_selective_seek && !probe_table_is_prior_build;
+        // (A hash join gives the rows in the order of the table that it reads last.)
+        let hash_join_is_possible = !rhs_has_selective_seek
+            && !probe_table_is_prior_build
+            && planning_context.planned.is_none();
 
         for build_table_idx in lhs_mask {
             if !hash_join_is_possible && !log_hash_join_checks {
@@ -1404,6 +1411,7 @@ fn compute_best_join_order<'a>(
             cost_limit: None,
             allow_automatic_index: resolver.automatic_index,
             is_for_write: false,
+            planned: None,
             resolver,
             schema,
             analyze_stats,
@@ -1483,6 +1491,38 @@ pub(super) fn compute_best_join_order_with_context<'a>(
         where_terms: &where_terms,
         index_method_candidates,
     };
+    if let Some(planned) = planning_context.planned {
+        let member = |planned: &Planned| {
+            let table = &joined_tables[planned.table];
+            JoinOrderMember {
+                table_id: table.internal_id,
+                original_idx: planned.table,
+                is_outer: table.join_info.as_ref().is_some_and(|j| j.is_outer()),
+            }
+        };
+        let members: SmallVec<[JoinOrderMember; JOIN_TABLES_INLINE]> =
+            planned.iter().map(member).collect();
+        let plan = compute_naive_left_deep_plan(&search, &members, access_methods_arena)?;
+        if let Some(best_plan) = plan {
+            return Ok(Some(BestJoinOrderResult {
+                best_plan,
+                best_ordered_plan: None,
+            }));
+        }
+        access_methods_arena.clear();
+        return compute_best_join_order_with_context(
+            joined_tables,
+            initial_input_cardinality,
+            JoinPlanningContext {
+                planned: None,
+                ..planning_context
+            },
+            constraints,
+            base_table_rows,
+            access_methods_arena,
+            index_method_candidates,
+        );
+    }
     if num_tables > GREEDY_JOIN_THRESHOLD {
         return compute_greedy_join_order(&search, access_methods_arena);
     }
@@ -2369,8 +2409,8 @@ fn get_best_seek_score(
     best_score
 }
 
-/// Specialized version of [compute_best_join_order] that just joins tables in the order they are given
-/// in the SQL query. This is used as an upper bound for any other plans -- we can give up enumerating
+/// Specialized version of [compute_best_join_order] that just joins tables in the order `join_order`,
+/// which is the one of the SQL query, or the one that SQLite takes. The first This is used as an upper bound for any other plans -- we can give up enumerating
 /// permutations if they exceed this cost during enumeration.
 fn compute_naive_left_deep_plan(
     search: &JoinSearch,
@@ -2391,8 +2431,8 @@ fn compute_naive_left_deep_plan(
             ready_where: &ready_where_after_join(
                 search.where_terms,
                 &lhs_mask,
-                0,
-                joined_tables[0].internal_id,
+                join_order[0].original_idx,
+                join_order[0].table_id,
             )?,
         },
         &join_order[..1],
@@ -2406,7 +2446,7 @@ fn compute_naive_left_deep_plan(
 
     // Add remaining tables one at a time from left to right
     for i in 1..n {
-        lhs_mask.set(i - 1)?;
+        lhs_mask.set(join_order[i - 1].original_idx)?;
         best_plan = join_lhs_and_rhs(
             search,
             best_plan.as_ref(),
@@ -2415,8 +2455,8 @@ fn compute_naive_left_deep_plan(
                 ready_where: &ready_where_after_join(
                     search.where_terms,
                     &lhs_mask,
-                    i,
-                    joined_tables[i].internal_id,
+                    join_order[i].original_idx,
+                    join_order[i].table_id,
                 )?,
             },
             &join_order[..=i],
@@ -2716,6 +2756,7 @@ mod tests {
                 using: vec![],
                 no_reorder: false,
                 lateral: false,
+                was_outer: false,
             }),
             table_id_counter.next(),
         );
@@ -3052,6 +3093,7 @@ mod tests {
                     using: vec![],
                     no_reorder: false,
                     lateral: false,
+                    was_outer: false,
                 }),
                 table_id_counter.next(),
             ),
@@ -3237,7 +3279,6 @@ mod tests {
                 nulls_order: None,
             }],
             purpose: OrderTargetPurpose::EliminatesSort(EliminatesSortBy::Order),
-            limit: None,
         };
         let table_references = TableReferences::new(joined_tables, vec![]);
         let available_indexes = AvailableIndexes::default();
@@ -3464,6 +3505,7 @@ mod tests {
                     using: vec![],
                     no_reorder: false,
                     lateral: false,
+                    was_outer: false,
                 }),
                 table_id_counter.next(),
             ),
@@ -3596,6 +3638,7 @@ mod tests {
                     using: vec![],
                     no_reorder: false,
                     lateral: false,
+                    was_outer: false,
                 }),
                 table_id_counter.next(),
             ),
@@ -3606,6 +3649,7 @@ mod tests {
                     using: vec![],
                     no_reorder: false,
                     lateral: false,
+                    was_outer: false,
                 }),
                 table_id_counter.next(),
             ),
@@ -3819,6 +3863,7 @@ mod tests {
                     using: vec![],
                     no_reorder: false,
                     lateral: false,
+                    was_outer: false,
                 }),
                 table_id_counter.next(),
             ),
@@ -3829,6 +3874,7 @@ mod tests {
                     using: vec![],
                     no_reorder: false,
                     lateral: false,
+                    was_outer: false,
                 }),
                 table_id_counter.next(),
             ),
@@ -3964,6 +4010,7 @@ mod tests {
                         using: vec![],
                         no_reorder: false,
                         lateral: false,
+                        was_outer: false,
                     }),
                     table_id_counter.next(),
                 )
@@ -3975,6 +4022,7 @@ mod tests {
                     using: vec![],
                     no_reorder: false,
                     lateral: false,
+                    was_outer: false,
                 }),
                 table_id_counter.next(),
             ));
@@ -4219,6 +4267,7 @@ mod tests {
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
+            read_columns: None,
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             plan_estimate: None,
             row_filter: None,
@@ -4241,6 +4290,8 @@ mod tests {
             ),
             origin: WhereTermOrigin::Where,
             consumed: false,
+            source: Default::default(),
+            merge: 0,
         }];
 
         let table_references = TableReferences::new(joined_tables, vec![]);
@@ -4326,6 +4377,7 @@ mod tests {
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
+            read_columns: None,
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             plan_estimate: None,
             row_filter: None,
@@ -4349,6 +4401,8 @@ mod tests {
                 ),
                 origin: WhereTermOrigin::Where,
                 consumed: false,
+                source: Default::default(),
+                merge: 0,
             },
             WhereTerm {
                 expr: Expr::Binary(
@@ -4363,6 +4417,8 @@ mod tests {
                 ),
                 origin: WhereTermOrigin::Where,
                 consumed: false,
+                source: Default::default(),
+                merge: 0,
             },
         ];
 
@@ -4450,6 +4506,7 @@ mod tests {
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
+            read_columns: None,
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             plan_estimate: None,
             row_filter: None,
@@ -4473,6 +4530,8 @@ mod tests {
                 ),
                 origin: WhereTermOrigin::Where,
                 consumed: false,
+                source: Default::default(),
+                merge: 0,
             },
             WhereTerm {
                 expr: Expr::Binary(
@@ -4487,6 +4546,8 @@ mod tests {
                 ),
                 origin: WhereTermOrigin::Where,
                 consumed: false,
+                source: Default::default(),
+                merge: 0,
             },
             WhereTerm {
                 expr: Expr::Binary(
@@ -4501,6 +4562,8 @@ mod tests {
                 ),
                 origin: WhereTermOrigin::Where,
                 consumed: false,
+                source: Default::default(),
+                merge: 0,
             },
         ];
 
@@ -4660,6 +4723,7 @@ mod tests {
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
+            read_columns: None,
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             plan_estimate: None,
             row_filter: None,
@@ -4684,6 +4748,8 @@ mod tests {
             expr: Expr::Binary(Box::new(lhs), op, Box::new(rhs)),
             origin: WhereTermOrigin::Where,
             consumed: false,
+            source: Default::default(),
+            merge: 0,
         }
     }
 
@@ -4766,6 +4832,7 @@ mod tests {
                     using: vec![],
                     no_reorder: false,
                     lateral: false,
+                    was_outer: false,
                 }),
                 table_id_counter.next(),
             ),
@@ -4900,6 +4967,7 @@ mod tests {
                     using: vec![],
                     no_reorder: false,
                     lateral: false,
+                    was_outer: false,
                 }),
                 table_id_counter.next(),
             ),

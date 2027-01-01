@@ -28,7 +28,7 @@ pub(super) fn emit_in_seek_start(
     // The values come in the order that they have in the index.
     let is_descending = index.is_some_and(|index| index.columns[0].order == SortOrder::Desc);
     let backwards = is_descending != (iter_dir == IterationDirection::Backwards);
-    emit_first_value(program, source_cursor_id, backwards, loop_end);
+    let backwards = emit_first_value(program, source_cursor_id, backwards, loop_end);
 
     let outer_loop_start = program.allocate_label();
     program.preassign_label_to_next_insn(outer_loop_start);
@@ -101,12 +101,18 @@ pub(super) fn emit_in_seek_start(
 }
 
 /// Go to the first IN value, or to `if_empty` if there is none.
+///
+/// An index of the database can have the values in descending order. Returns
+/// whether the loop goes backwards in the cursor.
 fn emit_first_value(
     program: &mut ProgramBuilder,
     cursor_id: CursorID,
     backwards: bool,
     if_empty: BranchOffset,
-) {
+) -> bool {
+    let is_descending = matches!(program.get_cursor_type(cursor_id),
+        Some(CursorType::BTreeIndex(index)) if index.columns[0].order == SortOrder::Desc);
+    let backwards = backwards != is_descending;
     program.emit_insn(if backwards {
         Insn::Last {
             cursor_id,
@@ -118,6 +124,7 @@ fn emit_first_value(
             pc_if_empty: if_empty,
         }
     });
+    backwards
 }
 
 /// Emit the start of the loop over the IN values of a seek key whose IN column
@@ -140,7 +147,7 @@ pub(super) fn emit_in_values_loop_start(
         .and_then(|index| index.columns.get(key_pos))
         .is_some_and(|column| column.order == SortOrder::Desc);
     let backwards = is_descending != (iter_dir == IterationDirection::Backwards);
-    emit_first_value(program, source_cursor_id, backwards, loop_end);
+    let backwards = emit_first_value(program, source_cursor_id, backwards, loop_end);
     let outer_loop_start = program.allocate_label();
     program.preassign_label_to_next_insn(outer_loop_start);
     Ok(InSeekMetadata {
@@ -152,6 +159,26 @@ pub(super) fn emit_in_values_loop_start(
     })
 }
 
+/// Reads column `column` of the current row of an `IN` subquery into `dest`.
+pub(in crate::translate) fn emit_in_subquery_column(
+    program: &mut ProgramBuilder,
+    cursor_id: CursorID,
+    column: usize,
+    dest: usize,
+) {
+    if program.btree_table_from_cursor(cursor_id).is_some() {
+        program.emit_insn(Insn::RowId { cursor_id, dest });
+        return;
+    }
+    let column = program.in_subquery_key_column(cursor_id, column);
+    program.emit_insn(Insn::Column {
+        cursor_id,
+        column,
+        dest,
+        default: None,
+    });
+}
+
 /// Read the current `IN` value into `seek_reg` as a seek key column. A NULL
 /// value matches nothing, so it jumps to `next_value`.
 pub(super) fn emit_in_seek_key(
@@ -160,12 +187,7 @@ pub(super) fn emit_in_seek_key(
     next_value: BranchOffset,
     seek_reg: usize,
 ) {
-    program.emit_insn(Insn::Column {
-        cursor_id: source_cursor_id,
-        column: 0,
-        dest: seek_reg,
-        default: None,
-    });
+    emit_in_subquery_column(program, source_cursor_id, 0, seek_reg);
     program.emit_insn(Insn::IsNull {
         reg: seek_reg,
         target_pc: next_value,

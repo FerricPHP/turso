@@ -405,7 +405,7 @@ fn emit_column_constraints_validation(
                     reg: result_reg,
                     column: None,
                     target_pc: type_passed,
-                    value_type,
+                    types: value_type.strict_types(),
                 });
                 program.emit_insn(Insn::Halt {
                     constraint_info: None,
@@ -2509,6 +2509,7 @@ fn emit_check_of_row(
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
+            read_columns: None,
             namespace,
             indexed: None,
             plan_estimate: None,
@@ -3206,6 +3207,7 @@ fn translate_rename_virtual_table(
     let vtab_cur = program.alloc_cursor_id(CursorType::VirtualTable(vtab));
     program.emit_insn(Insn::VOpen {
         cursor_id: vtab_cur,
+        db: database_id,
     });
 
     let new_name_reg = program.emit_string8_new_reg(new_name_norm.clone());

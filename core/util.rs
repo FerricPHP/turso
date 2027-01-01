@@ -264,6 +264,8 @@ pub struct UnparsedFromSqlIndex {
     pub(crate) table_name: String,
     pub(crate) root_page: i64,
     pub sql: String,
+    /// The index, if it has been built already.
+    pub(crate) built: Option<Box<crate::schema::Index>>,
 }
 
 fn cmp_numeric_strings(num_str: &str, other: &str) -> bool {

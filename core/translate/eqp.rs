@@ -304,6 +304,12 @@ pub enum EqpDetail {
         /// B-tree (UNION/INTERSECT/EXCEPT).
         temp_btree: bool,
     },
+    /// An IN (SELECT ...) subquery that reads an index, or the rowids of a
+    /// table, in place of an in-memory index.
+    InOperator {
+        table: String,
+        index: Option<String>,
+    },
     /// An IN (SELECT ...) subquery materialized into an in-memory index.
     ListSubquery {
         id: usize,
@@ -406,6 +412,12 @@ impl Display for EqpDetail {
                 EqpCompoundOp::Except => write!(f, "EXCEPT USING TEMP B-TREE"),
                 EqpCompoundOp::LeftMost => write!(f, "LEFT-MOST SUBQUERY"),
             },
+            Self::InOperator {
+                index: Some(index), ..
+            } => write!(f, "USING INDEX {index} FOR IN-OPERATOR"),
+            Self::InOperator { table, index: None } => {
+                write!(f, "USING ROWID SEARCH ON TABLE {table} FOR IN-OPERATOR")
+            }
             Self::ListSubquery { id, correlated } => {
                 let prefix = if *correlated { "CORRELATED " } else { "" };
                 write!(f, "{prefix}LIST SUBQUERY {id}")
@@ -878,6 +890,13 @@ impl EqpDetail {
                 obj.str("type", "compound_arm");
                 obj.str("op", op.as_str());
                 obj.bool("temp_btree", *temp_btree);
+            }
+            Self::InOperator { table, index } => {
+                obj.str("type", "in_operator");
+                obj.str("table", table);
+                if let Some(index) = index {
+                    obj.str("index", index);
+                }
             }
             Self::ListSubquery { id, correlated } => {
                 obj.str("type", "list_subquery");

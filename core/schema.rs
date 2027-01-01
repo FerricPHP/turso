@@ -200,10 +200,12 @@ use crate::util::quote_identifier as quote_ident;
 pub mod alter_table;
 pub(crate) mod builtin;
 mod foreign_key_columns;
+mod hash_order;
 pub mod ident;
 mod indexes;
 pub(crate) mod load;
 pub(crate) mod store;
+pub(crate) mod unsound;
 pub mod view;
 
 pub(crate) use foreign_key_columns::typed_key_column_comparison;
@@ -650,6 +652,11 @@ pub struct Schema {
     /// inside. None when the dialect loads nothing. Copies of the schema
     /// share it.
     pub dialect_schema: Option<Arc<dyn std::any::Any + Send + Sync>>,
+
+    /// See [Schema::malformed].
+    malformed: Option<Arc<str>>,
+    /// See [Schema::is_damaged].
+    is_damaged: bool,
 }
 
 /// What kind of relation a schema object is, for the relations that
@@ -664,6 +671,10 @@ struct NamespaceSchema {
     /// named by its database.
     name: Option<String>,
     tables: HashMap<Arc<str>, Arc<Table>>,
+
+    /// The names of the tables and the views that have a row in sqlite_schema. See
+    /// [Schema::tables_as_listed].
+    listed: hash_order::HashOrder,
 
     views: ViewsMap,
     /// The names of `views` in the order in which they were added. The schema
@@ -744,6 +755,7 @@ impl SchemaBuilder {
         let mut table_names_by_root_page = HashMap::default();
         let (name, table) = shared_schema_table()?;
         root.tables.insert(Arc::clone(name), Arc::clone(table));
+        root.listed.add(SCHEMA_TABLE_NAME_ALT);
         #[cfg(feature = "conn_raw_api")]
         table_names_by_root_page.insert(1, SCHEMA_TABLE_NAME.to_string());
         let mut namespaces = HashMap::default();
@@ -765,6 +777,8 @@ impl SchemaBuilder {
                 dialect: None,
                 pending_views: None,
                 dialect_schema: None,
+                malformed: None,
+                is_damaged: false,
             },
         })
     }
@@ -1070,6 +1084,43 @@ impl Schema {
 
     pub fn tables(&self, namespace: NamespaceId) -> impl Iterator<Item = &Arc<Table>> {
         self.namespace(namespace).tables.values()
+    }
+
+    /// The tables of a namespace in the order of SQLite's hash table, which PRAGMA
+    /// foreign_key_check, PRAGMA integrity_check, PRAGMA table_list and ANALYZE go through.
+    /// Tables that have no row in sqlite_schema come last.
+    pub(crate) fn tables_as_listed(&self, namespace: NamespaceId) -> Vec<&Arc<Table>> {
+        let listed = self.tables_and_views_as_listed(namespace).into_iter();
+        listed.filter_map(|(table, _)| table).collect()
+    }
+
+    /// The same with the views among them. Of what has a row only, such as a virtual table that
+    /// the frontend reads in its own way, there is neither.
+    #[expect(clippy::type_complexity)]
+    pub(crate) fn tables_and_views_as_listed(
+        &self,
+        namespace: NamespaceId,
+    ) -> Vec<(Option<&Arc<Table>>, Option<&Arc<View>>)> {
+        let objects = self.namespace(namespace);
+        let mut places = HashMap::default();
+        for (place, name) in objects.listed.names().enumerate() {
+            let is_schema = name == SCHEMA_TABLE_NAME_ALT;
+            places.insert(if is_schema { SCHEMA_TABLE_NAME } else { name }, place);
+        }
+        let tables = objects.tables.iter();
+        let tables = tables.map(|(name, table)| (&**name, (Some(table), None)));
+        let views = objects.views.iter();
+        let views = views.map(|(name, view)| (name.as_str(), (None, Some(view))));
+        let rest = objects.listed.names();
+        let rest = rest.filter(|name| {
+            *name != SCHEMA_TABLE_NAME_ALT
+                && !objects.tables.contains_key(*name)
+                && !objects.views.contains_key(*name)
+        });
+        let rest = rest.map(|name| (name, (None, None)));
+        let mut listed: Vec<_> = tables.chain(views).chain(rest).collect();
+        listed.sort_by_key(|(name, _)| (places.get(name).copied().unwrap_or(usize::MAX), *name));
+        listed.into_iter().map(|(_, found)| found).collect()
     }
 
     /// The tables of every namespace of the schema.
@@ -1608,6 +1659,7 @@ impl Schema {
 
         if objects.views.contains_key(&name) {
             objects.views.remove(&name);
+            objects.listed.remove(&name);
             objects.view_order.retain(|view| view != &name);
             Ok(())
         } else if objects.view_maps().incremental_views.contains_key(&name)
@@ -1759,6 +1811,7 @@ impl Schema {
         let name = normalize_ident(self.ident_rules, &view.name);
         let objects = self.namespace_mut(namespace);
         objects.view_order.try_push_back(name.clone())?;
+        objects.listed.add(&name);
         objects.views.insert(name, Arc::new(view));
         Ok(())
     }
@@ -1952,7 +2005,9 @@ impl Schema {
         #[cfg(feature = "conn_raw_api")]
         self.table_names_by_root_page
             .insert(table.root_page, name.clone());
-        self.namespace_mut(namespace)
+        let objects = self.namespace_mut(namespace);
+        objects.listed.add(&name);
+        objects
             .tables
             .insert(name.into(), Table::BTree(table).into());
         Ok(())
@@ -1965,7 +2020,9 @@ impl Schema {
     ) -> Result<()> {
         self.check_object_name_conflict(namespace, &table.name, SchemaObjectType::Table)?;
         let name = normalize_ident(self.ident_rules, &table.name);
-        self.namespace_mut(namespace)
+        let objects = self.namespace_mut(namespace);
+        objects.listed.add(&name);
+        objects
             .tables
             .insert(name.into(), Table::Virtual(table).into());
         Ok(())
@@ -1986,6 +2043,7 @@ impl Schema {
     pub fn remove_table(&mut self, namespace: NamespaceId, table_name: &str) {
         let name = normalize_ident(self.ident_rules, table_name);
         let objects = self.namespace_mut(namespace);
+        objects.listed.remove(&name);
         #[cfg(feature = "conn_raw_api")]
         let removed = objects.tables.remove(name.as_str());
         #[cfg(not(feature = "conn_raw_api"))]
@@ -2152,6 +2210,22 @@ impl Schema {
         result
     }
 
+    /// Builds the views and indexes that a load of the schema has read.
+    pub(crate) fn build_loaded(
+        &mut self,
+        dialect: &Arc<dyn crate::dialect::Dialect>,
+        syms: &SymbolTable,
+        unbuilt: UnbuiltViewsAndIndexes,
+        mvcc_enabled: bool,
+        bind: Option<StoredBindFailure>,
+    ) -> Result<()> {
+        if dialect.facts().schema.keeps_unsound_schemas {
+            return self.build_unsound(dialect, syms, unbuilt, mvcc_enabled, bind);
+        }
+        let catalog = dialect.catalog();
+        catalog.build_views_and_indexes(self, dialect, syms, unbuilt, mvcc_enabled, bind)
+    }
+
     fn make_from_btree_internal(
         &mut self,
         state: &mut MakeFromBtreeState,
@@ -2211,6 +2285,27 @@ impl Schema {
                         continue;
                     };
 
+                    if dialect.facts().schema.keeps_unsound_schemas {
+                        let of_row = unsound::UnsoundRow::read(|column| row.get_value(column))?;
+                        let last_page = return_if_io!(pager.with_header(|h| h.database_size));
+                        let unbuilt = state.unbuilt.as_mut();
+                        self.add_unsound_row(
+                            &of_row,
+                            last_page.get(),
+                            syms,
+                            unbuilt.expect("unbuilt must be initialized in Init phase"),
+                            &|_| None,
+                            &**dialect,
+                        );
+                        if let Some(rows) = &mut state.rows {
+                            // (Only a sound schema is for another open.)
+                            let (kind, name, root_page) = of_row.ordinary_parts();
+                            let root_page = self.malformed.is_none().then_some(root_page);
+                            rows.add(kind, name, root_page.unwrap_or(0), row.get_payload());
+                        }
+                        state.phase = MakeFromBtreePhase::Advancing;
+                        continue;
+                    }
                     // Process the row (no IO - CPU only)
                     // sqlite schema table has 5 columns: type, name, tbl_name, rootpage, sql
                     let ty_value = row.get_value(0)?;
@@ -2412,8 +2507,7 @@ impl Schema {
                         .unbuilt
                         .take()
                         .expect("unbuilt must be initialized in Init phase");
-                    dialect.catalog().build_views_and_indexes(
-                        self,
+                    self.build_loaded(
                         dialect,
                         syms,
                         unbuilt,
@@ -2586,14 +2680,17 @@ impl Schema {
                     unparsed_sql_from_index.sql
                 ))
             })?;
-            let mut index = Index::from_sql(
-                dialect,
-                syms,
-                &unparsed_sql_from_index.sql,
-                unparsed_sql_from_index.root_page,
-                table.as_ref(),
-                self,
-            )?;
+            let mut index = match unparsed_sql_from_index.built {
+                Some(index) => *index,
+                None => Index::from_sql(
+                    dialect,
+                    syms,
+                    &unparsed_sql_from_index.sql,
+                    unparsed_sql_from_index.root_page,
+                    table.as_ref(),
+                    self,
+                )?,
+            };
             let index_name = self.demangle_name(index.name.as_str()).1.to_string();
             index.name = Ident::with_rules(index_name, self.ident_rules);
             index.table_name = table.name.key();
@@ -3669,6 +3766,7 @@ impl Schema {
                             table_name: table_name.to_string(),
                             root_page,
                             sql: sql.to_string(),
+                            built: None,
                         });
                     }
                     None => {
@@ -4717,6 +4815,8 @@ impl TryClone for FromClauseSubquery {
             result_columns_start_reg: self.result_columns_start_reg,
             materialized_cursor_id: self.materialized_cursor_id,
             cte: self.cte,
+            is_view: self.is_view,
+            stands_for_table: self.stands_for_table,
             rules: self.rules,
         })
     }
@@ -4808,6 +4908,8 @@ impl TryClone for Schema {
             dialect: self.dialect.clone(),
             pending_views: self.pending_views.clone(),
             dialect_schema: self.dialect_schema.clone(),
+            malformed: self.malformed.clone(),
+            is_damaged: self.is_damaged,
             dropped_root_pages: self.dropped_root_pages.try_clone()?,
         })
     }
@@ -4847,6 +4949,7 @@ impl TryClone for NamespaceSchema {
             })
             .try_collect::<Result<_, TryReserveError>>()??;
         Ok(Self {
+            listed: self.listed.clone(),
             name: self.name.clone(),
             tables,
             views,
@@ -5171,6 +5274,26 @@ impl Table {
     }
 
     /// Whether each row has a row id that a statement can read.
+    /// What a statement reads as the row id of the table.
+    pub(crate) fn row_id_source(&self, names: &crate::dialect::NameFacts) -> RowIdSource {
+        let Self::FromClauseSubquery(subquery) = self else {
+            return if self.has_rowid() {
+                RowIdSource::Key
+            } else {
+                RowIdSource::Missing
+            };
+        };
+        if let Some(at) = self.columns().iter().position(|c| c.name == ROW_ID_COLUMN) {
+            return RowIdSource::Column(at);
+        }
+        let can_have = subquery.cte.is_none() && subquery.parenthesized_join_columns.is_none();
+        if can_have && names.views_have_a_row_id {
+            RowIdSource::Null
+        } else {
+            RowIdSource::Missing
+        }
+    }
+
     pub(crate) fn has_rowid(&self) -> bool {
         match self {
             Self::BTree(table) => table.has_rowid,
@@ -6787,6 +6910,10 @@ pub struct FromClauseSubquery {
     /// CTE-specific materialization metadata, when this FROM-subquery is a CTE
     /// reference rather than an inline derived table.
     pub(crate) cte: Option<FromClauseSubqueryCteMetadata>,
+    /// Whether it is a use of a view.
+    pub(crate) is_view: bool,
+    /// Whether it stands for a virtual table ([ast::SelectTable::Select]).
+    pub(crate) stands_for_table: bool,
     /// The rules that compare the names of the columns.
     pub(crate) rules: &'static dyn IdentRules,
 }
@@ -6809,6 +6936,23 @@ pub(crate) enum ParenthesizedJoinColumnVisibility {
     QualifiedOnly,
     /// Bare and qualified names can use this column, but `*` omits it.
     HiddenFromStar,
+}
+
+/// A column with this name in a subquery in FROM is its row id. A frontend that reads a table of
+/// its own as a subquery gives the table a row id with it.
+pub const ROW_ID_COLUMN: &str = "\u{1}rowid";
+
+/// What `rowid` reads of a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowIdSource {
+    /// The table has no row id.
+    Missing,
+    /// The key of the row.
+    Key,
+    /// A column of a subquery.
+    Column(usize),
+    /// NULL for each row.
+    Null,
 }
 
 /// The source name of a result column from a parenthesized join.

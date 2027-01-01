@@ -313,7 +313,7 @@ pub(super) fn bind_insert_statement(
             }
         };
         if virtual_table.readonly() && !allow_dbpage_write {
-            crate::bail_constraint_error!("Table is read-only: {}", virtual_table.name);
+            crate::bail_parse_error!("table {} may not be modified", virtual_table.name);
         }
         if matches!(body, InsertBody::Select(_, Some(_))) {
             crate::bail_parse_error!(
@@ -3042,7 +3042,7 @@ fn check_insert_names(
 ) -> Result<()> {
     for name in names {
         let key = table.ident_rules().key(name.as_str());
-        if table.get_column_by_name(&key).is_none() && !names_row_id(dialect, &key) {
+        if table.get_column_by_name(&key).is_none() && !names_row_id_of(table, dialect, &key) {
             return Err(dialect.refusal_error(Refusal::MissingInsertColumn {
                 table,
                 column: &key,
@@ -3050,6 +3050,11 @@ fn check_insert_names(
         }
     }
     Ok(())
+}
+
+/// Whether an INSERT can write to the row id of `table` with the name `name`.
+fn names_row_id_of(table: &Table, dialect: &dyn crate::Dialect, name: &str) -> bool {
+    !matches!(table, Table::BTree(table) if !table.has_rowid) && names_row_id(dialect, name)
 }
 
 /// Returns the column that each value goes to. `is_default` tells for the position of a value
@@ -3108,7 +3113,7 @@ fn bind_insert_columns(
             if let Some((index, column)) = table.get_column_by_name(&key) {
                 check_generated(position, column, &key)?;
                 Ok(InsertTarget::Column(index))
-            } else if names_row_id(dialect, &key) {
+            } else if names_row_id_of(table, dialect, &key) {
                 Ok(InsertTarget::Rowid(name))
             } else {
                 Err(dialect.refusal_error(Refusal::MissingInsertColumn {
@@ -3944,7 +3949,11 @@ fn translate_virtual_table_insert(
     )?;
 
     let cursor_id = program.alloc_cursor_id(CursorType::VirtualTable(virtual_table.clone()));
-    program.emit_insn(Insn::VOpen { cursor_id });
+    let target = table_references.joined_tables().first();
+    program.emit_insn(Insn::VOpen {
+        cursor_id,
+        db: target.map_or(crate::MAIN_DB_ID, |t| t.namespace.database_id),
+    });
     if !allow_dbpage_write {
         program.emit_insn(Insn::VBegin { cursor_id });
     }
@@ -4146,6 +4155,7 @@ fn bind_insert_returning(
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
+            read_columns: None,
             namespace,
             indexed: None,
             plan_estimate: None,

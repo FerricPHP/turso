@@ -17,7 +17,7 @@ use crate::translate::collate::CollationSeq;
 use crate::types::{compare_immutable_iter, IOCompletions, IOResult, ImmutableRecord, IndexInfo};
 use crate::util::IOExt;
 use crate::vdbe::Row;
-use crate::Result;
+use crate::{Result, Value};
 use crate::{
     ConnectOpts, Connection, Database, DatabaseOpts, EncryptionKey, EncryptionOpts, MvStore,
     OpenFlags, SyncMode,
@@ -515,6 +515,8 @@ pub(crate) struct VacuumTargetBuildContext {
     indexes_to_create: Vec<usize>,
     /// Triggers, views, and rootpage = 0 objects
     post_data_entries: Vec<usize>,
+    /// Whether a row of `sqlite_schema` is not as it has to be.
+    is_unsound: bool,
 }
 
 impl VacuumTargetBuildContext {
@@ -528,6 +530,7 @@ impl VacuumTargetBuildContext {
             indexes_to_copy: Vec::new(),
             indexes_to_create: Vec::new(),
             post_data_entries: Vec::new(),
+            is_unsound: false,
         }
     }
 
@@ -697,8 +700,20 @@ pub(super) fn vacuum_target_build_step(
                         let row = schema_stmt
                             .row()
                             .expect("StepResult::Row but row() returned None");
-                        state.schema_entries.push(SchemaEntry::from_row(row)?);
+                        match SchemaEntry::from_row(row) {
+                            Ok(entry) => state.schema_entries.push(entry),
+                            Err(error) if !keeps_unsound(config) => return Err(error.into()),
+                            Err(_) => state.is_unsound = true,
+                        }
                         state.phase = VacuumTargetBuildPhase::CollectSchemaRows { schema_stmt };
+                        continue;
+                    }
+                    crate::StepResult::Done
+                        if state.is_unsound || (keeps_unsound(config) && is_unsound(config, state)) =>
+                    {
+                        drop(schema_stmt);
+                        build_from_unsound(config, &state.target_conn)?;
+                        state.phase = VacuumTargetBuildPhase::FinalizeTargetHeader;
                         continue;
                     }
                     crate::StepResult::Done => {
@@ -1138,6 +1153,112 @@ pub(super) fn vacuum_target_build_step(
                 return Ok(crate::IOResult::Done(()));
             }
         }
+    }
+}
+
+fn keeps_unsound(config: &VacuumTargetBuildConfig) -> bool {
+    let dialect = config.source_conn.dialect();
+    dialect.facts().schema.keeps_unsound_schemas
+}
+
+/// Whether the schema of the source has a fault.
+fn is_unsound(config: &VacuumTargetBuildConfig, state: &VacuumTargetBuildContext) -> bool {
+    let creates = |sql: &str| sql.get(..3).is_some_and(|sql| sql == "CRE");
+    config
+        .source_conn
+        .with_schema(config.source_db_id, |schema| schema.malformed().is_some())
+        || state.schema_entries.iter().any(|entry| !creates(&entry.sql))
+}
+
+/// Makes the target of a source whose schema is not sound, with the statements that SQLite's
+/// VACUUM runs for every database: it takes what is there, and leaves out rows of a type that it
+/// doesn't know. The rows of tables without the page of a b-tree are copied as they are.
+fn build_from_unsound(config: &VacuumTargetBuildConfig, target: &Arc<Connection>) -> Result<()> {
+    let (source, from) = (&config.source_conn, &config.escaped_schema_name);
+    let first = |what: &str| -> Result<Vec<String>> {
+        let sql = format!("SELECT {what} ORDER BY rowid");
+        let rows = source.prepare_internal(&sql)?.run_collect_rows()?;
+        let text = |row: Vec<Value>| match row.into_iter().next() {
+            Some(Value::Text(text)) => Some(text.as_str().to_string()),
+            _ => None,
+        };
+        Ok(rows.into_iter().filter_map(text).collect())
+    };
+    let tables = first(&format!(
+        "sql FROM \"{from}\".sqlite_schema WHERE type='table' AND name<>'sqlite_sequence' \
+         AND coalesce(rootpage,1)>0"
+    ))?;
+    let indexes = first(&format!(
+        "sql FROM \"{from}\".sqlite_schema WHERE type='index'"
+    ))?;
+    for sql in tables.iter().chain(&indexes) {
+        // (`execSql()`)
+        if !(sql.starts_with("CRE") || sql.starts_with("INS")) {
+            continue;
+        }
+        target.keep_sql_of_next_object(sql);
+        target.start_nested();
+        let made = target.prepare(sql);
+        target.end_nested();
+        made.map_err(of_target)?.run_ignore_rows().map_err(of_target)?;
+    }
+    let names = "SELECT name FROM sqlite_schema WHERE type='table' AND coalesce(rootpage,1)>0 \
+                 ORDER BY name='sqlite_sequence', rowid";
+    let copied = target.prepare_internal(names)?.run_collect_rows()?;
+    let copied = copied.iter().filter_map(|row| row.first());
+    for name in copied.map(ToString::to_string) {
+        if name == "sqlite_sequence" {
+            prepare_on_target(target, &name, "DELETE FROM sqlite_sequence")?.run_ignore_rows()?;
+        } else if copy_trees_of_table(config, target, &name)? {
+            continue;
+        }
+        let table = source.with_schema(config.source_db_id, |schema| {
+            schema.get_btree_table(NamespaceId::ROOT, &name)
+        });
+        if table.is_none() {
+            return Err(LimboError::ParseError(format!("no such table: {from}.{name}")));
+        }
+        let escaped = name.replace('"', "\"\"");
+        let (select, insert) = build_copy_sql(from, &escaped, None, table.as_deref())?;
+        let rows = source.prepare_internal(&select)?.run_collect_rows()?;
+        put_rows(target, &name, &insert, rows)?;
+    }
+    let rest = format!(
+        "SELECT type, name, tbl_name, rootpage, sql FROM \"{from}\".sqlite_schema \
+         WHERE type IN('view','trigger') OR(type='table' AND rootpage=0) ORDER BY rowid"
+    );
+    let rest = source.prepare_internal(&rest)?.run_collect_rows()?;
+    let insert = "INSERT INTO sqlite_schema(type, name, tbl_name, rootpage, sql) VALUES(?, ?, ?, ?, ?)";
+    put_rows(target, "sqlite_schema", insert, rest)
+}
+
+fn put_rows(
+    target: &Arc<Connection>,
+    table: &str,
+    insert: &str,
+    rows: Vec<Vec<Value>>,
+) -> Result<()> {
+    let mut insert = prepare_on_target(target, table, insert)?;
+    for row in rows {
+        insert.reset()?;
+        for (i, value) in row.into_iter().enumerate() {
+            let index = std::num::NonZero::new(i + 1).expect("i + 1 is always non-zero");
+            insert.bind_at(index, value)?;
+        }
+        insert.run_ignore_rows()?;
+    }
+    Ok(())
+}
+
+/// The error with the name that SQLite gives the target.
+fn of_target(error: LimboError) -> LimboError {
+    let message = error.to_string();
+    match message.split_once("no such table: ") {
+        Some((_, name)) => LimboError::ParseError(format!(
+            "no such table: vacuum_db.{}",
+            name.strip_prefix("main.").unwrap_or(name)
+        )),
+        None => error,
     }
 }
 

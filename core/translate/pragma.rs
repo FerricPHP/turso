@@ -11,7 +11,7 @@ use turso_macros::{match_ignore_ascii_case, turso_debug_assert};
 
 use super::foreign_key_check::translate_foreign_key_check;
 use super::integrity_check::{
-    translate_integrity_check, translate_quick_check, MAX_INTEGRITY_CHECK_ERRORS,
+    translate_integrity_check, IntegrityCheckOf, MAX_INTEGRITY_CHECK_ERRORS,
 };
 use crate::connection::CompiledSetting;
 use crate::function::Func;
@@ -49,10 +49,24 @@ fn list_pragmas(program: &mut ProgramBuilder) {
 /// Returns the parsed integer if value is a numeric literal, otherwise returns the default.
 fn parse_max_errors_from_value(value: &Option<Expr>) -> usize {
     match value {
-        Some(Expr::Literal(Literal::Numeric(n))) => {
-            n.parse::<usize>().unwrap_or(MAX_INTEGRITY_CHECK_ERRORS)
-        }
+        Some(Expr::Literal(Literal::Numeric(n))) => n
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .unwrap_or(MAX_INTEGRITY_CHECK_ERRORS),
         _ => MAX_INTEGRITY_CHECK_ERRORS,
+    }
+}
+
+/// The table that `PRAGMA integrity_check(table)` names.
+fn table_to_check(value: &Option<Expr>) -> Option<String> {
+    match value {
+        Some(Expr::Name(name) | Expr::Id(name)) => Some(name.as_str().to_string()),
+        Some(Expr::Literal(Literal::String(text))) => {
+            let text = crate::translate::expr::sanitize_string(text);
+            text.parse::<i64>().is_err().then_some(text)
+        }
+        _ => None,
     }
 }
 
@@ -210,28 +224,27 @@ fn emit_table_list_rows_for_schema(
         return;
     }
 
-    for table in schema.tables(namespace) {
-        let Some(bt) = table.btree() else {
-            continue;
-        };
-        emit_table_row(
-            program,
-            bt.name.as_str(),
-            "table",
-            bt.columns().len(),
-            !bt.has_rowid,
-            bt.is_strict,
-        );
-    }
-    for (_, view) in schema.views(namespace) {
-        emit_table_row(
-            program,
-            &view.name,
-            "view",
-            view.columns.len(),
-            false,
-            false,
-        );
+    for (table, view) in schema.tables_and_views_as_listed(namespace) {
+        if let Some(bt) = table.and_then(|table| table.btree()) {
+            emit_table_row(
+                program,
+                bt.name.as_str(),
+                "table",
+                bt.columns().len(),
+                !bt.has_rowid,
+                bt.is_strict,
+            );
+        }
+        if let Some(view) = view {
+            emit_table_row(
+                program,
+                &view.name,
+                "view",
+                view.columns.len(),
+                false,
+                false,
+            );
+        }
     }
 }
 
@@ -1668,26 +1681,14 @@ fn query_pragma(
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
-        PragmaName::IntegrityCheck => {
-            let max_errors = parse_max_errors_from_value(&value);
-            translate_integrity_check(
-                program,
-                resolver,
-                database_id,
-                max_errors,
-                connection.as_ref(),
-            )?;
-            Ok(TransactionMode::Read)
-        }
-        PragmaName::QuickCheck => {
-            let max_errors = parse_max_errors_from_value(&value);
-            translate_quick_check(
-                program,
-                resolver,
-                database_id,
-                max_errors,
-                connection.as_ref(),
-            )?;
+        PragmaName::IntegrityCheck | PragmaName::QuickCheck => {
+            let what = IntegrityCheckOf {
+                database: schema_was_explicit.then_some(database_id),
+                table: table_to_check(&value),
+                max_errors: parse_max_errors_from_value(&value),
+                quick: pragma == PragmaName::QuickCheck,
+            };
+            translate_integrity_check(program, resolver, &what, connection.as_ref())?;
             Ok(TransactionMode::Read)
         }
         PragmaName::CaptureDataChangesConn | PragmaName::UnstableCaptureDataChangesConn => {

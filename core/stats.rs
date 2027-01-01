@@ -4,7 +4,7 @@ use crate::types::IOResultOr;
 use rustc_hash::FxHashMap as HashMap;
 
 use crate::alloc::TursoVecExt;
-use crate::schema::ident::{Ident, IdentRules, SqliteIdentRules};
+use crate::schema::ident::{self, Ident, IdentRules, SqliteIdentRules};
 use crate::schema::Schema;
 use crate::statement::StatementOrigin;
 use crate::types::IOResult;
@@ -384,7 +384,16 @@ fn load_sqlite_stat1_row(
     }
     // Match SQLite's analysisLoader: if idx is NULL or does not name an index
     // on this table, record the first number as the table's row count.
-    let idx_name = idx_name.filter(|name| schema.get_index(namespace, table_name, name).is_some());
+    // The name of a table without rowid stands for the index of its PRIMARY KEY.
+    let is_primary_key = |name: &str| {
+        let table = schema.get_btree_table(namespace, table_name);
+        table.is_some_and(|table| {
+            !table.has_rowid && ident::same(schema.ident_rules(), name, table_name)
+        })
+    };
+    let idx_name = idx_name.filter(|name| {
+        schema.get_index(namespace, table_name, name).is_some() || is_primary_key(name)
+    });
     let Some(idx_name) = idx_name else {
         if let Some(total_rows) = numbers.first().copied() {
             stats.table_stats_mut(namespace, table_name).row_count = Some(total_rows);
@@ -464,7 +473,11 @@ impl StatAccum {
         let mut parts = vec![self.n_row.to_string()];
         for &d in &self.distinct {
             let avg = if d > 0 {
-                self.n_row.div_ceil(d)
+                match self.n_row.div_ceil(d) {
+                    // (Nearly every value is there once.)
+                    2 if self.n_row * 10 <= d * 11 => 1,
+                    avg => avg,
+                }
             } else {
                 self.n_row
             };

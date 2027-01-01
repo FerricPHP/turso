@@ -2907,6 +2907,7 @@ impl<'a> Parser<'a> {
             alias,
             lateral,
             set_operation_input: false,
+            stands_for_table: false,
         }))
     }
 
@@ -9376,6 +9377,7 @@ mod tests {
                                     alias: None,
                                     lateral: false,
                                     set_operation_input: false,
+                                    stands_for_table: false,
                                 }),
                                 joins: vec![]
                             }),
@@ -10121,6 +10123,7 @@ mod tests {
                                             alias: None,
                                             lateral: false,
                                             set_operation_input: false,
+                                            stands_for_table: false,
                                         }),
                                         constraint: None,
                                     }

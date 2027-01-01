@@ -2325,30 +2325,6 @@ impl Database {
                         ))
                         .into());
                     }
-                    if !matches!(
-                        header_mut.text_encoding,
-                        TextEncoding::Unset
-                            | TextEncoding::Utf8
-                            | TextEncoding::Utf16Le
-                            | TextEncoding::Utf16Be
-                    ) {
-                        return Err(LimboError::Corrupt(format!(
-                            "Invalid text_encoding: {}",
-                            header_mut.text_encoding
-                        ))
-                        .into());
-                    }
-                    if !matches!(
-                        header_mut.text_encoding,
-                        TextEncoding::Unset | TextEncoding::Utf8
-                    ) {
-                        return Err(LimboError::Corrupt(format!(
-                            "Only utf8 text_encoding is supported by tursodb: got={}",
-                            header_mut.text_encoding
-                        ))
-                        .into());
-                    }
-
                     // Determine if we should open in MVCC mode based on the database header version
                     // MVCC is controlled only by the database header (set via PRAGMA journal_mode)
                     let open_mv_store = matches!(read_version, Version::Mvcc);

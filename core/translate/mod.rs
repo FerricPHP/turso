@@ -477,6 +477,7 @@ fn new_resolver<'a>(
         resolver.require_usage_for(connection.current_role());
     }
     resolver.automatic_index = connection.automatic_index();
+    resolver.like_rules = connection.like_rules();
     resolver.defer_foreign_keys = connection.defer_foreign_keys();
     #[cfg(feature = "simulator")]
     resolver.set_subquery_unnesting_mode(connection.subquery_unnesting_mode());

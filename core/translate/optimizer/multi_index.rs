@@ -24,6 +24,7 @@ use crate::translate::optimizer::cost::{
 };
 use crate::translate::optimizer::cost_params::CostModelParams;
 use crate::translate::optimizer::join::JoinPlanningContext;
+use crate::translate::optimizer::sqlite_planner::{ranges_of, Access, PartOfOr};
 use crate::translate::plan::{
     BitSet, InSeekSource, JoinOrigin, JoinedTable, SetOperation, UnionBranchPrePostFilters,
     WhereTerm, WhereTermOrigin,
@@ -331,6 +332,7 @@ impl<'p> AccessMethodSearch<'_, 'p> {
     fn get_table_local_constraints_for_branch(
         &self,
         exprs: &[ast::Expr],
+        ranges: Vec<WhereTerm>,
         join_origin: Option<JoinOrigin>,
     ) -> crate::Result<(Vec<WhereTerm>, TableConstraints)> {
         let synthetic_where_terms = exprs
@@ -340,7 +342,10 @@ impl<'p> AccessMethodSearch<'_, 'p> {
                 expr,
                 origin: join_origin.map_or(WhereTermOrigin::Where, WhereTermOrigin::Join),
                 consumed: false,
+                source: Default::default(),
+                merge: 0,
             })
+            .chain(ranges)
             .collect::<Vec<_>>();
         let JoinPlanningContext {
             table_references,
@@ -388,6 +393,7 @@ impl<'p> AccessMethodSearch<'_, 'p> {
         table_constraints: &TableConstraints,
         branch_terms: &[WhereTerm],
         rhs_idx: usize,
+        part: Option<&PartOfOr>,
     ) -> Result<Option<MultiIdxBranch>> {
         let Self {
             planning_context,
@@ -401,8 +407,9 @@ impl<'p> AccessMethodSearch<'_, 'p> {
         turso_debug_assert!(branch_can_seek(table_constraints));
         let mut chosen = ChosenBtreeCandidate::table_scan(base_row_count);
         let chosen_seek = self
-            .choose_best_btree_candidate(table_constraints, rhs_idx, None, 1.0, &mut chosen)?
-            .then_some(&chosen);
+            .choose_best_btree_candidate(table_constraints, rhs_idx, None, 1.0, part, &mut chosen)?
+            .then_some(&chosen)
+            .filter(|_| part.is_none_or(|part| !part.searches_in));
 
         let mut best_branch = chosen_seek
             .filter(|chosen| !chosen.constraint_refs.is_empty())
@@ -452,13 +459,19 @@ impl<'p> AccessMethodSearch<'_, 'p> {
             .as_ref()
             .map(|branch| branch.cost)
             .unwrap_or(Cost(f64::INFINITY));
-        if let Some(chosen_in_seek) = self.choose_best_in_seek_candidate(
-            table_constraints,
-            branch_terms,
-            1.0,
-            in_seek_threshold,
-            BranchReadMode::RowIdOnly,
-        )? {
+        let has_search = part.is_some() && best_branch.is_some();
+        let in_seek = match has_search {
+            true => None,
+            false => self.choose_best_in_seek_candidate(
+                table_constraints,
+                branch_terms,
+                1.0,
+                in_seek_threshold,
+                BranchReadMode::RowIdOnly,
+                part,
+            )?,
+        };
+        if let Some(chosen_in_seek) = in_seek {
             let Some(source) = in_seek_source_from_expr(
                 &branch_terms[chosen_in_seek.constraint_idx].expr,
                 &chosen_in_seek,
@@ -530,7 +543,7 @@ impl<'p> AccessMethodSearch<'_, 'p> {
         let mut post_mask = TableMask::default();
 
         for (idx, term) in branch_terms.iter().enumerate() {
-            if consumed[idx] {
+            if consumed[idx] || term.consumed {
                 continue;
             }
             let expr = &term.expr;
@@ -584,7 +597,7 @@ impl<'p> AccessMethodSearch<'_, 'p> {
             }
             _ => {
                 let Ok((_, table_constraints)) =
-                    self.get_table_local_constraints_for_branch(&[expr.clone()], None)
+                    self.get_table_local_constraints_for_branch(&[expr.clone()], Vec::new(), None)
                 else {
                     return params.sel_other;
                 };
@@ -924,11 +937,16 @@ impl<'p> AccessMethodSearch<'_, 'p> {
             // Each disjunct is replanned with branch-local `TableConstraints`, so
             // compound conjuncts can reuse the same compound-seek analysis as
             // ordinary btree access.
+            let parts = match self.planned().map(|planned| &planned.access) {
+                Some(Access::Or(parts)) => &parts[..],
+                _ => &[],
+            };
             let branches = or_term
                 .disjuncts
                 .iter()
                 .zip(&or_term.branches)
-                .map(|(disjunct_expr, branch)| {
+                .enumerate()
+                .map(|(nth, (disjunct_expr, branch))| {
                     let branch = branch.get_or_init(|| {
                         self.union_branch_constraints(disjunct_expr, term)
                             .filter(|(_, table_constraints)| branch_can_seek(table_constraints))
@@ -936,12 +954,23 @@ impl<'p> AccessMethodSearch<'_, 'p> {
                     let Some((synthetic_where_terms, table_constraints)) = branch else {
                         return Ok(None);
                     };
-                    let Some(mut chosen) = self.choose_multi_index_branch_access(
-                        table_constraints,
-                        synthetic_where_terms,
-                        rhs_idx,
-                    )?
-                    else {
+                    let choose = |part| {
+                        self.choose_multi_index_branch_access(
+                            table_constraints,
+                            synthetic_where_terms,
+                            rhs_idx,
+                            part,
+                        )
+                    };
+                    let chosen = match parts.get(nth).and_then(Option::as_ref) {
+                        Some(part) => choose(Some(part))?,
+                        None => None,
+                    };
+                    let chosen = match chosen {
+                        Some(chosen) => Some(chosen),
+                        None => choose(None)?,
+                    };
+                    let Some(mut chosen) = chosen else {
                         return Ok(None);
                     };
                     // Partition residuals in a single pass: pre-filters reference
@@ -1038,7 +1067,20 @@ impl<'p> AccessMethodSearch<'_, 'p> {
             .into_iter()
             .cloned()
             .collect::<Vec<_>>();
-        self.get_table_local_constraints_for_branch(&conjuncts, term.origin.join_origin())
+        let mut ranges = Vec::new();
+        if self.planning_context.planned.is_some() {
+            let JoinPlanningContext {
+                table_references,
+                resolver,
+                ..
+            } = *self.planning_context;
+            for expr in &conjuncts {
+                let own = ranges_of(table_references, resolver.like_rules, expr).ok()?;
+                ranges.extend(own);
+            }
+        }
+        let origin = term.origin.join_origin();
+        self.get_table_local_constraints_for_branch(&conjuncts, ranges, origin)
             .ok()
     }
 
@@ -1264,6 +1306,7 @@ mod tests {
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
+            read_columns: None,
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             plan_estimate: None,
             row_filter: None,
@@ -1315,6 +1358,7 @@ mod tests {
                 cost_limit: None,
                 allow_automatic_index: false,
                 is_for_write: false,
+                planned: None,
                 resolver: &Resolver::empty_for_tests(),
                 schema: &empty_schema(),
                 analyze_stats: &AnalyzeStats::default(),
@@ -1377,6 +1421,7 @@ mod tests {
                     using: vec![],
                     no_reorder: false,
                     lateral: false,
+                    was_outer: false,
                 }),
                 table_id_counter.next(),
             ),
@@ -1387,6 +1432,7 @@ mod tests {
                     using: vec![],
                     no_reorder: false,
                     lateral: false,
+                    was_outer: false,
                 }),
                 table_id_counter.next(),
             ),
@@ -1498,6 +1544,8 @@ mod tests {
             ),
             origin: WhereTermOrigin::Where,
             consumed: false,
+            source: Default::default(),
+            merge: 0,
         }];
 
         let table_references = TableReferences::new(joined_tables, vec![]);
@@ -1572,6 +1620,8 @@ mod tests {
                 ),
                 origin: WhereTermOrigin::Where,
                 consumed: false,
+                source: Default::default(),
+                merge: 0,
             },
             WhereTerm {
                 expr: Expr::Binary(
@@ -1581,6 +1631,8 @@ mod tests {
                 ),
                 origin: WhereTermOrigin::Where,
                 consumed: false,
+                source: Default::default(),
+                merge: 0,
             },
         ];
 
@@ -1639,6 +1691,7 @@ mod tests {
                     using: vec![],
                     no_reorder: false,
                     lateral: false,
+                    was_outer: false,
                 }),
                 table_id_counter.next(),
             ),
@@ -1752,6 +1805,8 @@ mod tests {
             ),
             origin: WhereTermOrigin::Where,
             consumed: false,
+            source: Default::default(),
+            merge: 0,
         }];
 
         let table_references = TableReferences::new(joined_tables, vec![]);
@@ -1816,6 +1871,7 @@ mod tests {
                     using: vec![],
                     no_reorder: false,
                     lateral: false,
+                    was_outer: false,
                 }),
                 table_id_counter.next(),
             ),
@@ -1886,6 +1942,8 @@ mod tests {
                 ),
                 origin: WhereTermOrigin::Where,
                 consumed: false,
+                source: Default::default(),
+                merge: 0,
             }]
         };
 

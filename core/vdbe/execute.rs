@@ -23,6 +23,7 @@ use crate::schema::alter_table::{
     RewrittenView,
 };
 use crate::schema::ident::{Ident, IdentRules};
+use crate::schema::unsound::NO_PAGE;
 use crate::schema::{ForeignKey, Index, Schema, Table, EXPR_INDEX_SENTINEL, SCHEMA_TABLE_NAME};
 use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::state_machine::StateMachine;
@@ -30,6 +31,7 @@ use crate::storage::btree::{
     integrity_check, CursorStep, CursorTrait, IntegrityCheckError, IntegrityCheckState, KeptRead,
     PageCategory,
 };
+use crate::storage::check_tree;
 use crate::storage::database::DatabaseFile;
 use crate::storage::encryption::CipherMode;
 use crate::storage::journal_mode;
@@ -60,8 +62,8 @@ use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
 use crate::vdbe::value::ComparisonOp;
 use crate::vdbe::{
-    record_column_type, registers_to_ref_values, DeferredSeekState, DialectArrayLoop, EndStatement,
-    OpHashBuildState, OpHashProbeState, StepResult, TxnCleanup, VacuumOpState, WriteBaseline,
+    registers_to_ref_values, DeferredSeekState, DialectArrayLoop, EndStatement, OpHashBuildState,
+    OpHashProbeState, StepResult, TxnCleanup, VacuumOpState, WriteBaseline,
 };
 use crate::vector::{
     vector1bit, vector32, vector32_sparse, vector64, vector8, vector_concat, vector_distance_cos,
@@ -1514,7 +1516,7 @@ pub(super) fn op_vopen(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(VOpen { cursor_id }, insn);
+    load_insn!(VOpen { cursor_id, db }, insn);
     let (_, cursor_type) = program
         .cursor_ref
         .get(*cursor_id)
@@ -1535,8 +1537,9 @@ pub(super) fn op_vopen(
             "the slot of cursor id {cursor_id} belongs to one virtual table in a program"
         ),
         _ => {
-            let cursor =
-                virtual_table.open(connection.clone(), || state.times_of_statement(connection))?;
+            let cursor = virtual_table.open(connection.clone(), *db, || {
+                state.times_of_statement(connection)
+            })?;
             state.cursors[*cursor_id].replace(Cursor::Virtual(Box::new(cursor)));
         }
     }
@@ -2698,28 +2701,37 @@ pub(super) fn op_is_type(
             reg,
             column,
             target_pc,
-            value_type
+            types
         },
         insn
     );
     let stored = match column {
         Some((cursor_id, column)) => {
-            let cursor = must_be_btree_cursor!(*cursor_id, program.cursor_ref, state, "IsType")
-                .as_btree_mut();
-            match return_if_io!(state, cursor.record()) {
-                Some(record) => record_column_type(record.get_payload(), *column)?,
-                None => None,
-            }
+            let Some(Cursor::BTree(cursor, ..)) = state.cursors[*cursor_id].as_mut() else {
+                return Err(LimboError::InternalError(format!(
+                    "IsType: the cursor {cursor_id} of {} is not one of a b-tree",
+                    program.cursor_ref.len()
+                ))
+                .into());
+            };
+            // (Only the header is read: a value can go on in pages that are damaged.)
+            let (mut columns, _) = return_if_io!(state, cursor.record_columns());
+            columns
+                .nth(*column)
+                .transpose()?
+                .map(|(_, _, serial)| match serial {
+                    0 | 10 | 11 => ValueType::Null,
+                    1..=6 | 8 | 9 => ValueType::Integer,
+                    7 => ValueType::Float,
+                    serial if serial % 2 == 0 => ValueType::Blob,
+                    _ => ValueType::Text,
+                })
         }
         None => None,
     };
     // A short record does not store the column; `reg` holds its default.
     let actual = stored.unwrap_or_else(|| state.registers[*reg].get_value().value_type());
-    // REAL columns can store integral values using integer serial types.
-    if actual == ValueType::Null
-        || actual == *value_type
-        || (*value_type == ValueType::Float && actual == ValueType::Integer)
-    {
+    if types & actual.type_bit() != 0 {
         state.pc = target_pc.as_offset_int();
     } else {
         state.pc += 1;
@@ -15326,9 +15338,8 @@ pub(super) fn op_read_cookie(
             |header| match cookie {
                 Cookie::ApplicationId => header.application_id.get().into(),
                 Cookie::DatabaseFormat => header.schema_format.get().into(),
-                Cookie::DatabaseTextEncoding => match header.text_encoding {
-                    crate::storage::sqlite3_ondisk::TextEncoding::Unset
-                    | crate::storage::sqlite3_ondisk::TextEncoding::Utf8 => 1,
+                Cookie::DatabaseTextEncoding => match header.text_encoding.in_use() {
+                    crate::storage::sqlite3_ondisk::TextEncoding::Utf8 => 1,
                     crate::storage::sqlite3_ondisk::TextEncoding::Utf16Le => 2,
                     crate::storage::sqlite3_ondisk::TextEncoding::Utf16Be => 3,
                     _ => 0,
@@ -16211,6 +16222,39 @@ pub(super) fn op_found(
     Ok(InsnFunctionStepResult::Step)
 }
 
+pub(super) fn op_found_entry(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        FoundEntry {
+            cursor_id,
+            target_pc,
+            record_reg,
+            num_regs,
+        },
+        insn
+    );
+    let registers = &state.registers[*record_reg..*record_reg + *num_regs];
+    let cursor = state.cursors[*cursor_id]
+        .as_mut()
+        .expect("the cursor of an index that is checked is open")
+        .as_btree_mut();
+    let found = match cursor.find_entry(registers)? {
+        IOResult::Done(found) => matches!(found, SeekResult::Found),
+        IOResult::IO(io) => return Ok(state.suspend_on_io(io)),
+    };
+    if found {
+        state.pc = target_pc.as_offset_int();
+    } else {
+        state.pc += 1;
+    }
+    Ok(InsnFunctionStepResult::Step)
+}
+
 pub(super) fn op_affinity(
     _program: &Program,
     state: &mut ProgramState,
@@ -16322,7 +16366,7 @@ pub fn op_integrity_check(
     load_insn!(IntegrityCk { data }, insn);
     let IntegrityCkData {
         db,
-        max_errors,
+        remaining_errors_register,
         roots,
         dropped_roots,
         message_register,
@@ -16335,6 +16379,29 @@ pub fn op_integrity_check(
     } else {
         connection.get_pager_from_database_index(db)?
     };
+    let left = state.registers[*remaining_errors_register]
+        .get_value()
+        .as_int();
+    let max_errors = left.unwrap_or(0).max(0) as usize + 1;
+    if mv_store.is_none() {
+        let number = |root: &i64| match *root {
+            NO_PAGE => 0,
+            root => root as u32,
+        };
+        let roots: Vec<u32> = roots.iter().chain(dropped_roots).map(number).collect();
+        let (found, text) = check_tree::check(&target_pager, &roots, max_errors)?;
+        if found == 0 {
+            state.registers.set_null(*message_register);
+        } else {
+            let left = max_errors as i64 - found as i64;
+            state.registers.set_int(*remaining_errors_register, left);
+            state
+                .registers
+                .set_text(*message_register, Text::new(text))?;
+        }
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
     // Passive MVCC: read page-1 freelist fields from the pager; the MVCC header can lag.
     let physical_header_store = mv_store
         .as_ref()
@@ -16401,8 +16468,8 @@ pub fn op_integrity_check(
                 )
             );
 
-            if errors.len() >= *max_errors {
-                errors.truncate(*max_errors);
+            if errors.len() >= max_errors {
+                errors.truncate(max_errors);
                 match format_integrity_check_result(errors)? {
                     Some(msg) => state
                         .registers
@@ -16481,13 +16548,13 @@ pub fn op_integrity_check(
                         )?;
                     }
 
-                    if errors.len() >= *max_errors {
+                    if errors.len() >= max_errors {
                         break;
                     }
                 }
             }
 
-            errors.truncate(*max_errors);
+            errors.truncate(max_errors);
             match format_integrity_check_result(errors)? {
                 Some(msg) => state
                     .registers

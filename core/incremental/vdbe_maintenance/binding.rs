@@ -38,6 +38,7 @@ pub(super) fn make_joined_table(
         col_used_mask: ColumnUsedMask::default(),
         column_use_counts: Vec::new(),
         expression_index_usages: Vec::new(),
+        read_columns: None,
         namespace: NamespaceRef::root_of(crate::MAIN_DB_ID),
         indexed: None,
         plan_estimate: None,

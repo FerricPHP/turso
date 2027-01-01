@@ -12,6 +12,7 @@
 //! for the database, also either local or remote.
 pub(crate) mod btree;
 pub(crate) mod copy_tree;
+pub(crate) mod check_tree;
 #[cfg(feature = "test_helper")]
 pub use btree::CursorTrait;
 #[cfg(injected_yields)]

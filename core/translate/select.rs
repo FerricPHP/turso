@@ -754,7 +754,10 @@ fn bind_expanded_select(
         window: None,
         non_from_clause_subqueries: vec![],
         input_cardinality_hint: None,
+        has_pushed_terms: false,
+        has_reduced_joins: false,
         estimated_output_rows: None,
+        sqlite_estimate: None,
         estimated_cost: None,
         simple_aggregate: None,
         codegen_error: None,
@@ -1269,9 +1272,10 @@ pub(super) fn plan_bound_select(
         check_order_by_of_distinct_is_in_select_list(&key, plan, resolver)?;
     }
     // Remove duplicate ORDER BY expressions, keeping the first occurrence.
-    // Duplicates are semantically redundant.
+    // Duplicates are semantically redundant. SQLite keeps them, and then sorts
+    // also where an index has the order.
     let mut i = 0;
-    while i < key.len() {
+    while resolver.typing.has_typer() && i < key.len() {
         if key[..i]
             .iter()
             .any(|(prev, _, _)| exprs_are_equivalent(prev, &key[i].0))
@@ -1645,6 +1649,14 @@ fn bind_result_columns(
                         (alias, None, written_name)
                     }
                 };
+                // The row id of a view is NULL, and has the name of one.
+                let is_row_id_of_view = written_name.is_some()
+                    && matches!(&*expr, ast::Expr::Literal(ast::Literal::Null));
+                let implicit_column_name = if is_row_id_of_view {
+                    Some(CompactString::const_new("rowid"))
+                } else {
+                    implicit_column_name
+                };
                 let column = ResultSetColumn {
                     alias,
                     implicit_column_name,
@@ -1970,7 +1982,10 @@ fn bind_values(
         window: None,
         non_from_clause_subqueries,
         input_cardinality_hint: None,
+        has_pushed_terms: false,
+        has_reduced_joins: false,
         estimated_output_rows: None,
+        sqlite_estimate: None,
         estimated_cost: None,
         simple_aggregate: None,
         codegen_error: None,
@@ -3131,7 +3146,7 @@ fn is_literal_false(expr: &ast::Expr) -> bool {
 /// it is replaced by NULL. Like SQLite's sqlite3ExprIsConstantOrGroupBy(), a GROUP BY
 /// term is only replaced when it groups with BINARY collation, because rows that
 /// another collation puts in one group can differ under BINARY.
-fn is_constant_or_group_by(
+pub(super) fn is_constant_or_group_by(
     term: &ast::Expr,
     group_by_exprs: &[ast::Expr],
     aggregates: &[super::plan::Aggregate],

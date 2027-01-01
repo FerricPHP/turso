@@ -347,6 +347,7 @@ pub(super) fn bind_update(
         col_used_mask: ColumnUsedMask::default(),
         column_use_counts: Vec::new(),
         expression_index_usages: Vec::new(),
+        read_columns: None,
         namespace,
         indexed,
         plan_estimate: None,
@@ -972,6 +973,7 @@ fn build_update_from_select(
         using: vec![],
         no_reorder: false,
         lateral: false,
+        was_outer: false,
     });
     let target = target_table.internal_id;
     table_references.add_joined_table(target_table);

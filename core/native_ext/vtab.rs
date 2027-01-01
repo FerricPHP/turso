@@ -25,6 +25,12 @@ pub trait VirtualTable: Debug + Send + Sync {
     type Cursor: VirtualTableCursor + 'static;
 
     fn open(&self, connection: Arc<Connection>) -> Result<Self::Cursor>;
+    /// Opens a cursor for the table of the database `database_id` of `connection`.
+    /// A table that reads other tables of its own database needs this number.
+    fn open_in(&self, connection: Arc<Connection>, database_id: usize) -> Result<Self::Cursor> {
+        let _ = database_id;
+        self.open(connection)
+    }
     fn best_index(
         &self,
         constraints: &[ConstraintInfo],
@@ -105,9 +111,14 @@ impl NativeTable {
         self.0.read().best_index(constraints, order_by)
     }
 
-    pub(crate) fn open(&self, connection: Arc<Connection>, vtab_id: u64) -> Result<NativeCursor> {
+    pub(crate) fn open(
+        &self,
+        connection: Arc<Connection>,
+        database_id: usize,
+        vtab_id: u64,
+    ) -> Result<NativeCursor> {
         Ok(NativeCursor {
-            cursor: self.0.read().open(connection)?,
+            cursor: self.0.read().open(connection, database_id)?,
             vtab_id,
         })
     }
@@ -156,7 +167,11 @@ impl NativeTable {
 }
 
 trait TableInstance: Debug + Send + Sync {
-    fn open(&self, connection: Arc<Connection>) -> Result<Box<dyn VirtualTableCursor>>;
+    fn open(
+        &self,
+        connection: Arc<Connection>,
+        database_id: usize,
+    ) -> Result<Box<dyn VirtualTableCursor>>;
     fn best_index(
         &self,
         constraints: &[ConstraintInfo],
@@ -172,8 +187,12 @@ trait TableInstance: Debug + Send + Sync {
 }
 
 impl<T: VirtualTable> TableInstance for T {
-    fn open(&self, connection: Arc<Connection>) -> Result<Box<dyn VirtualTableCursor>> {
-        Ok(Box::new(VirtualTable::open(self, connection)?))
+    fn open(
+        &self,
+        connection: Arc<Connection>,
+        database_id: usize,
+    ) -> Result<Box<dyn VirtualTableCursor>> {
+        Ok(Box::new(self.open_in(connection, database_id)?))
     }
 
     fn best_index(

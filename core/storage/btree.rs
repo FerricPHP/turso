@@ -758,6 +758,24 @@ enum CurrentTableLeafSeek {
     NotFoundAtEnd,
 }
 
+/// The steps of [BTreeCursor::move_to_entry], which can have to wait for a page in each.
+#[derive(Debug, Clone, Copy)]
+enum EntrySearch {
+    Start,
+    /// Compares the last entry of the index, on which the cursor is.
+    Last(usize),
+    /// Compares the first entry of the page that the cursor is on.
+    First,
+    Root,
+    Page,
+    /// Compares the entries of a page that are left.
+    Cells {
+        min: isize,
+        max: isize,
+    },
+    Child(usize),
+}
+
 #[derive(Debug)]
 /// State used for seeking
 ///
@@ -921,6 +939,11 @@ pub trait CursorTrait: Any + Send + Sync {
     /// Seek using registers directly without serializing them into an ImmutableRecord first.
     /// This avoids heap allocation and serialization overhead in hot paths like index lookups.
     fn seek_unpacked(&mut self, registers: &[Register], op: SeekOp) -> IOResultOr<SeekResult>;
+    /// Finds the entry of an index that is equal to `registers`, for a check of the index. In an
+    /// index whose entries are not in order it finds those that SQLite finds.
+    fn find_entry(&mut self, registers: &[Register]) -> IOResultOr<SeekResult> {
+        self.seek_unpacked(registers, SeekOp::GE { eq_only: true })
+    }
     /// Insert a record in the position the cursor is at.
     fn insert(&mut self, key: &BTreeKey) -> IOResultOr<()>;
     /// Delete a record in the position the cursor is at.
@@ -1059,6 +1082,8 @@ pub struct BTreeCursor {
     count_state: CountState,
     /// State machine for [BTreeCursor::move_to]
     move_to_state: MoveToState,
+    /// How far [Self::move_to_entry] is.
+    entry_search: EntrySearch,
     /// Whether the next call to [BTreeCursor::next()] should be a no-op.
     /// This is currently only used after a delete operation causes a rebalancing.
     /// Advancing is only skipped if the cursor is currently pointing to a valid record
@@ -1459,6 +1484,7 @@ impl BTreeCursor {
             advance_state: AdvanceState::Start,
             count_state: CountState::Start,
             move_to_state: MoveToState::Start,
+            entry_search: EntrySearch::Start,
             skip_advance: false,
             reusable_cell_payload: crate::alloc::vec![],
             blob_cache: None,
@@ -2822,6 +2848,140 @@ impl BTreeCursor {
             max_cell_idx,
             eq_seen,
         }))
+    }
+
+    /// Goes to the entry that is equal to the key, or to one beside its place
+    /// (sqlite3BtreeIndexMoveto()).
+    fn move_to_entry(&mut self, key_values: &[ValueRef<'_>]) -> IOResultOr<bool> {
+        loop {
+            match self.entry_search {
+                EntrySearch::Start => {
+                    let can_stay = self.valid_state == CursorValidState::Valid
+                        && self.has_record
+                        && self.stack.current_page >= 0
+                        && self.stack.top_ref().get_contents().is_leaf()
+                        && !self.ancestor_pages_have_more_children();
+                    if !can_stay {
+                        self.entry_search = EntrySearch::Root;
+                        continue;
+                    }
+                    let here = self.stack.current_cell_index();
+                    let count = self.stack.top_ref().get_contents().cell_count();
+                    self.entry_search = if here >= 0 && here as usize + 1 == count {
+                        EntrySearch::Last(here as usize)
+                    } else {
+                        EntrySearch::First
+                    };
+                }
+                EntrySearch::Last(here) => {
+                    let order = return_if_io!(self.compare_entry(here, key_values));
+                    if order.is_le() {
+                        return Ok(IOResult::Done(order.is_eq()));
+                    }
+                    self.entry_search = EntrySearch::First;
+                }
+                EntrySearch::First => {
+                    let stays = self.stack.has_parent()
+                        && return_if_io!(self.compare_entry(0, key_values)).is_le();
+                    self.entry_search = if stays {
+                        EntrySearch::Page
+                    } else {
+                        EntrySearch::Root
+                    };
+                }
+                EntrySearch::Root => {
+                    let completion = return_if_io!(self.move_to_root_nonblock());
+                    self.entry_search = EntrySearch::Page;
+                    if let Some(c) = completion {
+                        return Ok(IOResult::IO(IOCompletions(c)));
+                    }
+                }
+                EntrySearch::Page => {
+                    self.check_searched_page(false)?;
+                    let contents = self.stack.top_ref().get_contents();
+                    // (A page of another kind is damaged.)
+                    contents.index_cells(&self.payload_limits)?;
+                    let count = contents.cell_count() as isize;
+                    if count == 0 {
+                        self.has_record = false;
+                        return Ok(IOResult::Done(false));
+                    }
+                    self.entry_search = EntrySearch::Cells {
+                        min: 0,
+                        max: count - 1,
+                    };
+                }
+                EntrySearch::Cells { min, max } => {
+                    let at = (min + max) >> 1;
+                    let order = return_if_io!(self.compare_entry(at as usize, key_values));
+                    let (min, max) = match order {
+                        std::cmp::Ordering::Equal => {
+                            self.stack.set_cell_index(at as i32);
+                            self.has_record = true;
+                            return Ok(IOResult::Done(true));
+                        }
+                        std::cmp::Ordering::Less => (at + 1, max),
+                        std::cmp::Ordering::Greater => (min, at - 1),
+                    };
+                    if min <= max {
+                        self.entry_search = EntrySearch::Cells { min, max };
+                        continue;
+                    }
+                    if self.stack.top_ref().get_contents().is_leaf() {
+                        self.stack.set_cell_index(at as i32);
+                        self.has_record = true;
+                        return Ok(IOResult::Done(false));
+                    }
+                    self.entry_search = EntrySearch::Child(min as usize);
+                }
+                EntrySearch::Child(at) => {
+                    // (If this waits before it goes to the child, this page is searched again.)
+                    self.entry_search = EntrySearch::Page;
+                    return_if_io!(self.push_child_page(at, false));
+                }
+            }
+        }
+    }
+
+    /// How an entry of the page at the top of the stack compares to the key. SQLite doesn't see
+    /// that an entry goes over the end of its page: what is there counts as zeros here.
+    fn compare_entry(
+        &mut self,
+        cell_idx: usize,
+        key_values: &[ValueRef<'_>],
+    ) -> IOResultOr<std::cmp::Ordering> {
+        let page_level = self.stack.current();
+        let contents = self.stack.top_ref().get_contents();
+        let cells = contents.index_cells(&self.payload_limits)?;
+        let mut own;
+        let payload = match cells.payload_without_overflow(cell_idx) {
+            Some(payload) => payload,
+            None => match cells.payload_over_the_end(cell_idx) {
+                Some(payload) => {
+                    own = payload;
+                    &own[..]
+                }
+                None => match return_if_io!(self.read_index_cell_payload(page_level, cell_idx)) {
+                    Some(payload) => payload,
+                    None => {
+                        own = self
+                            .get_immutable_record()
+                            .expect("the overflow read filled the reusable record")
+                            .get_payload()
+                            .to_vec();
+                        &own[..]
+                    }
+                },
+            },
+        };
+        let index_info = self
+            .index_info
+            .as_ref()
+            .expect("compare_entry: index_info required");
+        let comparer = find_compare(key_values.iter().peekable(), index_info);
+        let order =
+            comparer.compare_payload(payload, key_values, index_info, std::cmp::Ordering::Equal)?;
+        Ok(IOResult::Done(order))
     }
 
     /// Continues `search` on the index page at the top of the stack until it is complete.
@@ -7193,6 +7353,31 @@ impl CursorTrait for BTreeCursor {
         self.valid_state = CursorValidState::Valid;
         self.read_overflow_state = None;
         Ok(IOResult::Done(seek_result))
+    }
+
+    fn find_entry(&mut self, registers: &[Register]) -> IOResultOr<SeekResult> {
+        self.skip_advance = false;
+        self.set_null_flag(false);
+        let mut key_values = SmallVec::<[ValueRef<'_>; STACK_ALLOC_KEY_VALS_MAX]>::new();
+        for register in registers {
+            key_values.push(register.get_value().as_value_ref());
+        }
+        let found = match self.move_to_entry(&key_values) {
+            Ok(IOResult::Done(found)) => Ok(found),
+            Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
+            Err(error) => Err(error),
+        };
+        self.entry_search = EntrySearch::Start;
+        let found = found?;
+        self.invalidate_record();
+        self.seek_state = CursorSeekState::Start;
+        self.valid_state = CursorValidState::Valid;
+        self.read_overflow_state = None;
+        Ok(IOResult::Done(if found {
+            SeekResult::Found
+        } else {
+            SeekResult::NotFound
+        }))
     }
 
     fn record(&mut self) -> IOResultOr<Option<&ImmutableRecord>> {

@@ -1435,6 +1435,9 @@ pub enum SelectTable {
         /// The subquery is an input of a set operation, written as a subquery because it has
         /// its own ORDER BY, LIMIT, OFFSET or WITH. The SQLite parser writes false.
         set_operation_input: bool,
+        /// Whether an embedder wrote it in place of a virtual table. SQLite sees one table then,
+        /// so the planner doesn't look into it where that table would be joined with others.
+        stands_for_table: bool,
     },
     /// subquery
     Sub(FromClause, Option<As>),

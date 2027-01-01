@@ -48,13 +48,13 @@ use super::{
         estimate_index_cost, estimate_rows_per_seek, estimate_scan_cost, estimate_seek_cost,
         estimate_sort_cpu_cost, AnalyzeCtx, Cost, IndexInfo, TableRows,
     },
-    distinct_scan,
     join::JoinPlanningContext,
     multi_index::{MultiIndexBranchParams, MultiIndexTableWork},
     order::{
         btree_access_order_consumed, subquery_intrinsic_order_consumed, ColumnTarget,
         EliminatesSortBy, OrderTarget, OrderTargetPurpose,
     },
+    sqlite_planner::{Access, PartOfOr, Planned},
 };
 use crate::translate::planner::TableMask;
 
@@ -154,6 +154,25 @@ pub(crate) enum AccessMethodParams {
         affinity: Affinity,
         where_term_idx: usize,
     },
+}
+
+impl AccessMethodParams {
+    /// What the order of the rows depends on. None if that isn't simple.
+    pub(super) fn order_of_rows(&self) -> Option<(Option<*const Index>, bool, IterationDirection)> {
+        match self {
+            Self::BTreeTable {
+                iter_dir,
+                index,
+                build_index,
+                ..
+            } => Some((index.as_ref().map(Arc::as_ptr), *build_index, *iter_dir)),
+            Self::MaterializedSubquery {
+                iter_dir, index, ..
+            } => Some((Some(Arc::as_ptr(index)), true, *iter_dir)),
+            Self::Subquery { iter_dir } => Some((None, false, *iter_dir)),
+            _ => None,
+        }
+    }
 }
 
 /// How the planner reads a virtual table: what its `best_index` method chose.
@@ -267,7 +286,23 @@ pub(super) struct AccessMethodSearch<'a, 'p> {
     pub(super) multi_index_work: Option<&'a MultiIndexTableWork<'p>>,
 }
 
+/// Whether both are the table itself, or the same index.
+fn is_same_index(a: Option<&Arc<Index>>, b: Option<&Arc<Index>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 impl AccessMethodSearch<'_, '_> {
+    /// How SQLite reads the table.
+    pub(super) fn planned(&self) -> Option<&Planned> {
+        let table = self.join_order.last()?.original_idx;
+        let mut all = self.planning_context.planned?.iter();
+        all.find(|planned| planned.table == table)
+    }
+
     /// Choose the best ordinary btree lookup candidate for one table under the
     /// current join-order prefix.
     ///
@@ -286,6 +321,7 @@ impl AccessMethodSearch<'_, '_> {
         rhs_table_idx: usize,
         maybe_order_target: Option<&OrderTarget>,
         input_cardinality: f64,
+        part: Option<&PartOfOr>,
         best_choice: &mut ChosenBtreeCandidate,
     ) -> Result<bool> {
         let Self {
@@ -321,7 +357,10 @@ impl AccessMethodSearch<'_, '_> {
         // all the WHERE terms that it leaves as filters, the IN terms too.
         // Most tables have no IN term, and then no candidate has a filter cost.
         let has_in_terms = has_in_seek_constraint(rhs_constraints);
-        let (scan_cost, mut best_cost) = if has_rowid_candidate {
+        // Where SQLite searches for each part of an OR, any search is better than none.
+        let is_part_of_or = !std::ptr::eq(rhs_constraints, self.rhs_constraints)
+            && matches!(self.planned(), Some(planned) if matches!(planned.access, Access::Or(_)));
+        let (scan_cost, mut best_cost) = if has_rowid_candidate && !is_part_of_or {
             let scan_cost = estimate_cost_for_scan_or_seek(
                 None,
                 &[],
@@ -381,54 +420,29 @@ impl AccessMethodSearch<'_, '_> {
             [None, Some(0)].map(move |cut| (candidate, cut))
         });
         let mut full_key_is_ordered = false;
-        // What SQLite reads for a DISTINCT, MIN() or MAX() on one table.
-        let choice = match (maybe_order_target, &rhs_table.table) {
-            (Some(target), Table::BTree(table))
-                if table_references.joined_tables().len() == 1 && has_rowid_candidate =>
-            {
-                let stats =
-                    analyze_stats.table_stats(rhs_table.namespace.id, rhs_table.table.name());
-                let of_all = |stats: &TableStat| {
-                    let mut indexes = stats.index_stats.values();
-                    stats
-                        .row_count
-                        .or_else(|| indexes.find_map(|stat| stat.total_rows))
-                };
-                let counts = distinct_scan::Counts {
-                    table: stats.and_then(of_all),
-                    of_index: &|index, columns| {
-                        let stat = stats?.index_stat(&index.name)?;
-                        match columns {
-                            0 => stat.total_rows,
-                            n => stat.avg_rows_per_distinct_prefix.get(n - 1).copied(),
-                        }
-                    },
-                };
-                distinct_scan::choice(
-                    table,
-                    &counts,
-                    rhs_constraints,
-                    where_clause,
-                    target,
-                    |index| rhs_table.index_is_covering(index),
-                    |at| {
-                        let mut keys = SmallVec::new();
-                        fill_usable_constraints_for_lhs_mask(
-                            &rhs_constraints.constraints,
-                            &rhs_constraints.candidates[at].refs,
-                            lhs_mask,
-                            rhs_table_idx,
-                            &mut keys,
-                        );
-                        keys.to_vec()
-                    },
-                )
-            }
+        // What SQLite reads.
+        let planned = self.planned().map(|planned| &planned.access);
+        let searches_in = match planned {
+            Some(Access::Index { searches_in, .. }) => Some(*searches_in),
             _ => None,
         };
-        let choice = choice.map(|at| &rhs_constraints.candidates[at]);
+        let of_part = part.and_then(|part| {
+            let mut all = rhs_constraints.candidates.iter();
+            all.find(|candidate| is_same_index(part.index.as_ref(), candidate.index.as_ref()))
+        });
+        let choice = planned.filter(|_| !is_part_of_or).and_then(|planned| {
+            let index = match planned {
+                Access::Index { index, .. } => index.as_ref(),
+                Access::Automatic(_) | Access::Or(_) | Access::Other => None,
+            };
+            let mut all = rhs_constraints.candidates.iter();
+            all.find(|candidate| is_same_index(index, candidate.index.as_ref()))
+        });
+        let choice = choice.or(of_part);
         for (candidate, cut) in candidates {
-            if cut.is_some() && !has_in_terms {
+            let is_useless_cut =
+                choice.is_some() && (maybe_order_target.is_none() || full_key_is_ordered);
+            if cut.is_some() && (!has_in_terms || (is_useless_cut && searches_in != Some(false))) {
                 continue;
             }
             if choice.is_some_and(|choice| !std::ptr::eq(choice, candidate)) {
@@ -456,7 +470,7 @@ impl AccessMethodSearch<'_, '_> {
                         .is_some()
                 });
                 let for_order = maybe_order_target.is_some() && !full_key_is_ordered;
-                if !has_stats && !for_order {
+                if !has_stats && !for_order && searches_in != Some(false) {
                     continue;
                 }
                 let Some(cut_pos) = usable_constraint_refs
@@ -469,6 +483,13 @@ impl AccessMethodSearch<'_, '_> {
                     continue;
                 };
                 usable_constraint_refs.truncate(cut_pos);
+            } else if searches_in == Some(false)
+                && usable_constraint_refs.iter().any(|cref| cref.is_in_key())
+            {
+                continue;
+            }
+            if is_part_of_or && usable_constraint_refs.is_empty() {
+                continue;
             }
             // The unmatched-row pass reads expressions from the table cursor after
             // a full index scan ends. An expression-index cursor cannot supply
@@ -562,6 +583,14 @@ impl AccessMethodSearch<'_, '_> {
                     (IterationDirection::Forwards, false, Cost(0.0))
                 };
 
+            let is_extremum = maybe_order_target
+                .is_some_and(|target| matches!(target.purpose, OrderTargetPurpose::Extremum));
+            let iter_dir = match planned {
+                Some(Access::Index { goes_back, .. }) if !(is_extremum && is_index_ordered) => {
+                    direction(*goes_back)
+                }
+                _ => iter_dir,
+            };
             if cut.is_none() {
                 full_key_is_ordered = is_index_ordered;
             }
@@ -779,6 +808,7 @@ impl AccessMethodSearch<'_, '_> {
         input_cardinality: f64,
         best_cost: Cost,
         read_mode: BranchReadMode,
+        part: Option<&PartOfOr>,
     ) -> Result<Option<ChosenInSeekCandidate>> {
         let Self {
             planning_context,
@@ -807,7 +837,16 @@ impl AccessMethodSearch<'_, '_> {
         let mut best_in_seek_cost = best_cost;
         let may_null_extend = table_references.outer_join_may_null_extend(rhs_table.internal_id);
 
+        let planned = self.planned().map(|planned| &planned.access);
         for candidate in rhs_constraints.candidates.iter() {
+            let wanted = match planned {
+                Some(Access::Index { index, .. }) => Some(index),
+                _ => part.map(|part| &part.index),
+            };
+            if wanted.is_some_and(|index| !is_same_index(index.as_ref(), candidate.index.as_ref()))
+            {
+                continue;
+            }
             let first_col_pos = candidate
                 .index
                 .as_ref()
@@ -865,10 +904,12 @@ impl AccessMethodSearch<'_, '_> {
                     continue;
                 }
 
+                // (SQLite can read a covering index that has the rowid as its key.)
+                let is_planned = matches!(planned, Some(Access::Index { .. }));
                 let matches = if candidate.index.is_none() {
                     constraint.is_rowid
                 } else {
-                    !constraint.is_rowid
+                    (!constraint.is_rowid || is_planned)
                         && constraint.table_col_pos.is_some()
                         && constraint.table_col_pos == first_col_pos
                 };
@@ -937,6 +978,7 @@ impl AccessMethodSearch<'_, '_> {
             self.input_cardinality,
             best_cost,
             BranchReadMode::FullRow,
+            None,
         )?
         .map(|chosen| -> Result<AccessMethod> {
             // The IN values can come in either order.
@@ -960,11 +1002,11 @@ impl AccessMethodSearch<'_, '_> {
                     !gives_order(target, IterationDirection::Forwards)
                         && gives_order(target, IterationDirection::Backwards)
                 });
-            let iter_dir = if goes_backwards {
-                IterationDirection::Backwards
-            } else {
-                IterationDirection::Forwards
+            let goes_backwards = match self.planned().map(|planned| &planned.access) {
+                Some(Access::Index { goes_back, .. }) => *goes_back,
+                _ => goes_backwards,
             };
+            let iter_dir = direction(goes_backwards);
             Ok(AccessMethod {
                 cost: chosen.cost,
                 estimated_rows_per_outer_row: chosen.estimated_rows_per_outer_row,
@@ -1084,6 +1126,7 @@ impl AccessMethodSearch<'_, '_> {
             rhs_table_idx,
             maybe_order_target,
             input_cardinality,
+            None,
             &mut best,
         )? {
             return Ok(None);
@@ -1177,12 +1220,12 @@ impl AccessMethodSearch<'_, '_> {
         );
         // SQLite does not build this temporary index for the right table of a RIGHT or FULL JOIN.
         // The unmatched-row pass must scan the preserved source after the main loop.
-        if rhs_table.indexed.is_none()
-            && scans_all_rows
-            && !lhs_mask.is_empty()
-            && !keeps_right_rows
-            && allow_automatic_index
-        {
+        let planned = self.planned().map(|planned| &planned.access);
+        let may_build = match planned {
+            Some(access) => matches!(access, Access::Automatic(_)),
+            None => scans_all_rows && !lhs_mask.is_empty(),
+        };
+        if rhs_table.indexed.is_none() && may_build && !keeps_right_rows && allow_automatic_index {
             let constraint_refs = usable_constraints_for_lhs_mask(
                 &rhs_constraints.constraints,
                 &rhs_constraints.temporary_index_terms,
@@ -1243,6 +1286,9 @@ impl AccessMethodSearch<'_, '_> {
                         constraint_refs: Vec::new(),
                     },
                 };
+                if planned.is_some() {
+                    return Ok(Some(temporary_index));
+                }
                 replace_if_cheaper(
                     &mut best_access_method,
                     &mut best_cost_with_filters,
@@ -1256,10 +1302,27 @@ impl AccessMethodSearch<'_, '_> {
 
         // Skip alternative access methods (in-seek, multi-index) when INDEXED BY or NOT INDEXED
         // is specified — the user explicitly requested a specific index or no index.
-        if rhs_table.indexed.is_none() && rhs_table.btree().is_some() {
-            if let Some(in_seek_method) =
-                self.consider_in_seek_access_method(best_cost_with_filters)?
-            {
+        if (rhs_table.indexed.is_none() || planned.is_some()) && rhs_table.btree().is_some() {
+            // (A search with more than the IN is better.)
+            let is_scan = matches!(
+                &best_access_method.params,
+                AccessMethodParams::BTreeTable { constraint_refs, .. } if constraint_refs.is_empty()
+            );
+            let has_in_key = matches!(
+                &best_access_method.params,
+                AccessMethodParams::BTreeTable { constraint_refs, .. }
+                    if constraint_refs.iter().any(|cref| cref.is_in_key())
+            );
+            let in_seek = match planned {
+                None => self.consider_in_seek_access_method(best_cost_with_filters)?,
+                Some(Access::Index { searches_in, .. })
+                    if is_scan || (*searches_in && !has_in_key) =>
+                {
+                    self.consider_in_seek_access_method(Cost(f64::MAX))?
+                }
+                Some(_) => None,
+            };
+            if let Some(in_seek_method) = in_seek {
                 let mut in_seek_method = in_seek_method;
                 if let AccessMethodParams::InSeek { index, .. } = &in_seek_method.params {
                     if let Some(index) = partial_index(index.as_ref()) {
@@ -1270,6 +1333,9 @@ impl AccessMethodSearch<'_, '_> {
                             where_clause,
                         )?;
                     }
+                }
+                if planned.is_some() {
+                    return Ok(Some(in_seek_method));
                 }
                 replace_if_cheaper(
                     &mut best_access_method,
@@ -1284,12 +1350,22 @@ impl AccessMethodSearch<'_, '_> {
             // Multi-index scans do not record matched rowids for a RIGHT or FULL JOIN,
             // so the unmatched-row pass would emit matched right rows again.
             // They also check each branch's conditions on rows before the loop
-            // checks their row-level security filter. They collect rowids, which
-            // a WITHOUT ROWID table does not have.
+            // checks their row-level security filter. An intersection collects
+            // rowids, which a WITHOUT ROWID table does not have.
+            let has_rowid = rhs_table.btree().is_none_or(|btree| btree.has_rowid);
             if keeps_right_rows
                 || rhs_table.row_filter.is_some()
-                || rhs_table.btree().is_some_and(|btree| !btree.has_rowid)
+                || (!has_rowid && !matches!(planned, Some(Access::Or(_))))
             {
+                return Ok(Some(best_access_method));
+            }
+
+            if let Some(access) = planned {
+                if matches!(access, Access::Or(_)) {
+                    if let Some(found) = self.consider_multi_index_union(Cost(f64::MAX))? {
+                        return Ok(Some(found));
+                    }
+                }
                 return Ok(Some(best_access_method));
             }
 
@@ -2341,7 +2417,18 @@ impl AccessMethodSearch<'_, '_> {
         // key columns to fit the chosen seek shape: equality columns first, then
         // range-only columns, then the remaining payload columns.
         let mut usable: Vec<(usize, &Constraint)> = Vec::new();
+        // SQLite's plan names the keys of the index, or has none.
+        let planned = self.planned().map(|planned| match &planned.access {
+            Access::Automatic(keys) => &keys[..],
+            _ => &[],
+        });
+        for at in planned.unwrap_or_default() {
+            usable.push((*at, &rhs_constraints.constraints[*at]));
+        }
         for (i, c) in rhs_constraints.constraints.iter().enumerate() {
+            if planned.is_some() {
+                break;
+            }
             if matches!(
                 c.operator.as_ast_operator(),
                 Some(
@@ -2363,7 +2450,8 @@ impl AccessMethodSearch<'_, '_> {
         // order as a plain scan when every usable constraint is on the extremum
         // column itself. Once other key columns participate, the direct table
         // scan no longer has a simple "walk from one end" shape.
-        let extremum_constraints_compatible = maybe_order_target.is_some_and(|ot| ot.is_extremum())
+        let is_extremum = maybe_order_target.is_some_and(|target| target.is_extremum());
+        let extremum_constraints_compatible = is_extremum
             && match maybe_order_target
                 .and_then(|ot| ot.columns.first())
                 .map(|c| &c.target)
@@ -2386,7 +2474,11 @@ impl AccessMethodSearch<'_, '_> {
                 maybe_order_target,
                 table_materialization_required,
                 planning_context.resolver,
-            )? {
+            )?
+            .filter(|direction| {
+                // (SQLite sorts then, which leaves equal rows in their order.)
+                planned.is_none() || *direction == IterationDirection::Forwards || is_extremum
+            }) {
                 return Ok(Some(AccessMethod {
                     cost: scan_cost,
                     estimated_rows_per_outer_row: *base_row_count,
@@ -2408,7 +2500,12 @@ impl AccessMethodSearch<'_, '_> {
         }
 
         let usable_constraints: Vec<&Constraint> = usable.iter().map(|(_, c)| *c).collect();
-        let key_col_positions = ordered_ephemeral_key_columns(&usable_constraints);
+        let key_col_positions = if planned.is_some() {
+            let columns = usable_constraints.iter();
+            columns.filter_map(|key| key.table_col_pos).collect()
+        } else {
+            ordered_ephemeral_key_columns(&usable_constraints)
+        };
         if key_col_positions.is_empty() {
             return Ok(Some(AccessMethod {
                 cost: scan_cost,
@@ -2473,9 +2570,10 @@ impl AccessMethodSearch<'_, '_> {
             rhs_table,
             subquery,
             &key_col_positions,
+            planned.is_some().then_some(&usable_constraints),
             planning_context.resolver.catalog.typer_if_any(),
         )?;
-        let (iter_dir, _is_index_ordered, order_satisfiability_bonus) =
+        let (mut iter_dir, _is_index_ordered, order_satisfiability_bonus) =
             materialized_subquery_order_properties(
                 rhs_table,
                 &ephemeral_index,
@@ -2485,6 +2583,10 @@ impl AccessMethodSearch<'_, '_> {
                 base_row_count,
                 params,
             );
+
+        if planned.is_some() && !is_extremum {
+            iter_dir = IterationDirection::Forwards;
+        }
 
         let estimated_rows_per_outer_row =
             if grouped_subquery_lookup_is_unique(subquery, &usable_constraint_refs) {
@@ -2555,7 +2657,7 @@ impl AccessMethodSearch<'_, '_> {
         let index_cost =
             cost_with_where_work(&index_method, ready_where, input_cardinality, params);
 
-        if index_cost >= scan_cost + order_satisfiability_bonus {
+        if planned.is_none() && index_cost >= scan_cost + order_satisfiability_bonus {
             Ok(Some(scan_method))
         } else {
             Ok(Some(index_method))
@@ -2590,6 +2692,14 @@ fn grouped_subquery_lookup_is_unique(
     })
 }
 
+fn direction(goes_back: bool) -> IterationDirection {
+    if goes_back {
+        IterationDirection::Backwards
+    } else {
+        IterationDirection::Forwards
+    }
+}
+
 /// Describe the temporary index layout we would build on top of a materialized
 /// subquery if the planner chooses a seekable access path.
 ///
@@ -2600,13 +2710,14 @@ fn materialized_subquery_ephemeral_index(
     rhs_table: &JoinedTable,
     subquery: &FromClauseSubquery,
     key_col_positions: &[usize],
+    planned_keys: Option<&Vec<&Constraint>>,
     typer: Option<&dyn crate::dialect::DialectTyper>,
 ) -> Result<Arc<Index>> {
     let mut index_columns: crate::alloc::Vec<IndexColumn> =
-        crate::alloc::Vec::try_with_capacity_ext(subquery.columns.len())?;
+        crate::alloc::Vec::try_with_capacity_ext(subquery.columns.len() * 2)?;
     let mut is_key_column = vec![false; subquery.columns.len()];
 
-    for &col_pos in key_col_positions {
+    for (at, &col_pos) in key_col_positions.iter().enumerate() {
         let column = subquery
             .columns
             .get(col_pos)
@@ -2621,7 +2732,14 @@ fn materialized_subquery_ephemeral_index(
                 order: SortOrder::Asc,
                 nulls_order: None,
                 pos_in_table: col_pos,
-                collation: super::constraints::temporary_index_collation(column, true, typer)?,
+                collation: match planned_keys {
+                    Some(keys) => super::constraints::temporary_index_collation(
+                        column,
+                        Some(keys[at]),
+                        typer,
+                    )?,
+                    None => column.key_collation(typer, crate::dialect::KeyRequirement::Order)?,
+                },
                 explicit_collation: None,
                 default: column.default.clone(),
                 expr: None,
@@ -2629,8 +2747,20 @@ fn materialized_subquery_ephemeral_index(
             .expect("subquery index columns vector was preallocated to subquery.columns.len()");
     }
 
-    for (col_pos, column) in subquery.columns.iter().enumerate() {
-        if is_key_column[col_pos] {
+    // SQLite's index has the columns that are used. The others are last here, so that the order of
+    // equal keys doesn't depend on them.
+    let columns = subquery.columns.iter().enumerate();
+    let (used, others): (Vec<_>, Vec<_>) =
+        columns.partition(|(at, _)| rhs_table.column_is_used(*at));
+    for (col_pos, column) in used.into_iter().chain(others) {
+        // (SQLite's index on a view has the key columns again, compared as they are stored.)
+        let is_again = planned_keys.is_some()
+            && subquery.is_view
+            && index_columns.iter().any(|key| {
+                key.pos_in_table == col_pos
+                    && key.collation != crate::translate::collate::CollationSeq::BINARY
+            });
+        if is_key_column[col_pos] && !is_again {
             continue;
         }
         index_columns
@@ -2640,7 +2770,7 @@ fn materialized_subquery_ephemeral_index(
                 order: SortOrder::Asc,
                 nulls_order: None,
                 pos_in_table: col_pos,
-                collation: super::constraints::temporary_index_collation(column, false, typer)?,
+                collation: super::constraints::temporary_index_collation(column, None, typer)?,
                 explicit_collation: None,
                 default: column.default.clone(),
                 expr: None,

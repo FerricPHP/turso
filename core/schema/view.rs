@@ -375,6 +375,7 @@ fn view_sources_from_clause(
                         if join_type.contains(ast::JoinType::CROSS)
                 ),
                 lateral: false,
+                was_outer: false,
             }),
             ..right
         });

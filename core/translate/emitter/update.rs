@@ -563,6 +563,7 @@ fn prepare_update_write_phase(
                 col_used_mask: Default::default(),
                 column_use_counts: Vec::new(),
                 expression_index_usages: Vec::new(),
+                read_columns: None,
                 namespace: NamespaceRef::root_of(MAIN_DB_ID),
                 indexed: None,
                 plan_estimate: None,

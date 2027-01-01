@@ -11,7 +11,7 @@ use rustc_hash::FxHashMap as HashMap;
 
 use super::{
     emitter::{OperationMode, Resolver, TranslateCtx},
-    plan::{Operation, QueryDestination, Search, SelectPlan},
+    plan::{Distinctness, Operation, QueryDestination, Search, SelectPlan},
     planner::TableMask,
 };
 use crate::dialect::{BinaryExprSide, KeyOrder, Strategy};
@@ -40,7 +40,7 @@ use crate::{
             bind_names_and_subqueries, get_expr_affinity, in_operand_columns, translate_expr,
             walk_expr, walk_expr_mut, with_case_test, BindScope, QueryBindContext, WalkControl,
         },
-        optimizer::optimize_select_plan,
+        optimizer::{optimize_arm_plan, optimize_select_plan},
         plan::{
             plan_has_outer_scope_dependency, plan_is_correlated, ColumnUsedMask, EvalAt, JoinInfo,
             JoinOrderMember, JoinedTable, NonFromClauseSubquery, Plan, SubqueryEvalPhase,
@@ -50,6 +50,7 @@ use crate::{
     types::Value,
     util::parse_signed_number,
     vdbe::{
+        affinity::Affinity,
         builder::{CursorKey, CursorType, MaterializedCteInfo, ProgramBuilder, Subroutine},
         insn::Insn,
         CursorID,
@@ -1083,9 +1084,9 @@ fn optimize_subquery_plan(plan: &mut Plan, resolver: &Resolver) -> Result<()> {
         Plan::CompoundSelect {
             left, right_most, ..
         } => {
-            optimize_select_plan(right_most, resolver)?;
+            optimize_arm_plan(right_most, resolver)?;
             for (select_plan, _) in left.iter_mut() {
-                optimize_select_plan(select_plan, resolver)?;
+                optimize_arm_plan(select_plan, resolver)?;
             }
             Ok(())
         }
@@ -2359,6 +2360,153 @@ pub enum SubqueryRun {
     WhenRead,
 }
 
+/// A b-tree of the database that has the values of an `IN` subquery.
+struct InOperatorBTree {
+    table: Arc<BTreeTable>,
+    namespace: crate::namespace::NamespaceRef,
+    /// None for the rowids of the table.
+    index: Option<InOperatorIndex>,
+}
+
+struct InOperatorIndex {
+    name: String,
+    index: Arc<Index>,
+    /// For each column of the subquery its place in the key.
+    columns: Vec<usize>,
+}
+
+/// Finds an index, or the table itself for its rowid, that an `IN` operator can
+/// read in place of the rows of `plan`: a `SELECT` of columns of one table and
+/// nothing else. When a loop reads the values (`is_loop`), none may be there
+/// twice. As in SQLite, the index that was created last is taken, whatever its
+/// size, and an index has to have the affinity and the collation of the
+/// comparison (`sqlite3FindInIndex()`).
+fn find_in_operator_btree(
+    resolver: &Resolver,
+    plan: &Plan,
+    affinities: &str,
+    is_loop: bool,
+) -> Result<Option<InOperatorBTree>> {
+    let typer = resolver.catalog.typer_if_any();
+    let Plan::Select(plan) = plan else {
+        return Ok(None);
+    };
+    let [table] = plan.table_references.joined_tables() else {
+        return Ok(None);
+    };
+    let is_candidate = typer.is_none()
+        && plan.where_clause.is_empty()
+        && !plan.contains_constant_false_condition
+        && plan.limit.is_none()
+        && plan.offset.is_none()
+        && plan.group_by.is_none()
+        && plan.aggregates.is_empty()
+        && plan.window.is_none()
+        && plan.values.is_empty()
+        && plan.codegen_error.is_none()
+        && matches!(plan.distinctness, Distinctness::NonDistinct)
+        && table.row_filter.is_none();
+    let (Table::BTree(btree), true) = (&table.table, is_candidate) else {
+        return Ok(None);
+    };
+    let QueryDestination::EphemeralIndex { index: wanted, .. } = &plan.query_destination else {
+        return Ok(None);
+    };
+    // The place in the table of each column, or None for the rowid.
+    let mut places: Vec<Option<usize>> = Vec::with_capacity(plan.result_columns.len());
+    for column in &plan.result_columns {
+        places.push(match &column.expr {
+            ast::Expr::Column {
+                table: of,
+                column,
+                is_rowid_alias,
+                ..
+            } if *of == table.internal_id => (!*is_rowid_alias).then_some(*column),
+            ast::Expr::RowId { table: of, .. } if *of == table.internal_id => None,
+            _ => return Ok(None),
+        });
+    }
+    let found = |index| InOperatorBTree {
+        table: btree.clone(),
+        namespace: table.namespace,
+        index,
+    };
+    let (database, name) = (table.namespace.database_id, btree.name.as_str());
+    let is_view = resolver.with_schema(database, |schema| {
+        schema
+            .get_materialized_view(table.namespace.id, name)
+            .is_some()
+    });
+    if is_view {
+        return Ok(None);
+    }
+    if let [None] = places[..] {
+        return Ok(btree.has_rowid.then(|| found(None)));
+    }
+    for (place, affinity) in places.iter().zip(affinities.chars()) {
+        let of_column = place.map_or(Affinity::Integer, |at| btree.columns()[at].affinity());
+        if Affinity::from_char(affinity).is_numeric() && !of_column.is_numeric() {
+            return Ok(None);
+        }
+    }
+    let mut indexes: Vec<(String, Arc<Index>, usize)> = resolver.with_schema(database, |schema| {
+        let indexes = schema.get_indices(table.namespace.id, name);
+        indexes
+            .map(|index| {
+                let name = index.name.as_str().to_string();
+                (name, index.clone(), index.columns.len())
+            })
+            .collect()
+    });
+    if let Some(number) = btree.primary_key_index_number() {
+        let is_after =
+            |(_, index, _): &(String, Arc<Index>, usize)| btree.checks_primary_key_before(index);
+        let at = indexes.iter().position(is_after).unwrap_or(indexes.len());
+        let prefix = crate::util::PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX;
+        let keys = btree.stored_key_columns().count();
+        let name = format!("{prefix}{}_{number}", btree.name.as_str());
+        indexes.insert(at, (name, Arc::new(btree.as_index()?), keys));
+    }
+    for (name, index, keys) in indexes {
+        let is_usable = index.where_clause.is_none()
+            && index.index_method.is_none()
+            && index.entry_len() >= places.len()
+            && (!is_loop || (index.unique && keys == places.len()));
+        if !is_usable {
+            continue;
+        }
+        // (The rowid is the last column of an index.)
+        let place_of = |at: usize| -> Option<(Option<usize>, CollationSeq)> {
+            if at == index.entry_columns_len() {
+                return Some((None, CollationSeq::BINARY));
+            }
+            let column = index.entry_column(at);
+            let is_column = column.expression().is_none();
+            is_column.then(|| (Some(column.pos_in_table), column.collation.clone()))
+        };
+        let mut columns: Vec<usize> = Vec::with_capacity(places.len());
+        for (place, wanted) in places.iter().zip(&wanted.columns) {
+            let is_it = |at: &usize| {
+                place_of(*at).is_some_and(|(of, collation)| {
+                    of == *place && (place.is_none() || collation == wanted.collation)
+                })
+            };
+            match (0..places.len()).find(is_it) {
+                Some(at) if !columns.contains(&at) => columns.push(at),
+                _ => break,
+            }
+        }
+        if columns.len() == places.len() {
+            return Ok(Some(found(Some(InOperatorIndex {
+                name,
+                index,
+                columns,
+            }))));
+        }
+    }
+    Ok(None)
+}
+
 /// Translate a subquery that is not part of the FROM clause.
 /// If a subquery is uncorrelated (i.e. does not reference columns from the outer query),
 /// it will be executed only once.
@@ -2393,9 +2541,41 @@ pub(super) fn emit_non_from_clause_subquery(
         }),
         _ => None,
     };
+    let btree = match query_type {
+        SubqueryType::In {
+            cursor_id,
+            affinity_str,
+            scan: false,
+            ..
+        } => {
+            let is_loop = program.is_in_subquery_read_by_loop(*cursor_id);
+            find_in_operator_btree(resolver, &plan, affinity_str, is_loop)?
+        }
+        _ => None,
+    };
+    if let (Some(btree), SubqueryType::In { cursor_id, .. }) = (&btree, query_type) {
+        program.begin_read_on_database(btree.namespace.database_id, resolver)?;
+        let (cursor_type, columns) = match &btree.index {
+            Some(of) => (CursorType::BTreeIndex(of.index.clone()), of.columns.clone()),
+            None => (CursorType::BTreeTable(btree.table.clone()), vec![0]),
+        };
+        program.read_in_subquery_from(*cursor_id, cursor_type, columns);
+    }
+    let has_eqp_children = !matches!(query_type, SubqueryType::Exists { .. }) && btree.is_none();
     program.nested(|program| {
         let subquery_id = program.next_subquery_eqp_id();
         match query_type {
+            SubqueryType::In { .. } if btree.is_some() => {
+                let btree = btree.as_ref().expect("there is one");
+                emit_explain!(
+                    program,
+                    false,
+                    EqpDetail::InOperator {
+                        table: btree.table.name.as_str().to_string(),
+                        index: btree.index.as_ref().map(|of| of.name.clone()),
+                    }
+                );
+            }
             SubqueryType::Exists { .. } => {
                 // EXISTS subqueries don't get a separate EQP annotation in SQLite;
                 // instead the SEARCH/SCAN line gets an "EXISTS" suffix handled elsewhere.
@@ -2464,6 +2644,15 @@ pub(super) fn emit_non_from_clause_subquery(
 
         // Clears the result, and runs the plan, which writes it.
         let emit_body = move |program: &mut ProgramBuilder| -> Result<()> {
+            if let (Some(btree), SubqueryType::In { cursor_id, .. }) = (&btree, query_type) {
+                let index = btree.index.as_ref().map(|of| &of.index);
+                program.emit_insn(Insn::OpenRead {
+                    cursor_id: *cursor_id,
+                    root_page: index.map_or(btree.table.root_page, |index| index.root_page),
+                    db: btree.namespace.database_id,
+                });
+                return Ok(());
+            }
             match query_type {
                 SubqueryType::Exists { result_reg, .. } => {
                     program.emit_insn(Insn::Integer {
@@ -2514,7 +2703,7 @@ pub(super) fn emit_non_from_clause_subquery(
         if run == SubqueryRun::WhenRead {
             program.emit_subquery_when_read(query_type, is_correlated, emit_body)?;
             // Pop the parent explain for LIST/SCALAR SUBQUERY annotations.
-            if !matches!(query_type, SubqueryType::Exists { .. }) {
+            if has_eqp_children {
                 program.pop_current_parent_explain();
             }
             return Ok(None);
@@ -2553,7 +2742,7 @@ pub(super) fn emit_non_from_clause_subquery(
             });
         }
         // Pop the parent explain for LIST/SCALAR SUBQUERY annotations.
-        if !matches!(query_type, SubqueryType::Exists { .. }) {
+        if has_eqp_children {
             program.pop_current_parent_explain();
         }
         if let Some(label) = label_skip_after_first_run {
@@ -2644,6 +2833,14 @@ pub(super) fn emit_non_from_clause_subqueries_for_phase(
     phase: SubqueryEvalPhase,
     mut should_emit: impl FnMut(&NonFromClauseSubquery) -> bool,
 ) -> Result<()> {
+    for table in table_references.iter().flat_map(|t| t.joined_tables()) {
+        let of_right = table.unmatched_right_rows_plan.as_deref();
+        for operation in [Some(&table.op), of_right.map(|plan| &plan.operation)] {
+            if let Some(operation) = operation {
+                operation.for_each_in_subquery_loop(&mut |id| program.loop_reads_in_subquery(id));
+            }
+        }
+    }
     for subquery in subqueries.iter_mut() {
         if subquery.has_been_evaluated() || !should_emit(subquery) {
             continue;

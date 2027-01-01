@@ -314,7 +314,12 @@ fn column_name_of(table: &Table, column: Option<usize>) -> Option<&str> {
         };
         return Some(rowid_alias.map_or("rowid", |(_, column)| column.name.as_str()));
     };
-    Some(table.get_column_at(column)?.name.as_str())
+    let name = table.get_column_at(column)?.name.as_str();
+    Some(if name == crate::schema::ROW_ID_COLUMN {
+        "rowid"
+    } else {
+        name
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -420,6 +425,16 @@ impl WhereTermOrigin {
     }
 }
 
+/// What SQLite's planner thinks of a query. The numbers are 10 times a logarithm to the base 2.
+#[derive(Debug, Clone, Copy)]
+pub struct SqliteEstimate {
+    pub(crate) rows: i32,
+    pub(crate) cost: i32,
+    /// Whether the query only reads a virtual table, and for each of its rows perhaps one row of
+    /// another table. Such a query stands for a virtual table of SQLite.
+    pub(crate) is_virtual: bool,
+}
+
 /// In a query plan, WHERE clause conditions and JOIN conditions are all folded into a vector of WhereTerm.
 /// This is done so that we can evaluate the conditions at the correct loop depth.
 /// We also need to keep track of whether the condition came from an OUTER JOIN. Take this example:
@@ -438,6 +453,23 @@ pub struct WhereTerm {
     /// - it has been converted into a constraint in a seek key
     /// - it has been removed due to being trivially true or false
     pub consumed: bool,
+    /// What the term is made of.
+    pub(super) source: TermSource,
+    /// Of which subquery in FROM it is a condition, if that was merged into the query: 1 for the
+    /// one that was merged first.
+    pub(super) merge: u32,
+}
+
+/// What a term is made of. SQLite plans by the conditions as they are written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum TermSource {
+    /// A condition of the query, or one that follows from others.
+    #[default]
+    Query,
+    /// The second of the two comparisons of a BETWEEN. The first one is the term before it.
+    EndOfBetween,
+    /// An OR of two ranges that are one (case 2 of exprAnalyzeOrTerm() in SQLite).
+    Or,
 }
 
 impl WhereTerm {
@@ -491,6 +523,8 @@ impl From<Expr> for WhereTerm {
             expr: value,
             origin: WhereTermOrigin::Where,
             consumed: false,
+            source: Default::default(),
+            merge: 0,
         }
     }
 }
@@ -1355,9 +1389,15 @@ pub struct SelectPlan {
     /// non-FROM subqueries may be re-optimized after their parent join order is
     /// known so their inner FROM-subqueries can cost repeated probes correctly.
     pub(super) input_cardinality_hint: Option<f64>,
+    /// Whether it has copies of the conditions that the query around it puts on its rows.
+    pub(super) has_pushed_terms: bool,
+    /// Whether its outer joins were looked at, which is done once.
+    pub(super) has_reduced_joins: bool,
     /// Estimated output rows from the optimizer's join order computation.
     /// Used to propagate cardinality estimates for CTE/subquery tables.
     pub(super) estimated_output_rows: Option<f64>,
+    /// What SQLite thinks of the query, where the planner knows that.
+    pub(super) sqlite_estimate: Option<SqliteEstimate>,
     /// Estimated work for this query after its table reads are chosen.
     /// Parent queries use this when they compare a subquery with a join.
     pub(super) estimated_cost: Option<f64>,
@@ -1677,6 +1717,9 @@ pub(crate) struct JoinInfo {
     /// neighbors. Set for CROSS JOIN to match SQLite semantics.
     pub(crate) no_reorder: bool,
     pub(crate) lateral: bool,
+    /// Whether it is a LEFT JOIN in the query, of which the optimizer has seen that it gives the
+    /// same rows as an inner one.
+    pub(crate) was_outer: bool,
 }
 
 impl JoinInfo {
@@ -2054,6 +2097,9 @@ pub struct JoinedTable {
     /// expression? If yes, all columns that *only* feed this expression can be
     /// removed from the required-column set.
     pub(crate) expression_index_usages: Vec<ExpressionIndexUsage>,
+    /// The columns that the query still reads after some values of it were dropped. SQLite only
+    /// sees that for an index with expressions. None if all columns in `col_used_mask` are read.
+    pub(crate) read_columns: Option<Box<ColumnUsedMask>>,
     /// The namespace the table is in.
     pub(crate) namespace: NamespaceRef,
     /// INDEXED BY / NOT INDEXED hint from the SQL statement.
@@ -2524,6 +2570,10 @@ impl TableReferences {
     /// Returns an immutable reference to the [OuterQueryReference]s in the query plan.
     pub(super) fn outer_query_refs(&self) -> &[OuterQueryReference] {
         &self.outer_query_refs
+    }
+
+    pub(super) fn outer_query_refs_mut(&mut self) -> &mut Vec<OuterQueryReference> {
+        &mut self.outer_query_refs
     }
 
     /// Remove outer references after an optimizer rewrite has removed every
@@ -3967,6 +4017,8 @@ impl JoinedTable {
             result_columns_start_reg: None,
             materialized_cursor_id: None,
             cte: None,
+            is_view: false,
+            stands_for_table: false,
             rules: resolver.schema().ident_rules(),
         }));
         Ok(Self {
@@ -3980,6 +4032,7 @@ impl JoinedTable {
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
+            read_columns: None,
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             indexed: None,
             plan_estimate: None,
@@ -4030,6 +4083,8 @@ impl JoinedTable {
                 result_columns_start_reg: None,
                 materialized_cursor_id: None,
                 cte,
+                is_view: false,
+                stands_for_table: false,
                 rules: resolver.schema().ident_rules(),
             },
         ))
@@ -4053,6 +4108,7 @@ impl JoinedTable {
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
+            read_columns: None,
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             indexed: None,
             plan_estimate: None,
@@ -4098,6 +4154,7 @@ impl JoinedTable {
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
+            read_columns: None,
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             indexed: None,
             plan_estimate: None,
@@ -4348,10 +4405,14 @@ impl JoinedTable {
             return index.where_clause.is_none();
         }
 
+        let used = match &self.read_columns {
+            Some(read) if index.is_expression_index() => read,
+            _ => &self.col_used_mask,
+        };
         if self.expression_index_usages.is_empty() {
-            Self::index_covers_columns(index, btree, &self.col_used_mask)
+            Self::index_covers_columns(index, btree, used)
         } else {
-            let mut required_columns = self.col_used_mask.clone();
+            let mut required_columns = used.clone();
             self.apply_expression_index_coverage(index, &mut required_columns);
             if required_columns.is_empty() {
                 return true;
@@ -4730,6 +4791,36 @@ pub(crate) enum Search {
         iter_dir: IterationDirection,
         source: InSeekSource,
     },
+}
+
+impl Operation {
+    /// Calls `f` with the cursor of each `IN` subquery whose values this reads
+    /// in a loop.
+    pub(super) fn for_each_in_subquery_loop(&self, f: &mut impl FnMut(CursorID)) {
+        let mut source = |source: &InSeekSource| {
+            if let InSeekSource::Subquery { cursor_id } = source {
+                f(*cursor_id);
+            }
+        };
+        let seek = |def: &SeekDef, source: &mut dyn FnMut(&InSeekSource)| {
+            def.in_key_component()
+                .into_iter()
+                .for_each(|(_, s)| source(s));
+        };
+        match self {
+            Self::Search(Search::Seek { seek_def, .. }) => seek(seek_def, &mut source),
+            Self::Search(Search::InSeek { source: of, .. }) => source(of),
+            Self::MultiIndexScan(scan) => {
+                for branch in &scan.branches {
+                    match &branch.access {
+                        MultiIndexBranchAccess::Seek { seek_def } => seek(seek_def, &mut source),
+                        MultiIndexBranchAccess::InSeek { source: of } => source(of),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Where IN-seek values come from.

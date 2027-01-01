@@ -128,7 +128,7 @@ pub use cdc::{
 pub use connection::SubqueryUnnestingMode;
 pub(crate) use connection::TransactionState;
 pub use connection::{
-    resolve_ext_path, Connection, RemovalScope, ReparseSchemaState, Row, StepResult, StorageStats,
+    resolve_ext_path, Connection, LikeRules, RemovalScope, ReparseSchemaState, Row, StepResult, StorageStats,
     StorageStatsRead, SymbolTable,
 };
 pub use connection_hooks::{ConnectionHooks, SavepointMemo};
@@ -195,7 +195,7 @@ pub use storage::{
         WalFileShared,
     },
 };
-pub use translate::collate::CollationSeq;
+pub use translate::collate::{set_collation_finder, CollationSeq, TextCollation};
 pub use translate::expr::{walk_expr, walk_expr_mut, AnalyzedExpression, WalkControl};
 pub use translate::sequence::{emit_sqlite_sequence_row_read, emit_sqlite_sequence_row_write};
 pub use turso_ext::ContextDestructor;

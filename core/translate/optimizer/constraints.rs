@@ -372,6 +372,18 @@ pub struct TableConstraints {
 impl TableConstraints {
     /// Remove the index key references of IN constraints, for a read whose
     /// loop code cannot seek once for each IN value.
+    /// Has the temporary index of the table search for these constraints, each on its own column.
+    pub(super) fn set_temporary_index_keys(&mut self, constraints: &[usize]) {
+        let keys = constraints.iter().enumerate();
+        let keys = keys.map(|(index_col_pos, at)| ConstraintRef {
+            constraint_vec_pos: *at,
+            index_col_pos,
+            sort_order: SortOrder::Asc,
+            nulls_order: ast::NullsOrder::First,
+        });
+        self.temporary_index_terms = keys.collect();
+    }
+
     pub(super) fn remove_in_seek_keys(&mut self) {
         let constraints = &self.constraints;
         for candidate in self.candidates.iter_mut() {
@@ -387,16 +399,34 @@ impl TableConstraints {
 
 /// The collation of `column` in a temporary index. A search key compares in the order of the
 /// column ([Column::key_collation]). The other columns only keep the entries in a fixed order
-/// that no search reads, so a typed column there keeps the order of its stored values.
+/// that no search reads, so a typed column there keeps the order of its stored values. As in
+/// SQLite, a key has the collation that the term `key` compares with, and the other columns are
+/// compared as they are stored.
 pub(super) fn temporary_index_collation(
     column: &Column,
-    is_key: bool,
+    key: Option<&Constraint>,
     typer: Option<&dyn DialectTyper>,
 ) -> Result<CollationSeq> {
-    match column.value_type() {
-        Some(_) if !is_key => Ok(CollationSeq::BINARY),
+    match key {
+        None if typer.is_none() || column.value_type().is_some() => Ok(CollationSeq::BINARY),
+        Some(key) if typer.is_none() && key.collation.is_some() => {
+            Ok(key.collation.clone().expect("it was tested"))
+        }
         _ => column.key_collation(typer, KeyRequirement::Order),
     }
+}
+
+/// The constraint that searches for the column `position` of a temporary index.
+pub(super) fn constraint_of_key<'a>(
+    constraints: &'a [Constraint],
+    refs: &[RangeConstraintRef],
+    position: usize,
+) -> Option<&'a Constraint> {
+    let own = refs
+        .iter()
+        .find(|own| own.table_col_pos == Some(position))?;
+    let at = own.eq.as_ref().map(|eq| eq.constraint_pos);
+    Some(&constraints[at.or(own.lower_bound).or(own.upper_bound)?])
 }
 
 /// Build the search terms for an automatic index.
@@ -715,6 +745,8 @@ pub(super) fn add_implied_column_equalities(
             // The inferred term can select an access path. The original
             // equalities still verify the result during execution.
             consumed: true,
+            source: Default::default(),
+            merge: 0,
         });
     }
 
@@ -954,6 +986,11 @@ pub(super) fn table_constraints_from_where_clause(
                         || !table_references.outer_join_may_null_extend(table)))
         };
 
+        if term.consumed {
+            cs.constraints
+                .extend(constraint_of_not_null(i, term, table_reference));
+        }
+
         // A term that compares two values.
         let comparison = comparison_of(&term.expr)?;
         if let Some(
@@ -990,7 +1027,7 @@ pub(super) fn table_constraints_from_where_clause(
             ] {
                 // Look through COLLATE and a cast that keeps the stored value, such as varchar to
                 // text.
-                let constrained = key_operand(constrained, resolver.catalog.typer_if_any());
+                let constrained = operand_of_key(constrained, resolver.catalog.typer_if_any());
                 let (table_col_pos, expr, is_rowid, table_column, index) = match constrained {
                     ast::Expr::Column {
                         table,
@@ -1114,7 +1151,7 @@ pub(super) fn table_constraints_from_where_clause(
             comparison.collation(&context, &mut term_collations[i])?;
 
             // Look through COLLATE and a cast that keeps the stored value, such as varchar to text.
-            let lhs = key_operand(comparison.lhs, resolver.catalog.typer_if_any());
+            let lhs = operand_of_key(comparison.lhs, resolver.catalog.typer_if_any());
             if let Some((table_col_pos, is_rowid)) =
                 in_operand_column(lhs, table_reference.internal_id, rowid_alias_column)
             {
@@ -1401,6 +1438,46 @@ pub(super) fn table_constraints_from_where_clause(
     Ok(cs)
 }
 
+/// The constraint of an IS NOT NULL that the plan of SQLite uses ([super::sqlite_planner]): the
+/// entries of the index after those with a NULL.
+fn constraint_of_not_null(at: usize, term: &WhereTerm, table: &JoinedTable) -> Option<Constraint> {
+    let (inner, false) = null_test(&term.expr)? else {
+        return None;
+    };
+    let under = match inner {
+        ast::Expr::Collate(under, _) => under,
+        under => under,
+    };
+    let column = match under {
+        ast::Expr::Column {
+            table: id, column, ..
+        } if *id == table.internal_id => *column,
+        _ => return None,
+    };
+    let limit = (
+        ast::Operator::IsNot,
+        ast::Expr::Literal(ast::Literal::Null),
+        Affinity::Blob,
+    );
+    Some(Constraint {
+        where_clause_pos: (at, BinaryExprSide::Rhs),
+        operator: ast::Operator::Greater.into(),
+        table_col_pos: Some(column),
+        expr: None,
+        constraining_expr: Some(Box::new(limit)),
+        lhs_mask: TableMask::default(),
+        selectivity: 1.0,
+        usable: true,
+        outer_join_compatible: true,
+        is_rowid: false,
+        comparison_affinity: None,
+        null_matching: false,
+        collation: None,
+        typed: false,
+        constraining_expr_is_volatile: false,
+    })
+}
+
 /// Returns the position of the index key that is a relabel node or a COLLATE over a value that
 /// `is_key` accepts, such as `v::text` on a varchar column. As in PostgreSQL, a search ignores
 /// both nodes on the index key and on the term operand ([key_operand]).
@@ -1415,6 +1492,22 @@ fn relabeled_key_position(
             !std::ptr::eq(under, key) && is_key(under)
         })
     })
+}
+
+/// [key_operand], and what is in a COLLATE. The comparison has its collation then, and only an
+/// index with the same one serves it.
+fn operand_of_key<'a>(
+    mut expr: &'a ast::Expr,
+    typer: Option<&dyn crate::dialect::DialectTyper>,
+) -> &'a ast::Expr {
+    while typer.is_none() {
+        expr = match expr {
+            ast::Expr::Collate(inner, _) => inner,
+            ast::Expr::Parenthesized(inner) if inner.len() == 1 => &inner[0],
+            _ => break,
+        };
+    }
+    key_operand(expr, typer)
 }
 
 /// The position of the column and whether it is the rowid, for the left
@@ -2333,6 +2426,27 @@ fn in_value_selectivity(
         params,
         is_rowid,
     )
+}
+
+/// The constraints that a virtual table on the place `table` can use, each with the tables that
+/// its value needs.
+pub(super) fn virtual_table_constraints(
+    constraints: &[Constraint],
+    table: usize,
+) -> Vec<(ConstraintInfo, u64)> {
+    let all = constraints.iter().enumerate();
+    all.filter(|(_, c)| c.outer_join_compatible && !c.lhs_mask.get(table))
+        .filter_map(|(index, c)| {
+            let info = ConstraintInfo {
+                column_index: c.table_col_pos? as u32,
+                op: to_ext_constraint_op(&c.operator)?,
+                usable: true,
+                index,
+            };
+            let needs = c.lhs_mask.iter().fold(0, |mask, table| mask | 1 << table);
+            Some((info, needs))
+        })
+        .collect()
 }
 
 pub(super) fn convert_to_vtab_constraint(

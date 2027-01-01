@@ -48,6 +48,30 @@ pub enum ValueType {
     Error,
 }
 
+impl ValueType {
+    /// The bit of the type in the P5 of SQLite's OP_IsType.
+    pub(crate) fn type_bit(self) -> u8 {
+        match self {
+            Self::Integer => 0x01,
+            Self::Float => 0x02,
+            Self::Text => 0x04,
+            Self::Blob => 0x08,
+            Self::Null => 0x10,
+            Self::Error => 0,
+        }
+    }
+
+    /// The types of the values that a STRICT column of this type has: a REAL column can store
+    /// integral values as integers.
+    pub(crate) fn strict_types(self) -> u8 {
+        let integers = match self {
+            Self::Float => Self::Integer.type_bit(),
+            _ => 0,
+        };
+        self.type_bit() | Self::Null.type_bit() | integers
+    }
+}
+
 /// What a STRICT column of a plain type stores.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StrictType {

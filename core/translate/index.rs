@@ -566,6 +566,7 @@ pub(super) fn emit_refill_index(
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
+            read_columns: None,
             namespace,
             indexed: None,
             plan_estimate: None,
@@ -954,6 +955,11 @@ fn resolve_reindex_targets(
     let normalized_name = normalize_ident(connection.ident_rules(), name.name.as_str());
     if name.namespace.is_none() {
         let collation = CollationSeq::new(&normalized_name).ok();
+        // (A name that no function was given for on this connection is none.)
+        let is_known = |collation: &CollationSeq| {
+            !collation.is_custom() || connection.has_external_collation(&normalized_name)
+        };
+        let collation = collation.filter(is_known);
         if let Some(collation) = &collation {
             let targets = collect_reindex_targets_by_collation(resolver, connection, collation)?;
             if !targets.is_empty()
@@ -1314,7 +1320,7 @@ fn resolve_text_collation(
         Some(resolver) => resolver.resolve_collation(name.as_str())?,
         None => TextCollation::new(name.as_str())?,
     };
-    if collation.is_custom() {
+    if collation.is_custom() && !crate::translate::collate::has_collation_finder() {
         crate::bail_parse_error!("custom collations are not supported in indexes");
     }
     Ok(collation)
@@ -1503,6 +1509,9 @@ pub(super) fn translate_drop_index(
             cursor_id,
         });
     } else {
+        if index.root_page == crate::schema::unsound::NO_PAGE {
+            crate::bail_parse_error!("corrupt schema");
+        }
         // Destroy index btree
         let pager = connection.get_pager_from_database_index(&database_id)?;
         if pager.has_pointer_map() {

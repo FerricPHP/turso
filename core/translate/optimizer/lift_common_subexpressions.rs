@@ -4,7 +4,7 @@ use crate::{turso_assert, turso_assert_greater_than};
 use crate::{
     translate::{
         expr::{as_comparison, unwrap_parens, unwrap_parens_owned},
-        plan::WhereTerm,
+        plan::{TermSource, WhereTerm},
     },
     util::exprs_are_equivalent,
     Result,
@@ -17,9 +17,13 @@ use super::AvailableIndexes;
 /// For `(a.x = 1 AND b.y = 2) OR (a.x = 2 AND b.y = 1)`, the planner
 /// can use `a.x IN (1, 2)` and `b.y IN (1, 2)` to search each table.
 /// The original `OR` remains because the new filters also accept `(1, 1)`.
+///
+/// SQLite does less, and the order of the rows shows it: it makes an `IN` only of an `OR` of
+/// equalities. Without `is_free`, this does the same.
 pub(super) fn rewrite_or_terms(
     where_clause: &mut Vec<WhereTerm>,
     available_indexes: &AvailableIndexes,
+    is_free: bool,
 ) -> Result<()> {
     let mut term_index = 0;
     while term_index < where_clause.len() {
@@ -45,6 +49,23 @@ pub(super) fn rewrite_or_terms(
             branch_parentheses.push(parenthesis_count);
         }
 
+        if let (false, [one, other]) = (is_free, &branch_terms[..]) {
+            for expr in ranges_of_both(one, other) {
+                where_clause.push(WhereTerm {
+                    expr,
+                    origin: term_origin,
+                    // (Only the OR is tested.)
+                    consumed: true,
+                    source: TermSource::Or,
+                    merge: 0,
+                });
+            }
+        }
+        if !is_free && branch_terms.iter().any(|branch| branch.len() > 1) {
+            term_index += 1;
+            continue;
+        }
+
         for expr in in_filters_implied_by_or_branches(&branch_terms, available_indexes) {
             if !where_clause
                 .iter()
@@ -59,6 +80,8 @@ pub(super) fn rewrite_or_terms(
                     // in exprAnalyzeOrTerm, whereexpr.c).
                     origin: term_origin,
                     consumed: false,
+                    source: Default::default(),
+                    merge: 0,
                 });
             }
         }
@@ -105,12 +128,53 @@ pub(super) fn rewrite_or_terms(
                 expr: common_term,
                 origin: term_origin,
                 consumed: false,
+                source: Default::default(),
+                merge: 0,
             });
         }
 
         term_index += 1;
     }
     Ok(())
+}
+
+/// The conditions that hold for both sides of an OR, of each two that compare the same: `x <= 5`
+/// for `x < 5 OR x = 5` (whereCombineDisjuncts()).
+fn ranges_of_both(one: &[Expr], other: &[Expr]) -> Vec<Expr> {
+    use Operator::{Equals, Greater, GreaterEquals, Less, LessEquals};
+    let mut all = Vec::new();
+    for a in one {
+        for b in other {
+            let (Ok(a), Ok(b)) = (unwrap_parens(a), unwrap_parens(b)) else {
+                continue;
+            };
+            let (Expr::Binary(left, op, right), Expr::Binary(other_left, other_op, other_right)) =
+                (a, b)
+            else {
+                continue;
+            };
+            let both = [*op, *other_op];
+            let is_below = both
+                .iter()
+                .all(|op| matches!(op, Equals | Less | LessEquals));
+            let is_above = both
+                .iter()
+                .all(|op| matches!(op, Equals | Greater | GreaterEquals));
+            if !(is_below || is_above)
+                || !exprs_are_equivalent(left, other_left)
+                || !exprs_are_equivalent(right, other_right)
+            {
+                continue;
+            }
+            let operator = match (op == other_op, is_below) {
+                (true, _) => *op,
+                (false, true) => LessEquals,
+                (false, false) => GreaterEquals,
+            };
+            all.push(Expr::Binary(left.clone(), operator, right.clone()));
+        }
+    }
+    all
 }
 
 /// Returns `IN` filters that hold for every `OR` branch.
@@ -270,6 +334,7 @@ fn column_literal_equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
 fn literal_expr_can_be_copied(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(literal) => literal_can_be_copied(literal),
+        Expr::Parameter(_) => true,
         Expr::Unary(UnaryOperator::Negative | UnaryOperator::Positive, value) => {
             matches!(
                 unwrap_parens(value),
@@ -430,9 +495,11 @@ mod tests {
             expr: or_expr,
             origin: WhereTermOrigin::Where,
             consumed: false,
+            source: Default::default(),
+            merge: 0,
         }];
 
-        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default())?;
+        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default(), true)?;
 
         // Should now have 3 terms:
         // 1. (x = 1) OR (y = 1)
@@ -532,9 +599,11 @@ mod tests {
             expr: or_expr,
             origin: WhereTermOrigin::Where,
             consumed: false,
+            source: Default::default(),
+            merge: 0,
         }];
 
-        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default())?;
+        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default(), true)?;
 
         // Should now have 2 terms:
         // 1. (x = 1) OR (y = 1) OR (z = 1)
@@ -599,9 +668,11 @@ mod tests {
             expr: or_expr.clone(),
             origin: WhereTermOrigin::Where,
             consumed: false,
+            source: Default::default(),
+            merge: 0,
         }];
 
-        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default())?;
+        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default(), true)?;
 
         // Should remain unchanged since no common terms
         let nonconsumed_terms = where_clause
@@ -665,9 +736,11 @@ mod tests {
             expr: or_expr,
             origin: WhereTermOrigin::Join(JoinOrigin::Outer(TableInternalId::default())),
             consumed: false,
+            source: Default::default(),
+            merge: 0,
         }];
 
-        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default())?;
+        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default(), true)?;
 
         let nonconsumed_terms = where_clause
             .iter()
@@ -716,9 +789,11 @@ mod tests {
             expr: single_expr.clone(),
             origin: WhereTermOrigin::Where,
             consumed: false,
+            source: Default::default(),
+            merge: 0,
         }];
 
-        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default())?;
+        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default(), true)?;
 
         // Should remain unchanged
         let nonconsumed_terms = where_clause
@@ -765,9 +840,11 @@ mod tests {
             expr: or_expr,
             origin: WhereTermOrigin::Where,
             consumed: false,
+            source: Default::default(),
+            merge: 0,
         }];
 
-        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default())?;
+        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default(), true)?;
 
         let nonconsumed_terms = where_clause
             .iter()
@@ -794,9 +871,11 @@ mod tests {
             expr: or_expr.clone(),
             origin: WhereTermOrigin::Where,
             consumed: false,
+            source: Default::default(),
+            merge: 0,
         }];
 
-        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default())?;
+        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default(), true)?;
 
         assert_eq!(where_clause.len(), 1);
         assert_eq!(where_clause[0].expr, or_expr);
@@ -820,9 +899,11 @@ mod tests {
             expr: or_expr.clone(),
             origin: WhereTermOrigin::Where,
             consumed: false,
+            source: Default::default(),
+            merge: 0,
         }];
 
-        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default())?;
+        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default(), true)?;
 
         assert_eq!(where_clause.len(), 3);
         assert_eq!(where_clause[0].expr, or_expr);
@@ -855,9 +936,11 @@ mod tests {
             expr: or_expr,
             origin: WhereTermOrigin::Where,
             consumed: false,
+            source: Default::default(),
+            merge: 0,
         }];
 
-        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default())?;
+        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default(), true)?;
 
         assert_eq!(where_clause.len(), 2);
         assert!(!where_clause
@@ -880,9 +963,11 @@ mod tests {
             expr: or_expr,
             origin: WhereTermOrigin::Join(JoinOrigin::Outer(TableInternalId::default())),
             consumed: false,
+            source: Default::default(),
+            merge: 0,
         }];
 
-        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default())?;
+        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default(), true)?;
 
         assert_eq!(where_clause.len(), 2);
         assert_eq!(where_clause[1].origin, where_clause[0].origin);
@@ -900,9 +985,11 @@ mod tests {
             expr: or_expr,
             origin: WhereTermOrigin::Join(JoinOrigin::Inner(TableInternalId::default())),
             consumed: false,
+            source: Default::default(),
+            merge: 0,
         }];
 
-        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default())?;
+        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default(), true)?;
 
         assert_eq!(where_clause.len(), 2);
         assert_eq!(where_clause[1].origin, where_clause[0].origin);
@@ -930,9 +1017,11 @@ mod tests {
             expr: or_expr,
             origin: WhereTermOrigin::Where,
             consumed: false,
+            source: Default::default(),
+            merge: 0,
         }];
 
-        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default())?;
+        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default(), true)?;
 
         assert_eq!(where_clause.len(), 1);
         Ok(())

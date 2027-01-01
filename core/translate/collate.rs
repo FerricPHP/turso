@@ -8,7 +8,7 @@ use icu_locale::Locale;
 use crate::raw_text;
 use crate::{
     function::ExternalCollation,
-    sync::{Arc, LazyLock, RwLock, Weak},
+    sync::{Arc, LazyLock, OnceLock, RwLock, Weak},
     translate::{
         catalog::CatalogContext,
         emitter::Resolver,
@@ -54,6 +54,21 @@ pub enum TextCollation {
 /// `CollationSeq::Custom` that a plan or a program holds has an entry.
 static CUSTOM_COLLATIONS: LazyLock<RwLock<CustomCollations>> =
     LazyLock::new(|| RwLock::new(CustomCollations::default()));
+
+/// What [set_collation_finder] was called with.
+static COLLATION_FINDER: OnceLock<fn(&str) -> Option<TextCollation>> = OnceLock::new();
+
+/// Has the process ask `find` for each name of a collation that is not one of SQLite's, before it
+/// takes the name for a locale. With it a schema can have the collations of an application, which
+/// then have to stay as long as the process.
+pub fn set_collation_finder(find: fn(&str) -> Option<TextCollation>) {
+    // (All callers of a process have the same one.)
+    let _ = COLLATION_FINDER.set(find);
+}
+
+pub(super) fn has_collation_finder() -> bool {
+    COLLATION_FINDER.get().is_some()
+}
 
 #[derive(Default)]
 struct CustomCollations {
@@ -215,6 +230,9 @@ impl TextCollation {
             "nocase" => return Ok(Self::NoCase),
             "rtrim" => return Ok(Self::Rtrim),
             _ => {}
+        }
+        if let Some(found) = COLLATION_FINDER.get().and_then(|find| find(collation)) {
+            return Ok(found);
         }
 
         LocaleCollationRegistry::global()
@@ -1575,6 +1593,7 @@ mod tests {
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
+            read_columns: None,
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             identifier: "foo".into(),
             has_alias: false,
@@ -1614,6 +1633,7 @@ mod tests {
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
+            read_columns: None,
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             identifier: "t1".into(),
             has_alias: false,
@@ -1655,6 +1675,7 @@ mod tests {
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
+            read_columns: None,
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             identifier: "t2".into(),
             has_alias: false,
@@ -1706,6 +1727,7 @@ mod tests {
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
+            read_columns: None,
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             identifier: "bar".into(),
             has_alias: false,

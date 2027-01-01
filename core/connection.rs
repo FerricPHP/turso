@@ -587,6 +587,17 @@ impl TriggerStack {
     }
 }
 
+/// What LIKE and GLOB do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LikeRules {
+    /// As in SQLite: LIKE takes `a` and `A` as the same.
+    AnyCase,
+    /// As with `PRAGMA case_sensitive_like`.
+    ExactCase,
+    /// One of them is a function of the application.
+    Unknown,
+}
+
 /// A boolean setting of the connection that the compiler reads into prepared
 /// statements. Only `Connection::store_setting` changes it. After a change
 /// through the Rust API (`Connection::set_compiled_flag`), each prepared
@@ -621,6 +632,8 @@ pub(crate) enum CompiledSetting {
     ShortColumnNames,
     TriggersEnabled,
     WritesStoredValues,
+    LikeKnowsCase,
+    LikeIsUnknown,
 }
 
 /// The MVCC transaction of each attached database, by database id.
@@ -827,6 +840,8 @@ pub struct Connection {
     /// without converting them. Set only on the connection VACUUM builds its copy of
     /// the database with, like SQLite's `DBFLAG_Vacuum`.
     writes_stored_values: CompiledFlag,
+    like_knows_case: CompiledFlag,
+    like_is_unknown: CompiledFlag,
     /// Number of active top-level write statements on this connection.
     ///
     /// This is currently only 0 or 1. We return Busy instead of allowing a
@@ -1072,6 +1087,8 @@ impl Connection {
             fk_deferred_violations_of_immediate_keys: AtomicIsize::new(0),
             triggers_enabled: CompiledFlag::new(true),
             writes_stored_values: CompiledFlag::new(false),
+            like_knows_case: CompiledFlag::new(false),
+            like_is_unknown: CompiledFlag::new(false),
             n_active_writes: AtomicI32::new(0),
             n_active_root_statements: AtomicI32::new(0),
             n_active_blob_statements: AtomicI32::new(0),
@@ -2141,6 +2158,24 @@ impl Connection {
 
     pub fn check_constraints_ignored(&self) -> bool {
         self.check_constraints_pragma.get()
+    }
+
+    /// Says what LIKE and GLOB do on this connection, if the application changes that. An index can
+    /// help them only when it is known.
+    pub fn set_like_rules(&self, rules: LikeRules) {
+        let knows_case = rules == LikeRules::ExactCase;
+        self.set_compiled_flag(CompiledSetting::LikeKnowsCase, knows_case);
+        self.set_compiled_flag(CompiledSetting::LikeIsUnknown, rules == LikeRules::Unknown);
+    }
+
+    pub(crate) fn like_rules(&self) -> LikeRules {
+        if self.like_is_unknown.get() {
+            LikeRules::Unknown
+        } else if self.like_knows_case.get() {
+            LikeRules::ExactCase
+        } else {
+            LikeRules::AnyCase
+        }
     }
 
     pub(crate) fn automatic_index(&self) -> bool {
@@ -4266,6 +4301,8 @@ impl Connection {
             CompiledSetting::ShortColumnNames => &self.short_column_names,
             CompiledSetting::TriggersEnabled => &self.triggers_enabled,
             CompiledSetting::WritesStoredValues => &self.writes_stored_values,
+            CompiledSetting::LikeKnowsCase => &self.like_knows_case,
+            CompiledSetting::LikeIsUnknown => &self.like_is_unknown,
         }
     }
 
@@ -5121,6 +5158,12 @@ impl Connection {
         {
             self.bump_prepare_context_generation();
         }
+    }
+
+    /// Whether a function was registered for the collation `name`.
+    pub(crate) fn has_external_collation(&self, name: &str) -> bool {
+        let name = crate::util::fold_ascii_case(name);
+        self.syms.read().collations.contains_key(name.as_ref())
     }
 
     /// The custom collations registered on this connection. A program keeps

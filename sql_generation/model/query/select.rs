@@ -232,6 +232,7 @@ impl FromClause {
                     alias: None,
                     lateral: false,
                     set_operation_input: false,
+                    stands_for_table: false,
                 },
             }),
             joins: self

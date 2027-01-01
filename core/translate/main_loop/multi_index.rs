@@ -1,5 +1,9 @@
 use super::*;
+use crate::alloc::TursoVecExt;
+use crate::schema::{ident::Ident, BTreeCharacteristics, BTreeTable, Column, Index, IndexColumn};
+use crate::translate::emitter::row_key::RowKey;
 use crate::translate::plan::{MultiIndexBranch, MultiIndexBranchAccess};
+use crate::vdbe::insn::{IdxInsertFlags, InsertFlags};
 
 #[expect(clippy::too_many_arguments)]
 fn emit_multi_index_or_residual_filters(
@@ -95,17 +99,7 @@ fn emit_seek_multi_index_branch(
     )
     .emit(branch_loop_start, false)?;
 
-    if is_index {
-        program.emit_insn(Insn::IdxRowId {
-            cursor_id: branch_cursor_id,
-            dest: rowsets.rowid_reg,
-        });
-    } else {
-        program.emit_insn(Insn::RowId {
-            cursor_id: branch_cursor_id,
-            dest: rowsets.rowid_reg,
-        });
-    }
+    rowsets.emit_key(program, table, branch.index.as_deref(), branch_cursor_id)?;
 
     if let Some(r) = &branch.union_residuals {
         emit_multi_index_or_residual_filters(
@@ -184,9 +178,19 @@ fn emit_in_seek_multi_index_branch(
     program.emit_insn(Insn::NullRow {
         cursor_id: ephemeral_cursor_id,
     });
-    program.emit_insn(Insn::Rewind {
-        cursor_id: ephemeral_cursor_id,
-        pc_if_empty: branch_loop_end,
+    // (As in SQLite, the values come in the order of the index.)
+    let goes_back = (branch.index.as_ref())
+        .is_some_and(|index| index.columns[0].order == crate::ast::SortOrder::Desc);
+    program.emit_insn(if goes_back {
+        Insn::Last {
+            cursor_id: ephemeral_cursor_id,
+            pc_if_empty: branch_loop_end,
+        }
+    } else {
+        Insn::Rewind {
+            cursor_id: ephemeral_cursor_id,
+            pc_if_empty: branch_loop_end,
+        }
     });
 
     let outer_loop_start = program.allocate_label();
@@ -214,10 +218,7 @@ fn emit_in_seek_multi_index_branch(
             num_regs: 1,
             target_pc: next_value_label,
         });
-        program.emit_insn(Insn::IdxRowId {
-            cursor_id: branch_cursor_id,
-            dest: rowsets.rowid_reg,
-        });
+        rowsets.emit_key(program, table, branch.index.as_deref(), branch_cursor_id)?;
         if let Some(r) = &branch.union_residuals {
             emit_multi_index_or_residual_filters(
                 program,
@@ -244,10 +245,7 @@ fn emit_in_seek_multi_index_branch(
             src_reg: seek_reg,
             target_pc: next_value_label,
         });
-        program.emit_insn(Insn::RowId {
-            cursor_id: table_cursor_id,
-            dest: rowsets.rowid_reg,
-        });
+        rowsets.emit_key(program, table, None, table_cursor_id)?;
         if let Some(r) = &branch.union_residuals {
             emit_multi_index_or_residual_filters(
                 program,
@@ -264,11 +262,20 @@ fn emit_in_seek_multi_index_branch(
     }
 
     program.preassign_label_to_next_insn(next_value_label);
-    program.emit_insn(Insn::Next {
-        cursor_id: ephemeral_cursor_id,
-        pc_if_next: outer_loop_start,
-        fullscan: false,
-        is_index: false,
+    program.emit_insn(if goes_back {
+        Insn::Prev {
+            cursor_id: ephemeral_cursor_id,
+            pc_if_prev: outer_loop_start,
+            fullscan: false,
+            is_index: false,
+        }
+    } else {
+        Insn::Next {
+            cursor_id: ephemeral_cursor_id,
+            pc_if_next: outer_loop_start,
+            fullscan: false,
+            is_index: false,
+        }
     });
     program.preassign_label_to_next_insn(branch_loop_end);
 
@@ -286,7 +293,7 @@ pub(super) fn emit_multi_index_scan_loop(
 ) -> Result<()> {
     let table_cursor_id = program.resolve_cursor_id(&CursorKey::table(table.internal_id));
     let is_intersection = matches!(multi_idx_op.set_op, SetOperation::Intersection { .. });
-    let mut rowsets = MultiIndexRowSets::new(program, is_intersection);
+    let mut rowsets = MultiIndexRowSets::new(program, table, is_intersection)?;
 
     for branch in &multi_idx_op.branches {
         rowsets.start_branch(program);
@@ -316,19 +323,28 @@ pub(super) fn emit_multi_index_scan_loop(
     rowsets.emit_read(program, loop_end);
 
     let skip_label = program.allocate_label();
-    program.emit_insn(Insn::SeekRowid {
-        cursor_id: table_cursor_id,
-        src_reg: rowsets.rowid_reg,
-        target_pc: skip_label,
-    });
-
-    let rowid_expr = Expr::RowId {
-        database: None,
-        table: table.internal_id,
-    };
-    t_ctx
-        .resolver
-        .cache_expr_reg(Cow::Owned(rowid_expr), rowsets.rowid_reg);
+    match rowsets.key {
+        RowKey::Rowid(rowid_reg) => {
+            program.emit_insn(Insn::SeekRowid {
+                cursor_id: table_cursor_id,
+                src_reg: rowid_reg,
+                target_pc: skip_label,
+            });
+            let rowid_expr = Expr::RowId {
+                database: None,
+                table: table.internal_id,
+            };
+            t_ctx
+                .resolver
+                .cache_expr_reg(Cow::Owned(rowid_expr), rowid_reg);
+        }
+        RowKey::PrimaryKey { start_reg, count } => program.emit_insn(Insn::NotFound {
+            cursor_id: table_cursor_id,
+            target_pc: skip_label,
+            record_reg: start_reg,
+            num_regs: count,
+        }),
+    }
 
     program.preassign_label_to_next_insn(skip_label);
     Ok(())
@@ -336,13 +352,15 @@ pub(super) fn emit_multi_index_scan_loop(
 
 /// The RowSets that collect the rowids of a multi-index scan.
 ///
-/// A union adds the rowids of all branches to one RowSet. An intersection
+/// A union adds the rowids of all branches to one RowSet, and those that no
+/// branch before had to a list: SQLite gives the rows of one branch after the
+/// other. An intersection
 /// has two RowSets. The first branch adds its rowids to one RowSet. Each
 /// branch after it adds a rowid to the other RowSet only if the RowSet of the
 /// previous branch has the rowid. Then the two RowSets change roles.
 struct MultiIndexRowSets {
-    /// The register that gets the rowid of the current row of a branch.
-    rowid_reg: usize,
+    /// The registers that get the key of the current row of a branch.
+    key: RowKey,
     /// The RowSet that the current branch adds rowids to. After the last
     /// branch, it holds the rowids of the scan.
     write: usize,
@@ -352,13 +370,29 @@ struct MultiIndexRowSets {
     read: Option<usize>,
     /// The number of branches that started.
     started: usize,
+    /// For a union, the table with the rowids in the order in which they come
+    /// out, and the register with the place in it that was read last.
+    list: Option<(CursorID, usize)>,
+    /// For a table without rowid, in place of `write`: the index with the keys
+    /// that were added.
+    keys: Option<CursorID>,
 }
 
 impl MultiIndexRowSets {
     /// Allocates the registers and emits the instructions that make the
     /// RowSets empty.
-    fn new(program: &mut ProgramBuilder, is_intersection: bool) -> Self {
-        let rowid_reg = program.alloc_register();
+    fn new(
+        program: &mut ProgramBuilder,
+        table: &JoinedTable,
+        is_intersection: bool,
+    ) -> Result<Self> {
+        let btree = table.btree().expect("only b-tree tables have indexes");
+        let count = if btree.has_rowid {
+            1
+        } else {
+            btree.stored_key_columns().count()
+        };
+        let key = RowKey::in_registers(&btree, program.alloc_registers(count));
         let write = program.alloc_register();
         let read = is_intersection.then(|| program.alloc_register());
         for rowset_reg in std::iter::once(write).chain(read) {
@@ -367,12 +401,66 @@ impl MultiIndexRowSets {
                 dest_end: None,
             });
         }
-        Self {
-            rowid_reg,
+        let keys = match btree.has_rowid {
+            true => None,
+            false => Some(open_keys(program, &btree)?),
+        };
+        let list = (!is_intersection).then(|| {
+            let columns = (0..count)
+                .map(|_| Column::new_default_integer("rowid".to_string(), String::new(), None));
+            let table = Arc::new(BTreeTable::new(
+                program.ident_rules(),
+                0,
+                "rowids_of_or".to_string(),
+                crate::alloc::vec![],
+                columns.collect(),
+                BTreeCharacteristics::HAS_ROWID,
+                crate::alloc::vec![],
+                crate::alloc::vec![],
+                crate::alloc::vec![],
+                None,
+            ));
+            let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(table));
+            let place = program.alloc_register();
+            program.emit_insn(Insn::OpenEphemeral {
+                cursor_id,
+                is_table: true,
+            });
+            program.emit_insn(Insn::Integer {
+                value: 0,
+                dest: place,
+            });
+            (cursor_id, place)
+        });
+        Ok(Self {
+            key,
             write,
             read,
             started: 0,
+            list,
+            keys,
+        })
+    }
+
+    /// Reads the key of the row that the cursor of a branch is on.
+    fn emit_key(
+        &self,
+        program: &mut ProgramBuilder,
+        table: &JoinedTable,
+        index: Option<&Index>,
+        cursor_id: CursorID,
+    ) -> Result<()> {
+        match (index, self.key) {
+            (Some(index), key) => {
+                let btree = table.btree().expect("only b-tree tables have indexes");
+                key.emit_read_from_index(program, &btree, index, cursor_id)?;
+            }
+            (None, RowKey::Rowid(dest)) => program.emit_insn(Insn::RowId { cursor_id, dest }),
+            (None, RowKey::PrimaryKey { .. }) => {
+                unreachable!("a search for a PRIMARY KEY has the index of it")
+            }
         }
+        Ok(())
     }
 
     /// Makes the RowSets ready for the next branch.
@@ -402,7 +490,7 @@ impl MultiIndexRowSets {
             program.emit_insn(Insn::RowSetTest {
                 rowset_reg: read,
                 pc_if_found: found_label,
-                value_reg: self.rowid_reg,
+                value_reg: self.key.start_reg(),
                 batch: -1,
             });
             program.emit_insn(Insn::Goto {
@@ -410,19 +498,136 @@ impl MultiIndexRowSets {
             });
             program.preassign_label_to_next_insn(found_label);
         }
+        let start_reg = self.key.start_reg();
+        if let Some((cursor_id, _)) = self.list {
+            match (self.keys, self.key) {
+                (Some(keys), RowKey::PrimaryKey { count, .. }) => program.emit_insn(Insn::Found {
+                    cursor_id: keys,
+                    target_pc: skip_label,
+                    record_reg: start_reg,
+                    num_regs: count,
+                }),
+                _ => program.emit_insn(Insn::RowSetTest {
+                    rowset_reg: self.write,
+                    pc_if_found: skip_label,
+                    value_reg: start_reg,
+                    batch: self.started as i32 - 1,
+                }),
+            }
+            let place = program.alloc_registers(2);
+            program.emit_insn(Insn::NewRowid {
+                cursor: cursor_id,
+                rowid_reg: place,
+                prev_largest_reg: 0,
+            });
+            program.emit_insn(Insn::MakeRecord {
+                start_reg: to_u32(start_reg),
+                count: to_u32(self.count()),
+                dest_reg: to_u32(place + 1),
+                index_name: None,
+                affinity_str: None,
+            });
+            program.emit_insn(Insn::Insert {
+                cursor: cursor_id,
+                key_reg: place,
+                record_reg: place + 1,
+                flag: InsertFlags::new().is_ephemeral_table_insert(),
+                table_name: Default::default(),
+            });
+        }
+        if let (Some(keys), RowKey::PrimaryKey { count, .. }) = (self.keys, self.key) {
+            let record_reg = program.alloc_register();
+            program.emit_insn(Insn::MakeRecord {
+                start_reg: to_u32(start_reg),
+                count: to_u32(count),
+                dest_reg: to_u32(record_reg),
+                index_name: None,
+                affinity_str: None,
+            });
+            program.emit_insn(Insn::IdxInsert {
+                cursor_id: keys,
+                record_reg,
+                unpacked_start: Some(start_reg),
+                unpacked_count: Some(to_u32(count)),
+                flags: IdxInsertFlags::new().no_op_duplicate(),
+            });
+            return;
+        }
         program.emit_insn(Insn::RowSetAdd {
             rowset_reg: self.write,
-            value_reg: self.rowid_reg,
+            value_reg: start_reg,
         });
+    }
+
+    fn count(&self) -> usize {
+        match self.key {
+            RowKey::Rowid(_) => 1,
+            RowKey::PrimaryKey { count, .. } => count,
+        }
     }
 
     /// Emits the instruction that moves the next rowid of the scan to
     /// `rowid_reg`, or goes to `pc_if_empty` when no rowid is left.
     fn emit_read(&self, program: &mut ProgramBuilder, pc_if_empty: BranchOffset) {
+        if let Some((cursor_id, place)) = self.list {
+            program.emit_insn(Insn::AddImm {
+                register: place,
+                value: 1,
+            });
+            program.emit_insn(Insn::SeekRowid {
+                cursor_id,
+                src_reg: place,
+                target_pc: pc_if_empty,
+            });
+            for column in 0..self.count() {
+                program.emit_column_or_rowid(cursor_id, column, self.key.start_reg() + column);
+            }
+            return;
+        }
         program.emit_insn(Insn::RowSetRead {
             rowset_reg: self.write,
             pc_if_empty,
-            dest_reg: self.rowid_reg,
+            dest_reg: self.key.start_reg(),
         });
     }
+}
+
+/// Opens the index for the keys of a table without rowid that a scan has found.
+fn open_keys(program: &mut ProgramBuilder, table: &BTreeTable) -> Result<CursorID> {
+    let mut columns = crate::alloc::Vec::new();
+    for (at, key) in table.stored_key_columns().enumerate() {
+        columns.try_push(IndexColumn {
+            after_key: false,
+            name: String::new(),
+            order: key.order,
+            nulls_order: None,
+            pos_in_table: at,
+            collation: key.collation,
+            explicit_collation: None,
+            default: None,
+            expr: None,
+        })?;
+    }
+    let index = Index {
+        name: Ident::internal(String::new()),
+        table_name: String::new(),
+        root_page: 0,
+        columns,
+        unique: true,
+        ephemeral: true,
+        has_rowid: false,
+        primary_key: Default::default(),
+        where_clause: None,
+        prefilter: None,
+        index_method: None,
+        on_conflict: None,
+        constraint: None,
+        bound: None,
+    };
+    let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(Arc::new(index)));
+    program.emit_insn(Insn::OpenEphemeral {
+        cursor_id,
+        is_table: false,
+    });
+    Ok(cursor_id)
 }

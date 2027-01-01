@@ -286,6 +286,30 @@ impl IndexCells {
     }
 }
 
+impl IndexCells {
+    /// The payload of a cell whose size says that it has no overflow pages, and that goes over the
+    /// end of the page: what is missing is zero.
+    pub(super) fn payload_over_the_end(&self, cell_idx: usize) -> Option<std::vec::Vec<u8>> {
+        let cell_pointer = self.cell_pointers + cell_idx * CELL_PTR_SIZE_BYTES;
+        let cell = u16::from_be_bytes(*self.page.get(cell_pointer..)?.first_chunk()?) as usize;
+        let start = cell + self.child_pointer_size;
+        let byte = |at: usize| usize::from(self.page.get(at).copied().unwrap_or(0));
+        let (size, start) = match byte(start) {
+            size @ 0..=127 => (size, start + 1),
+            first if byte(start + 1) < 128 => {
+                (((first & 127) << 7) + byte(start + 1), start + 2)
+            }
+            _ => return None,
+        };
+        if size > self.max_local {
+            return None;
+        }
+        let mut payload = self.page.get(start..).unwrap_or_default().to_vec();
+        payload.resize(size, 0);
+        Some(payload)
+    }
+}
+
 /// The payload of a cell without overflow pages, and its offset in `page`. `cell_pointer` is the
 /// offset of the pointer to the cell. A cell starts with a child pointer of `child_pointer_size`
 /// bytes and the size of the payload, and then with a rowid if `has_rowid` is true.

@@ -184,7 +184,9 @@ pub(super) fn emit_columns_to_destination(
                 // 1. Reorder columns if index key order differs from result order (seek indexes)
                 // 2. Append a unique rowid to allow duplicate key values (has_rowid indexes)
                 let (record_start, record_count) =
-                    if dedupe_index.ephemeral && dedupe_index.columns.len() == num_columns {
+                    if dedupe_index.ephemeral && dedupe_index.columns.len() >= num_columns {
+                        // (The index of a view can have a column twice.)
+                        let num_index_columns = dedupe_index.columns.len();
                         // Check if reordering is needed (any pos_in_table != idx_pos)
                         let needs_reorder = dedupe_index
                             .columns
@@ -196,7 +198,7 @@ pub(super) fn emit_columns_to_destination(
                             // Reorder columns to match index key order
                             let extra_for_rowid = if dedupe_index.has_rowid { 1 } else { 0 };
                             let reordered_start =
-                                program.alloc_registers(num_columns + extra_for_rowid);
+                                program.alloc_registers(num_index_columns + extra_for_rowid);
 
                             for (idx_pos, idx_col) in dedupe_index.columns.iter().enumerate() {
                                 program.emit_insn(Insn::Copy {
@@ -209,11 +211,11 @@ pub(super) fn emit_columns_to_destination(
                             if dedupe_index.has_rowid {
                                 program.emit_insn(Insn::Sequence {
                                     cursor_id: *index_cursor_id,
-                                    target_reg: reordered_start + num_columns,
+                                    target_reg: reordered_start + num_index_columns,
                                 });
                             }
 
-                            (reordered_start, num_columns + extra_for_rowid)
+                            (reordered_start, num_index_columns + extra_for_rowid)
                         } else if dedupe_index.has_rowid {
                             // No reordering needed, but need to append rowid
                             let new_start = program.alloc_registers(num_columns + 1);

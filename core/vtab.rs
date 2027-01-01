@@ -292,6 +292,7 @@ impl VirtualTable {
     pub fn open(
         &self,
         conn: Arc<Connection>,
+        database_id: usize,
         times: impl FnOnce() -> crate::dialect::StatementTimes,
     ) -> crate::Result<VirtualTableCursor> {
         match &self.vtab_type {
@@ -299,7 +300,7 @@ impl VirtualTable {
                 Ok(VirtualTableCursor::new_pragma(table.open(conn)?))
             }
             VirtualTableType::External(table) => Ok(VirtualTableCursor::new_external(
-                table.open(conn, self.vtab_id)?,
+                table.open(conn, database_id, self.vtab_id)?,
             )),
             VirtualTableType::Internal(table) => {
                 Ok(VirtualTableCursor::new_internal(table.read().open(conn)?))

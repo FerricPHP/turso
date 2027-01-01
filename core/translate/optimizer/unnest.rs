@@ -551,6 +551,8 @@ fn try_rewrite_in(
         expr: Expr::Binary(Box::new(left), ast::Operator::Equals, Box::new(right)),
         origin: WhereTermOrigin::Where,
         consumed: false,
+        source: Default::default(),
+        merge: 0,
     };
     rewrite_as_semi_or_anti_join(
         plan,
@@ -790,6 +792,7 @@ fn rewrite_as_semi_or_anti_join(
                 using: vec![],
                 no_reorder: false,
                 lateral: false,
+                was_outer: false,
             });
         }
         plan.table_references.add_joined_table(table);
@@ -995,6 +998,7 @@ fn try_rewrite_single_value_aggregate(
             using: vec![],
             no_reorder: false,
             lateral: false,
+            was_outer: false,
         }),
         subquery_id,
         resolver,
@@ -1043,6 +1047,8 @@ fn try_rewrite_single_value_aggregate(
             expr: Expr::Binary(Box::new(left), ast::Operator::Equals, Box::new(right)),
             origin: WhereTermOrigin::Join(JoinOrigin::Outer(subquery_id)),
             consumed: false,
+            source: Default::default(),
+            merge: 0,
         });
     }
     plan.table_references.add_joined_table(grouped_table);
@@ -1141,6 +1147,7 @@ fn rewrite_aggregate_as_join_then_group(
         using: vec![],
         no_reorder: false,
         lateral: false,
+        was_outer: false,
     });
     plan.table_references.add_joined_table(inner_table);
 

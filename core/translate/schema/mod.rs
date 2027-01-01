@@ -22,6 +22,7 @@ use crate::function::{Func, ResultType, ReturnType};
 use crate::namespace::is_reserved_object_name;
 use crate::namespace::{NamespaceId, NamespaceRef};
 
+use crate::schema::unsound::NO_PAGE;
 use crate::schema::{
     create_table, translate_ident_to_string_literal, BTreeCharacteristics, BTreeTable, ColDef,
     Column, ConstraintPlacement, ForeignKey, ForeignKeyTargetProblem, RelationKind, Schema,
@@ -2523,7 +2524,7 @@ pub(super) fn translate_drop_table(
                 db: database_id,
                 cursor_id,
             });
-        } else if !moves_root_pages {
+        } else if !moves_root_pages && index.root_page != NO_PAGE {
             program.emit_insn(Insn::Destroy {
                 db: database_id,
                 root: index.root_page,
@@ -2542,6 +2543,8 @@ pub(super) fn translate_drop_table(
     //  3. Destroy the table structure
     match table.as_ref() {
         Table::BTree(_) if moves_root_pages => {}
+        // (`destroyTable()` leaves out a table without a page.)
+        Table::BTree(table) if table.root_page == NO_PAGE => {}
         Table::BTree(table) => {
             program.emit_insn(Insn::Destroy {
                 db: database_id,

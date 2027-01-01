@@ -12,8 +12,8 @@ use crate::{
         expression_index::schema_expr_is,
         optimizer::access_method::AccessMethodParams,
         optimizer::constraints::{
-            temporary_index_collation, usable_constraints_for_lhs_mask, Constraint,
-            RangeConstraintRef, TableConstraints,
+            constraint_of_key, temporary_index_collation, usable_constraints_for_lhs_mask,
+            Constraint, RangeConstraintRef, TableConstraints,
         },
         plan::{
             Aggregate, Distinctness, GroupBy, IterationDirection, JoinInfo, JoinedTable, Operation,
@@ -119,8 +119,6 @@ impl OrderTargetPurpose {
 pub(super) struct OrderTarget {
     pub(super) columns: Vec<ColumnOrder>,
     pub(super) purpose: OrderTargetPurpose,
-    /// The number in the LIMIT of a DISTINCT.
-    pub(super) limit: Option<u32>,
 }
 
 impl OrderTarget {
@@ -154,7 +152,6 @@ impl OrderTarget {
         Ok(Some(OrderTarget {
             columns: cols,
             purpose,
-            limit: None,
         }))
     }
 
@@ -819,7 +816,6 @@ fn finalized_scan_subquery_order_consumed(
                 &OrderTarget {
                     columns: mapped_target,
                     purpose: OrderTargetPurpose::EliminatesSort(EliminatesSortBy::Order),
-                    limit: None,
                 },
                 0,
             )
@@ -1145,10 +1141,12 @@ fn temporary_index_order_consumed(
             .expect("a temporary index key must name a table column");
         (column_pos, true)
     });
+    let has_rowid = table_ref.table.btree().is_some_and(|table| table.has_rowid);
     let other_columns = columns
         .iter()
         .enumerate()
         .filter(|(column_pos, _)| table_ref.column_is_used(*column_pos))
+        .filter(|(column_pos, _)| !has_rowid || rowid_alias_col != Some(*column_pos))
         .filter(|(column_pos, _)| {
             !constraint_refs
                 .iter()
@@ -1163,7 +1161,11 @@ fn temporary_index_order_consumed(
                 pos_in_table: column_pos,
                 order: SortOrder::Asc,
                 nulls_order: None,
-                collation: temporary_index_collation(column, is_key, typer)?,
+                collation: temporary_index_collation(
+                    column,
+                    constraint_of_key(constraints, constraint_refs, column_pos).filter(|_| is_key),
+                    typer,
+                )?,
                 expr: column.bound_generated_expr(),
             })
         })
@@ -1178,7 +1180,7 @@ fn temporary_index_order_consumed(
         target_columns,
         index_columns.into_iter(),
         column_count,
-        table_ref.table.btree().is_some_and(|table| table.has_rowid),
+        has_rowid,
         rowid_alias_col,
         false,
     ))

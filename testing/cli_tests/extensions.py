@@ -947,7 +947,7 @@ def test_csv():
     )
     turso.run_test_fn(
         "INSERT INTO csv VALUES (5, 6.0, 'String3');",
-        lambda res: "Table is read-only" in res,
+        lambda res: "may not be modified" in res,
         "INSERT into CSV table should fail",
     )
     turso.run_test_fn(

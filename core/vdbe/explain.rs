@@ -512,7 +512,7 @@ fn insn_to_row(
                     )
                 },
             ),
-            Insn::VOpen { cursor_id } => (
+            Insn::VOpen { cursor_id, .. } => (
                 "VOpen",
                 *cursor_id as i64,
                 0,
@@ -742,13 +742,13 @@ fn insn_to_row(
                     ),
                 )
             }
-            Insn::IsType { reg, column, target_pc, value_type } => (
+            Insn::IsType { reg, column, target_pc, types } => (
                 "IsType",
                 column.map_or(-1, |(cursor_id, _)| cursor_id as i64),
                 target_pc.as_debug_int() as i64,
                 column.map_or(*reg, |(_, column)| column) as i64,
-                Value::build_text(value_type.to_string()),
-                0,
+                Value::build_text(""),
+                i64::from(*types),
                 String::new(),
             ),
             Insn::TypeCheck {
@@ -2352,6 +2352,12 @@ fn insn_to_row(
                 target_pc,
                 record_reg,
                 ..
+            }
+            | Insn::FoundEntry {
+                cursor_id,
+                target_pc,
+                record_reg,
+                ..
             } => (
                 if matches!(insn, Insn::NotFound { .. }) {
                     "NotFound"
@@ -2425,14 +2431,14 @@ fn insn_to_row(
             Insn::IntegrityCk { data } => {
                 let IntegrityCkData {
                     db,
-                    max_errors,
+                    remaining_errors_register: _,
                     roots,
                     dropped_roots,
                     message_register,
                 } = data.as_ref();
                 (
                     "IntegrityCk",
-                    *max_errors as i64,
+                    0,
                     0,
                     0,
                     Value::build_text(""),

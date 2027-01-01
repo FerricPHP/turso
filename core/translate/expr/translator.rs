@@ -1,5 +1,7 @@
 use super::*;
+use crate::translate::main_loop::emit_in_subquery_column;
 use compact_str::CompactString;
+use smallvec::SmallVec;
 
 /// Reason why [translate_expr_no_constant_opt()] was called.
 #[derive(Debug)]
@@ -342,6 +344,14 @@ pub(super) fn has_expression_index_values(
         })
 }
 
+/// The affinities of the columns of an `IN` subquery, in the order of the key.
+fn key_affinities(affinities: &str, key_columns: &[usize]) -> CompactString {
+    let of_key = |at: usize| key_columns.iter().position(|column| *column == at);
+    (0..key_columns.len())
+        .filter_map(|at| affinities.chars().nth(of_key(at)?))
+        .collect()
+}
+
 #[inline(never)]
 fn translate_subquery_result_expr(
     program: &mut ProgramBuilder,
@@ -420,12 +430,16 @@ fn translate_subquery_result_expr(
             let lhs_columns = in_operand_columns(lhs.as_ref().unwrap())?;
             let lhs_column_count = lhs_columns.len();
             let lhs_column_regs_start = program.alloc_registers(lhs_column_count);
+            // An index of the database can have the columns in another order.
+            let key_columns: SmallVec<[usize; 4]> = (0..lhs_column_count)
+                .map(|i| program.in_subquery_key_column(*cursor_id, i))
+                .collect();
             for (i, lhs_column) in lhs_columns.iter().enumerate() {
                 translate_expr(
                     program,
                     referenced_tables,
                     lhs_column,
-                    lhs_column_regs_start + i,
+                    lhs_column_regs_start + key_columns[i],
                     resolver,
                 )?;
             }
@@ -457,12 +471,26 @@ fn translate_subquery_result_expr(
                     program.emit_insn(Insn::Affinity {
                         start_reg: lhs_column_regs_start,
                         count,
-                        affinities: CompactString::from(affinity_str.as_str()),
+                        affinities: key_affinities(affinity_str, &key_columns),
                     });
                 }
             }
 
-            if *not_in {
+            if program.btree_table_from_cursor(*cursor_id).is_some() {
+                // The values are the rowids of a table: none of them is NULL.
+                program.emit_insn(Insn::SeekRowid {
+                    cursor_id: *cursor_id,
+                    src_reg: lhs_column_regs_start,
+                    target_pc: label_on_no_null,
+                });
+                program.emit_insn(Insn::Goto {
+                    target_pc: if *not_in {
+                        label_skip_row
+                    } else {
+                        label_include_row
+                    },
+                });
+            } else if *not_in {
                 // NOT IN: skip row if value is found
                 program.emit_insn(Insn::Found {
                     cursor_id: *cursor_id,
@@ -494,12 +522,7 @@ fn translate_subquery_result_expr(
                     target_pc: label_null_result,
                 });
                 let first_value_reg = program.alloc_register();
-                program.emit_insn(Insn::Column {
-                    cursor_id: *cursor_id,
-                    column: 0,
-                    dest: first_value_reg,
-                    default: None,
-                });
+                emit_in_subquery_column(program, *cursor_id, 0, first_value_reg);
                 program.emit_insn(Insn::IsNull {
                     reg: first_value_reg,
                     target_pc: label_null_result,
@@ -520,12 +543,7 @@ fn translate_subquery_result_expr(
                 program.preassign_label_to_next_insn(label_null_checks_loop_start);
                 let column_check_reg = program.alloc_register();
                 for (i, affinity) in affinity_str.chars().map(Affinity::from_char).enumerate() {
-                    program.emit_insn(Insn::Column {
-                        cursor_id: *cursor_id,
-                        column: i,
-                        dest: column_check_reg,
-                        default: None,
-                    });
+                    emit_in_subquery_column(program, *cursor_id, i, column_check_reg);
                     // Ne with NULL operand does NOT jump (comparison is NULL/unknown).
                     // Like SQLite, this compares with the collation of the left side alone.
                     // A typed IN compares with the collation of the ephemeral index column. The
@@ -542,7 +560,7 @@ fn translate_subquery_result_expr(
                         index.columns[i].collation.clone()
                     };
                     program.emit_insn(Insn::Ne {
-                        lhs: lhs_column_regs_start + i,
+                        lhs: lhs_column_regs_start + key_columns[i],
                         rhs: column_check_reg,
                         target_pc: label_null_checks_next,
                         flags: CmpInsFlags::default().with_affinity(affinity),
@@ -2090,6 +2108,17 @@ fn translate_column_expr(
                 dst_reg: target_register,
                 extra_amount: 0,
             });
+            // (The first SELECT of a compound query gives the type. Others can have whole numbers.)
+            if matches!(
+                *from_clause_subquery.plan,
+                crate::translate::plan::Plan::CompoundSelect { .. }
+            ) {
+                maybe_apply_affinity(
+                    &from_clause_subquery.columns[*column],
+                    target_register,
+                    program,
+                );
+            }
             Ok(target_register)
         }
         Table::RecursiveCteInput(_) => {

@@ -3,7 +3,7 @@ use crate::alloc::TursoIteratorExt;
 use crate::function::Deterministic;
 use crate::namespace::NamespaceRef;
 use crate::schema::{
-    SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME, TEMP_SCHEMA_TABLE_NAME_ALT,
+    RowIdSource, SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME, TEMP_SCHEMA_TABLE_NAME_ALT,
 };
 use crate::translate::bind::BindContext;
 use crate::translate::catalog::CatalogContext;
@@ -254,7 +254,7 @@ impl SelfReference {
     /// Refuses the rowid that the qualified name `name` found where the
     /// expression cannot name it, as SQLite's lookupName does.
     fn refuse_qualified(self, column: QualifiedMatch, name: &str) -> Result<()> {
-        if !self.names_rowid() && matches!(column, QualifiedMatch::RowId) {
+        if !self.names_rowid() && matches!(column, QualifiedMatch::RowId | QualifiedMatch::NullRowId) {
             crate::bail_error!(UndefinedColumn, "no such column: {name}");
         }
         Ok(())
@@ -408,6 +408,23 @@ enum QualifiedMatch {
     /// There is no column index — the result must become an
     /// `Expr::RowId`, not an `Expr::Column`.
     RowId,
+    /// `<id>` named the rowid of a view or a subquery, which is NULL.
+    NullRowId,
+}
+
+impl QualifiedMatch {
+    /// The rowid that is read from `source`, if there is one.
+    fn row_id(source: RowIdSource) -> Option<Self> {
+        match source {
+            RowIdSource::Missing => None,
+            RowIdSource::Key => Some(Self::RowId),
+            RowIdSource::Null => Some(Self::NullRowId),
+            RowIdSource::Column(col_idx) => Some(Self::Column {
+                col_idx,
+                is_rowid_alias: false,
+            }),
+        }
+    }
 }
 
 /// Resolve `<id>` against a single table reference.
@@ -421,8 +438,6 @@ enum QualifiedMatch {
 ///   * `Ok(Some(Column { .. }))` — `<id>` is a real column on `table`.
 ///   * `Ok(Some(RowId))` — `<id>` is a rowid alias on a rowid btree.
 ///   * `Ok(None)` — `<id>` is not present on this ref.
-///   * `Err(_)` — `<id>` is a rowid alias but the btree has no rowid
-///     (definitively invalid; reported as "no such column: <id>" per SQLite).
 fn resolve_qualified_on_ref(
     dialect: &dyn crate::Dialect,
     table: &Table,
@@ -441,24 +456,13 @@ fn resolve_qualified_on_ref(
         }));
     }
 
-    match table {
-        Table::BTree(btree) => {
-            if parse_row_id(dialect, normalized_id, internal_id, || false)?.is_some() {
-                if !btree.has_rowid {
-                    crate::bail_error!(UndefinedColumn, "no such column: {}", normalized_id);
-                }
-                return Ok(Some(QualifiedMatch::RowId));
-            }
-        }
-        Table::Virtual(_) => {
-            if parse_row_id(dialect, normalized_id, internal_id, || false)?.is_some() {
-                return Ok(Some(QualifiedMatch::RowId));
-            }
-        }
-        _ => {}
-    }
-
-    Ok(None)
+    let row_id = find_row_id(
+        dialect,
+        normalized_id,
+        &mut 0,
+        std::iter::once((internal_id, table)),
+    )?;
+    Ok(row_id.and_then(|(_, source)| QualifiedMatch::row_id(source)))
 }
 
 /// The result of one qualified-name search in one table reference.
@@ -1027,6 +1031,7 @@ fn self_table_references(
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
+            read_columns: None,
             namespace,
             indexed: None,
             plan_estimate: None,
@@ -2174,6 +2179,7 @@ fn bind_set_returning_call(
             using: Vec::new(),
             no_reorder: true,
             lateral: false,
+            was_outer: false,
         });
     }
     let table = scan.internal_id;
@@ -2964,6 +2970,7 @@ fn bind_id(
     // The key borrows the name when the name is already in key form.
     let normalized_id = resolver.schema().ident_rules().key(id.as_str());
 
+    let mut tables_with_row_id = 0;
     let alias = find_result_column_by_alias(
         resolver.schema().ident_rules(),
         scope.aliases,
@@ -2988,32 +2995,20 @@ fn bind_id(
 
         // No real column matched. SQLite tries rowid names before outer scopes.
         let names_rowid = scope.self_reference.is_none_or(SelfReference::names_rowid);
-        for joined_table in joined_tables.iter().filter(|_| names_rowid) {
-            if let Table::BTree(btree) = &joined_table.table {
-                if let Some(row_id_expr) = parse_row_id(
-                    &*resolver.catalog.dialect,
-                    &normalized_id,
-                    joined_tables[0].internal_id,
-                    || joined_tables.len() != 1,
-                )? {
-                    if !btree.has_rowid {
-                        crate::bail_error!(UndefinedColumn, "no such column: {}", id.as_str());
-                    }
-                    referenced_tables.select_rowid(joined_tables[0].internal_id);
-                    *expr = row_id_expr;
-                    return Ok(WalkControl::Continue);
-                }
-            } else if let Table::Virtual(_) = &joined_table.table {
-                if let Some(row_id_expr) = parse_row_id(
-                    &*resolver.catalog.dialect,
-                    &normalized_id,
-                    joined_tables[0].internal_id,
-                    || joined_tables.len() != 1,
-                )? {
-                    referenced_tables.select_rowid(joined_tables[0].internal_id);
-                    *expr = row_id_expr;
-                    return Ok(WalkControl::Continue);
-                }
+        let with_row_ids = joined_tables
+            .iter()
+            .filter(|table| names_rowid && !excluded.contains(&table.internal_id))
+            .map(|table| (table.internal_id, &table.table));
+        let row_id = find_row_id(
+            &*resolver.catalog.dialect,
+            &normalized_id,
+            &mut tables_with_row_id,
+            with_row_ids,
+        )?;
+        if let Some((table_id, source)) = row_id {
+            if let Some(column) = QualifiedMatch::row_id(source) {
+                bind_qualified_name(expr, referenced_tables, table_id, column);
+                return Ok(WalkControl::Continue);
             }
         }
     }
@@ -3058,9 +3053,24 @@ fn bind_id(
     //
     // Ambiguity is only checked within the same scope depth. Once a match
     // is found at depth N, deeper scopes (N+1, N+2, ...) are not checked.
-    if let Some((resolved_column, alias_depth)) =
-        resolve_unqualified_outer_name(referenced_tables, scope, &normalized_id, resolver)?
+    if let Some((outer_name, alias_depth)) =
+        resolve_unqualified_outer_name(
+            referenced_tables,
+            scope,
+            &normalized_id,
+            tables_with_row_id,
+            resolver,
+        )?
     {
+        let resolved_column = match outer_name {
+            OuterName::Column(column) => column,
+            OuterName::RowId(table_id, source) => {
+                if let Some(column) = QualifiedMatch::row_id(source) {
+                    bind_qualified_name(expr, referenced_tables, table_id, column);
+                }
+                return Ok(WalkControl::Continue);
+            }
+        };
         *expr = resolved_column.expr;
         for (table_id, column_index) in resolved_column.source_columns {
             referenced_tables.mark_column_used(table_id, column_index);
@@ -4448,6 +4458,14 @@ fn clause_refused_by_parser(has_over: bool, has_order_by: bool) -> Option<Aggreg
     (has_over && has_order_by).then_some(AggregateClause::OrderBy)
 }
 
+/// What an unqualified name reads of an enclosing query.
+enum OuterName {
+    /// A column, or the value of an alias.
+    Column(ResolvedColumn),
+    /// The row id of a table.
+    RowId(TableInternalId, RowIdSource),
+}
+
 /// Bind an unqualified name to a column or an alias of an enclosing query,
 /// nearest query first. In one query the tables come before the aliases, as in
 /// SQLite's lookupName walking the NameContext chain.
@@ -4463,8 +4481,9 @@ fn resolve_unqualified_outer_name(
     table_references: &mut TableReferences,
     scope: &BindScope<'_>,
     column_name: &str,
+    mut tables_with_row_id: usize,
     resolver: &Resolver<'_>,
-) -> Result<Option<(ResolvedColumn, Option<usize>)>> {
+) -> Result<Option<(OuterName, Option<usize>)>> {
     let outer_refs = table_references.outer_query_refs();
     let deepest_table = outer_refs.iter().map(|r| r.scope_depth).max();
     let queries_named = scope.queries_named();
@@ -4500,7 +4519,19 @@ fn resolve_unqualified_outer_name(
                     (outer_ref.internal_id, &outer_ref.table, column_index)
                 },
             ));
-            return Ok(Some((column, None)));
+            return Ok(Some((OuterName::Column(column), None)));
+        }
+        let with_row_ids = tables
+            .iter()
+            .map(|outer_ref| (outer_ref.internal_id, &outer_ref.table));
+        let row_id = find_row_id(
+            &*resolver.catalog.dialect,
+            column_name,
+            &mut tables_with_row_id,
+            with_row_ids,
+        )?;
+        if let Some((table_id, source)) = row_id {
+            return Ok(Some((OuterName::RowId(table_id, source), None)));
         }
         if let Some(clause) = enclosing_clause {
             if let Some(result_column) = find_result_column_by_alias(
@@ -4510,7 +4541,7 @@ fn resolve_unqualified_outer_name(
             ) {
                 let value =
                     outer_result_column_value(table_references, result_column, column_name)?;
-                return Ok(Some((value, Some(scope_depth + 1))));
+                return Ok(Some((OuterName::Column(value), Some(scope_depth + 1))));
             }
         }
         enclosing_clause = enclosing_clause.and_then(|clause| clause.parent);
@@ -4937,6 +4968,7 @@ fn bind_qualified_name(
             table_references.mark_rowid_referenced(table_id);
             table_references.select_rowid(table_id);
         }
+        QualifiedMatch::NullRowId => *expr = Expr::Literal(ast::Literal::Null),
     }
 }
 

@@ -170,6 +170,8 @@ pub struct Resolver<'a> {
     /// literals (SQLite's DQS misfeature) in DML statements.
     pub(super) dqs_dml: DoubleQuotedDml,
     pub(super) automatic_index: bool,
+    /// What LIKE and GLOB do, for a search with an index.
+    pub(super) like_rules: crate::LikeRules,
     /// Whether `PRAGMA defer_foreign_keys` is on for the connection.
     pub(super) defer_foreign_keys: bool,
     #[cfg(feature = "simulator")]
@@ -440,6 +442,7 @@ impl<'a> Resolver<'a> {
             self_table_scope: RefCell::new(None),
             dqs_dml,
             automatic_index: true,
+            like_rules: crate::LikeRules::AnyCase,
             defer_foreign_keys: false,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: crate::SubqueryUnnestingMode::Auto,
@@ -533,6 +536,7 @@ impl<'a> Resolver<'a> {
             self_table_scope: RefCell::new(self.self_table_scope.borrow().clone()),
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
+            like_rules: self.like_rules,
             defer_foreign_keys: self.defer_foreign_keys,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
@@ -557,6 +561,7 @@ impl<'a> Resolver<'a> {
             self_table_scope: RefCell::new(self.self_table_scope.borrow().clone()),
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
+            like_rules: self.like_rules,
             defer_foreign_keys: self.defer_foreign_keys,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,

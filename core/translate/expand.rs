@@ -12,6 +12,7 @@
 //! names are bound later with the other clauses of the SELECT core.
 
 use crate::namespace::NamespaceRef;
+use crate::schema::RowIdSource;
 use crate::sync::{Arc, Mutex};
 use crate::translate::bind::BindContext;
 use crate::turso_assert;
@@ -29,7 +30,10 @@ use super::{
         OutputColumnNames, Plan, QueryDestination, ResolvedColumn, ResultSetColumn, Scan,
         SubqueryOrigin, TableReferences, WhereTerm, WhereTermOrigin,
     },
-    planner::{break_predicate_at_and_boundaries, parse_limit},
+    planner::{
+        between_ends, break_predicate_at_and_boundaries, mark_between_ends, parse_limit,
+        rewrite_between_exprs,
+    },
     select::{bind_select, bind_select_arms},
 };
 use crate::ast::{
@@ -1517,6 +1521,7 @@ pub(super) fn function_scan_table(
         col_used_mask: ColumnUsedMask::default(),
         column_use_counts: Vec::new(),
         expression_index_usages: Vec::new(),
+        read_columns: None,
         namespace: NamespaceRef::root_of(crate::MAIN_DB_ID),
         indexed: None,
         plan_estimate: None,
@@ -1570,12 +1575,14 @@ fn parse_subquery_table(
     let ast::SelectTable::Select {
         alias: maybe_alias,
         lateral,
+        stands_for_table,
         ..
     } = &mut *table
     else {
         unreachable!("the table is a subquery");
     };
     let maybe_alias = maybe_alias.take();
+    let stands_for_table = *stands_for_table;
     let lateral = *lateral && !table_references.joined_tables().is_empty();
     let subplan = bind_subquery_table(
         table,
@@ -1586,7 +1593,15 @@ fn parse_subquery_table(
         from_scope,
         connection,
     )?;
-    add_subquery_table(subplan, maybe_alias, table_references, resolver, binder)
+    add_subquery_table(subplan, maybe_alias, table_references, resolver, binder)?;
+    if let Some(Table::FromClauseSubquery(subquery)) = table_references
+        .joined_tables_mut()
+        .last_mut()
+        .map(|added| &mut added.table)
+    {
+        Arc::make_mut(subquery).stands_for_table = stands_for_table;
+    }
+    Ok(())
 }
 
 /// Binds the query of a subquery table in a FROM clause. It takes the table
@@ -1802,6 +1817,8 @@ fn add_join_group_table(
             result_columns_start_reg: None,
             materialized_cursor_id: None,
             cte: None,
+            is_view: false,
+            stands_for_table: false,
             rules: resolver.schema().ident_rules(),
         },
     );
@@ -1869,7 +1886,11 @@ fn parenthesized_join_output_columns(
         let database_id = matches!(source_table.table, Table::BTree(_) | Table::Virtual(_))
             .then_some(source_table.namespace.database_id);
         let source_join_columns = source_table.table.parenthesized_join_columns();
+        let row_id_source = source_table.table.row_id_source(&resolver.facts().names);
         for (column_index, column) in source_table.columns().iter().enumerate() {
+            if row_id_source == RowIdSource::Column(column_index) {
+                continue;
+            }
             let column_name = column.name.as_str();
             let mut join_column = match source_join_columns {
                 // SQLite does not copy rowid entries through a second join group.
@@ -1901,22 +1922,30 @@ fn parenthesized_join_output_columns(
             used_columns.push((source_table.internal_id, column_index));
         }
 
-        if !source_table.table.has_rowid() {
-            continue;
-        }
+        let row_id = match row_id_source {
+            RowIdSource::Missing => continue,
+            RowIdSource::Null => Expr::Literal(ast::Literal::Null),
+            RowIdSource::Key => Expr::RowId {
+                database: None,
+                table: source_table.internal_id,
+            },
+            RowIdSource::Column(column) => {
+                used_columns.push((source_table.internal_id, column));
+                Expr::Column {
+                    database: None,
+                    table: source_table.internal_id,
+                    column,
+                    is_rowid_alias: false,
+                }
+            }
+        };
         // SQLite uses the first rowid alias that is not a declared column.
         let row_id_names = resolver.facts().names.row_id_names;
         if let Some(rowid_name) = row_id_names
             .iter()
             .find(|name| source_table.table.get_column_by_name(name).is_none())
         {
-            result_columns.push(parenthesized_join_result_column(
-                Expr::RowId {
-                    database: None,
-                    table: source_table.internal_id,
-                },
-                rowid_name,
-            ));
+            result_columns.push(parenthesized_join_result_column(row_id, rowid_name));
             join_columns.push(ParenthesizedJoinColumn {
                 source: ParenthesizedJoinColumnSource::RowId {
                     database_id,
@@ -2323,6 +2352,7 @@ fn add_recursive_input_table(
         col_used_mask: ColumnUsedMask::default(),
         column_use_counts: Vec::new(),
         expression_index_usages: Vec::new(),
+        read_columns: None,
         namespace: NamespaceRef::root_of(crate::MAIN_DB_ID),
         indexed: None,
         plan_estimate: None,
@@ -2411,6 +2441,7 @@ fn add_schema_table(
         col_used_mask: ColumnUsedMask::default(),
         column_use_counts: Vec::new(),
         expression_index_usages: Vec::new(),
+        read_columns: None,
         namespace,
         indexed,
         plan_estimate: None,
@@ -2551,6 +2582,9 @@ fn add_view_table(
         resolver,
     )?;
     joined_table.has_alias = has_alias;
+    if let Table::FromClauseSubquery(subquery) = &mut joined_table.table {
+        Arc::make_mut(subquery).is_view = true;
+    }
     table_references.add_joined_table(joined_table);
     Ok(())
 }
@@ -2638,6 +2672,7 @@ fn add_materialized_view_table(
         col_used_mask: ColumnUsedMask::default(),
         column_use_counts: Vec::new(),
         expression_index_usages: Vec::new(),
+        read_columns: None,
         namespace,
         indexed: None,
         plan_estimate: None,
@@ -2848,9 +2883,14 @@ fn plan_join_constraint(
 
     if let Some(constraint) = constraint {
         match constraint {
-            ast::JoinConstraint::On(expr) => {
+            ast::JoinConstraint::On(mut expr) => {
                 let start_idx = out_where_clause.len();
+                if !resolver.typing.has_typer() {
+                    rewrite_between_exprs(&mut expr, Some(resolver))?;
+                }
+                let between = between_ends(&expr);
                 break_predicate_at_and_boundaries(*expr, out_where_clause);
+                mark_between_ends(&mut out_where_clause[start_idx..], &between);
                 for predicate in out_where_clause[start_idx..].iter_mut() {
                     predicate.origin = WhereTermOrigin::Join(join_origin);
                 }
@@ -2922,6 +2962,8 @@ fn plan_join_constraint(
                         expr,
                         origin: WhereTermOrigin::Join(join_origin),
                         consumed: false,
+                        source: Default::default(),
+                        merge: 0,
                     });
                 }
                 using = distinct_names;
@@ -2944,6 +2986,7 @@ fn plan_join_constraint(
         using,
         no_reorder: is_cross,
         lateral: lateral_reference.is_some(),
+        was_outer: false,
     });
 
     Ok(())

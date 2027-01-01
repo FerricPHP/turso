@@ -21,7 +21,7 @@ use crate::schema::{
 use crate::sync::Arc;
 use crate::translate::expression_index::selected_expression_index;
 use crate::translate::plan::{NameSource, Operation, ResultSetColumn, Search};
-use crate::translate::planner::parse_row_id;
+use crate::translate::planner::find_row_id;
 use crate::util::{
     exprs_are_equivalent, normalize_ident, parse_negated_numeric_literal, parse_numeric_literal,
 };

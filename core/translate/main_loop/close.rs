@@ -420,6 +420,7 @@ fn emit_unmatched_right_rows(
             // the first cursor at its end.
             program.emit_insn(Insn::VOpen {
                 cursor_id: table_cursor_id,
+                db: table.namespace.database_id,
             });
         }
         Table::FromClauseSubquery(subquery) if subquery.materialized_cursor_id.is_some() => {}
@@ -453,6 +454,9 @@ fn emit_unmatched_right_rows(
     // This includes table-function arguments and values used by a seek.
     for (subquery, operation_uses_subquery) in &mut copied_subqueries {
         if *operation_uses_subquery {
+            if let SubqueryType::In { cursor_id, .. } = &subquery.query_type {
+                program.loop_reads_in_subquery(*cursor_id);
+            }
             emit_unmatched_rows_subquery(
                 program,
                 &t_ctx.resolver,

@@ -4,6 +4,7 @@ use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::emit_jump_if_other_spelling;
 
 use crate::ast;
+use crate::translate::integrity_check::place_of_primary_key;
 use crate::{
     bail_error,
     function::{Func, FuncCtx, ScalarFunc},
@@ -112,7 +113,8 @@ fn collect_all_tables_in_db(
 ) -> Vec<AnalyzeTarget> {
     resolver.with_schema(namespace.database_id, |schema| {
         schema
-            .tables(namespace.id)
+            .tables_as_listed(namespace.id)
+            .into_iter()
             .filter_map(|table| {
                 let name = table.name();
                 if RESERVED_TABLE_PREFIXES.iter().any(|prefix| {
@@ -414,7 +416,9 @@ pub(super) fn translate_analyze(
                 if !target_table.has_rowid {
                     // The table is the index of its PRIMARY KEY, and its row in
                     // sqlite_stat1 has the name of the table for the index too.
-                    indexes.push(Arc::new(target_table.primary_key_index()?));
+                    let names = indexes.iter().map(|index| index.name.as_str());
+                    let place = place_of_primary_key(names);
+                    indexes.insert(place, Arc::new(target_table.primary_key_index()?));
                 }
                 indexes
             }

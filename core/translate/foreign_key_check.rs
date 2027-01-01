@@ -87,7 +87,7 @@ fn children_of_table(
 fn children_of_all_tables(schema: &Schema) -> Result<Vec<ChildToCheck>> {
     let mut children = vec![];
     for namespace_id in schema.namespace_ids() {
-        for table in schema.tables(namespace_id) {
+        for table in schema.tables_as_listed(namespace_id) {
             let Table::BTree(table) = table.as_ref() else {
                 continue;
             };

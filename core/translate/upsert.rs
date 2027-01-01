@@ -215,6 +215,7 @@ pub(super) fn resolve_upsert_target(
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
+            read_columns: None,
             namespace,
             indexed: None,
             plan_estimate: None,

@@ -3,14 +3,16 @@
 
 use crate::connection::Connection;
 use crate::namespace::NamespaceId;
+use crate::schema::unsound::UnsoundRow;
 use crate::schema::{
     Schema, SchemaRowsPart, Sequence, SequencesByNamespace, StoredBindFailure,
     UnbuiltViewsAndIndexes,
 };
 use crate::statement::StatementOrigin;
 use crate::sync::Arc;
-use crate::types::{IOResult, IOResultOr};
+use crate::types::{AsValueRef, IOResult, IOResultOr};
 use crate::vdbe::Row;
+use crate::IOExt as _;
 use crate::{turso_assert, LimboError, Result, Statement};
 use std::collections::VecDeque;
 
@@ -318,6 +320,26 @@ impl LoadStep for SchemaRows {
                 .qualifiers
                 .database_id(&crate::util::normalize_ident(self.conn.ident_rules(), name))
         };
+        let dialect = self.conn.db.dialect();
+        if dialect.facts().schema.keeps_unsound_schemas {
+            let value = |column| {
+                let value = row.get_values().nth(column);
+                let value = value.ok_or_else(|| LimboError::Corrupt("a schema row".into()));
+                value.map(|value| value.as_value_ref())
+            };
+            let of_row = UnsoundRow::read(value)?;
+            let pager = self.conn.pager.load();
+            let pages = pager.io.block(|| pager.with_header(|h| h.database_size))?;
+            Schema::try_make_mut(&mut load.schema)?.add_unsound_row(
+                &of_row,
+                pages.get(),
+                &self.conn.syms.read(),
+                unbuilt,
+                &attached_database_id,
+                dialect.as_ref(),
+            );
+            return Ok(());
+        }
         let ty = row.get::<&str>(0)?;
         let name = row.get::<&str>(1)?;
         let table_name = row.get::<&str>(2)?;
@@ -326,7 +348,6 @@ impl LoadStep for SchemaRows {
         if !self.part.has(self.conn.db.dialect().as_ref(), ty, name) {
             return Ok(());
         }
-        let dialect = self.conn.db.dialect();
         dialect.catalog().add_stored_row(
             Schema::try_make_mut(&mut load.schema)?,
             &crate::dialect::StoredSchemaRow {
@@ -607,8 +628,7 @@ impl LoadStep for ViewsAndIndexes {
             .take()
             .expect("views and indexes are built once");
         let dialect = self.conn.db.dialect();
-        dialect.catalog().build_views_and_indexes(
-            Schema::try_make_mut(&mut load.schema)?,
+        Schema::try_make_mut(&mut load.schema)?.build_loaded(
             &dialect,
             &self.conn.syms.read(),
             unbuilt,

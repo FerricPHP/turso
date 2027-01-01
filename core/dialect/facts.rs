@@ -66,6 +66,14 @@ pub struct NameFacts {
     /// column gets the first of these names that the table does not declare as a column.
     pub row_id_names: &'static [&'static str],
 
+    /// Whether a view and a subquery in FROM have a row id, which is NULL. SQLite answers true
+    /// if it is built with SQLITE_ALLOW_ROWID_IN_VIEW.
+    pub views_have_a_row_id: bool,
+
+    /// Whether the row id of two tables is no column, and not an ambiguous one. Example:
+    /// `SELECT rowid FROM t, u` fails with `no such column: rowid` in SQLite before 3.47.
+    pub row_id_of_two_tables_is_missing: bool,
+
     /// Whether NATURAL JOIN and USING match the hidden rowid columns of parenthesized joins.
     /// Example: in SQLite, `x JOIN (a JOIN b) NATURAL JOIN (c JOIN d)` has the join condition
     /// `a.rowid = c.rowid`. PostgreSQL matches only the columns that `*` expands to.
@@ -257,6 +265,11 @@ pub struct SchemaFacts {
     /// mode answers false: then the schema of a database, also of an attached one, holds what
     /// SQLite's would.
     pub autoincrement_has_backing_table: bool,
+
+    /// Whether a stored schema that is not sound is read as far as it is, with the fault in
+    /// [crate::schema::Schema::malformed], and not refused. The frontend then has to refuse the
+    /// statements that need the schema, as SQLite does.
+    pub keeps_unsound_schemas: bool,
 }
 
 /// The answers of SQLite.
@@ -269,6 +282,8 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         cte_body_sees_queries_around_its_use: true,
         plain_with_query_sees_itself_and_later_queries: true,
         row_id_names: &["_ROWID_", "ROWID", "OID"],
+        views_have_a_row_id: false,
+        row_id_of_two_tables_is_missing: false,
         parenthesized_join_names_row_ids: true,
         binding_stops_at_first_error: false,
     },
@@ -307,6 +322,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
     },
     schema: SchemaFacts {
         autoincrement_has_backing_table: true,
+        keeps_unsound_schemas: false,
         supports_namespaces: false,
         catalog_namespace_name: None,
         default_namespaces: &[],

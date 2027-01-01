@@ -3,7 +3,7 @@ use super::{
     expr::{for_each_outer_read, walk_expr, walk_expr_mut},
     plan::{
         Aggregate, Distinctness, EvalAt, JoinInfo, JoinOrderMember, JoinOrigin, Operation,
-        ResultSetColumn, TableReferences, WhereTerm, WhereTermOrigin,
+        ResultSetColumn, TableReferences, TermSource, WhereTerm, WhereTermOrigin,
     },
 };
 use crate::ast::{self, Expr, Over, TableInternalId};
@@ -23,6 +23,7 @@ use crate::translate::{
 use crate::{
     ast::Limit,
     function::Func,
+    schema::RowIdSource,
     util::{exprs_are_equivalent, normalize_ident},
     Result,
 };
@@ -674,7 +675,10 @@ pub(super) fn parse_where(
             binder,
             connection,
         )?;
+        let between = between_ends(&where_expr);
+        let first = out_where_clause.len();
         break_predicate_at_and_boundaries(*where_expr, out_where_clause);
+        mark_between_ends(&mut out_where_clause[first..], &between);
     }
     Ok(())
 }
@@ -843,6 +847,11 @@ pub(super) fn rewrite_between_exprs(
                     ),
                     ast::Operator::And,
                 )
+            };
+            // The parentheses tell between_ends() that this was one condition.
+            let upper = match combine_op {
+                ast::Operator::And => Expr::Parenthesized(vec![Box::new(upper)]),
+                _ => upper,
             };
             *e = Expr::Binary(Box::new(lower), combine_op, Box::new(upper));
         }
@@ -1240,6 +1249,8 @@ pub(super) fn append_vtab_predicates_to_where_clause(
             expr,
             origin: WhereTermOrigin::TableFunction(join),
             consumed: false,
+            source: Default::default(),
+            merge: 0,
         });
     }
     Ok(())
@@ -1280,6 +1291,47 @@ pub(super) fn break_predicate_at_and_boundaries<T: From<Expr>>(
     push_and_parts(predicate, out_predicates);
 }
 
+/// Of each part that [break_predicate_at_and_boundaries] makes of `predicate`, whether it is the
+/// second comparison of a BETWEEN ([rewrite_between_exprs]).
+pub(super) fn between_ends(predicate: &Expr) -> Vec<bool> {
+    fn add(predicate: &Expr, ends: &mut Vec<bool>) {
+        match predicate {
+            Expr::Binary(left, ast::Operator::And, right) => {
+                add(left, ends);
+                add(right, ends);
+                if is_between(left, right) {
+                    *ends.last_mut().expect("the right side has a part") = true;
+                }
+            }
+            Expr::Parenthesized(exprs) if exprs.len() == 1 => add(&exprs[0], ends),
+            _ => ends.push(false),
+        }
+    }
+    fn is_between(lower: &Expr, upper: &Expr) -> bool {
+        let Expr::Parenthesized(upper) = upper else {
+            return false;
+        };
+        match (lower, upper.first().map(|upper| &**upper)) {
+            (
+                Expr::Binary(a, ast::Operator::GreaterEquals, _),
+                Some(Expr::Binary(b, ast::Operator::LessEquals, _)),
+            ) => a == b,
+            _ => false,
+        }
+    }
+    let mut ends = Vec::new();
+    add(predicate, &mut ends);
+    ends
+}
+
+pub(super) fn mark_between_ends(terms: &mut [WhereTerm], ends: &[bool]) {
+    for (term, ends_between) in terms.iter_mut().zip(ends) {
+        if *ends_between {
+            term.source = TermSource::EndOfBetween;
+        }
+    }
+}
+
 /// The number of parts that [push_and_parts] makes of `predicate`.
 fn count_and_parts(predicate: &Expr) -> usize {
     match predicate {
@@ -1311,31 +1363,36 @@ fn push_and_parts<T: From<Expr>>(predicate: Expr, out_predicates: &mut Vec<T>) {
     }
 }
 
-pub(super) fn parse_row_id<F>(
+/// The table of `tables` whose row id the name `name` reads, and where it is, if one table
+/// has a row id. That of two tables is ambiguous. `seen` counts the tables with a row id, also
+/// those of the queries that were searched before.
+pub(super) fn find_row_id<'a>(
     dialect: &dyn crate::Dialect,
-    column_name: &str,
-    table_id: TableInternalId,
-    fn_check: F,
-) -> Result<Option<Expr>>
-where
-    F: FnOnce() -> bool,
-{
-    if names_row_id(dialect, column_name) {
-        if fn_check() {
-            return Err(
-                dialect.refusal_error(crate::dialect::Refusal::AmbiguousColumn {
-                    table: None,
-                    column: column_name,
-                }),
-            );
-        }
-
-        return Ok(Some(Expr::RowId {
-            database: None, // TODO: support different databases
-            table: table_id,
-        }));
+    name: &str,
+    seen: &mut usize,
+    tables: impl Iterator<Item = (TableInternalId, &'a crate::schema::Table)>,
+) -> Result<Option<(TableInternalId, RowIdSource)>> {
+    if !names_row_id(dialect, name) {
+        return Ok(None);
     }
-    Ok(None)
+    let names = &dialect.facts().names;
+    let mut with_row_id = tables
+        .map(|(id, table)| (id, table.row_id_source(names)))
+        .filter(|(_, source)| *source != RowIdSource::Missing);
+    let found = with_row_id.next();
+    *seen += usize::from(found.is_some()) + with_row_id.count();
+    if *seen <= 1 {
+        return Ok(found);
+    }
+    if names.row_id_of_two_tables_is_missing {
+        return Ok(None);
+    }
+    Err(
+        dialect.refusal_error(crate::dialect::Refusal::AmbiguousColumn {
+            table: None,
+            column: name,
+        }),
+    )
 }
 
 /// Whether `name` reads the rowid of a table that has no column with that name.

@@ -290,10 +290,13 @@ impl InitLoop {
                             }
                         };
                         if is_write && tbl.readonly() && !allow_dbpage_write {
-                            return Err(crate::LimboError::ReadOnly);
+                            crate::bail_parse_error!("table {} may not be modified", tbl.name);
                         }
                         if let Some(cursor_id) = table_cursor_id {
-                            program.emit_insn(Insn::VOpen { cursor_id });
+                            program.emit_insn(Insn::VOpen {
+                                cursor_id,
+                                db: table.namespace.database_id,
+                            });
                             if is_write && !allow_dbpage_write {
                                 program.emit_insn(Insn::VBegin { cursor_id });
                             }

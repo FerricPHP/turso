@@ -401,7 +401,8 @@ pub struct AlterColumnData {
 #[derive(Debug, Clone)]
 pub struct IntegrityCkData {
     pub db: usize,
-    pub(crate) max_errors: usize,
+    /// How many more errors are reported; a check that finds several takes them from it.
+    pub(crate) remaining_errors_register: usize,
     pub(crate) roots: Vec<i64>,
     pub(crate) dropped_roots: Vec<i64>,
     pub(crate) message_register: usize,
@@ -1024,6 +1025,8 @@ pub enum Insn {
     /// Open a cursor for a virtual table.
     VOpen {
         cursor_id: CursorID,
+        /// The database whose schema has the table.
+        db: usize,
     },
 
     /// Create a new virtual table.
@@ -1101,7 +1104,7 @@ pub enum Insn {
         pc_if_empty: BranchOffset,
     },
 
-    /// Jump if the value is NULL or has type `value_type`. The value is the
+    /// Jump if the value has one of the `types`. The value is the
     /// one in `reg`, except when `column` names a cursor and a record column
     /// that the cursor's current row stores: then the serial type in the
     /// record header gives the type, as in SQLite's OP_IsType. A NaN REAL
@@ -1110,7 +1113,8 @@ pub enum Insn {
         reg: usize,
         column: Option<(CursorID, usize)>,
         target_pc: BranchOffset,
-        value_type: crate::types::ValueType,
+        /// The types of [StorageTypes] that are right.
+        types: u8,
     },
 
     TypeCheck {
@@ -2168,6 +2172,15 @@ pub enum Insn {
         record_reg: usize,
         num_regs: usize,
     },
+    /// Jump to target_pc if the index has an entry that is equal to the registers, and go to
+    /// that entry. This is for a check of the index, whose entries can be in another order than
+    /// they have to be: it finds what SQLite finds then.
+    FoundEntry {
+        cursor_id: CursorID,
+        target_pc: BranchOffset,
+        record_reg: usize,
+        num_regs: usize,
+    },
     /// Search for record in the index cusor, if any entry for which the key is a prefix exists
     /// is a no-op, otherwise go to target_pc
     /// Example =>
@@ -2705,6 +2718,7 @@ impl InsnVariants {
             InsnVariants::Once => execute::op_once,
             InsnVariants::ResetOnce => execute::op_reset_once,
             InsnVariants::Found | InsnVariants::NotFound => execute::op_found,
+            InsnVariants::FoundEntry => execute::op_found_entry,
             InsnVariants::Affinity => execute::op_affinity,
             InsnVariants::IdxDelete => execute::op_idx_delete,
             InsnVariants::Count => execute::op_count,

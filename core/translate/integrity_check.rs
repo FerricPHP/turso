@@ -1,6 +1,6 @@
 use crate::alloc::Arc;
 use crate::ast::{self, TableInternalId};
-use crate::namespace::NamespaceRef;
+use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::Column;
 use crate::translate::collate::CollationSeq;
 use crate::translate::expr::{emit_stored_column, emit_table_column};
@@ -16,6 +16,7 @@ use crate::{
         plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
     },
     vdbe::{
+        affinity::Affinity,
         builder::{CursorKey, CursorType, ProgramBuilder},
         insn::{CmpInsFlags, Insn, IntegrityCkData},
         BranchOffset, CursorID,
@@ -23,7 +24,7 @@ use crate::{
     HashSet,
 };
 use crate::{
-    types::{KeyInfo, StrictType},
+    types::{KeyInfo, StrictType, ValueType},
     Result,
 };
 use compact_str::CompactString;
@@ -46,83 +47,126 @@ struct BoundIntegrityIndex {
     unique_nullable: Vec<bool>,
 }
 
-/// Translate PRAGMA integrity_check.
+/// What PRAGMA integrity_check or PRAGMA quick_check is to check.
+pub(super) struct IntegrityCheckOf {
+    /// The database, or None for all.
+    pub(super) database: Option<usize>,
+    /// The only table to check, if there is one.
+    pub(super) table: Option<String>,
+    pub(super) max_errors: usize,
+    pub(super) quick: bool,
+}
+
+/// Translates PRAGMA integrity_check and PRAGMA quick_check.
 pub(super) fn translate_integrity_check(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
-    database_id: usize,
-    max_errors: usize,
+    what: &IntegrityCheckOf,
     connection: &crate::Connection,
 ) -> crate::Result<()> {
-    translate_integrity_check_impl(
-        program,
-        resolver,
-        database_id,
-        max_errors,
-        false,
-        connection,
-    )
-}
-
-/// Translate PRAGMA quick_check.
-pub(super) fn translate_quick_check(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    database_id: usize,
-    max_errors: usize,
-    connection: &crate::Connection,
-) -> crate::Result<()> {
-    translate_integrity_check_impl(program, resolver, database_id, max_errors, true, connection)
-}
-
-fn translate_integrity_check_impl(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    database_id: usize,
-    max_errors: usize,
-    quick: bool,
-    connection: &crate::Connection,
-) -> crate::Result<()> {
-    match connection.mv_store_for_db(database_id) {
-        Some(mv_store) => {
-            // Integrity checks read the target's physical file. Its root pages match the
-            // shared MVCC schema, not a connection's potentially older transaction snapshot.
-            // Row checks read through the transaction, so they only cover the objects that
-            // this transaction can still see.
-            let file_schema = connection.clone_shared_schema(database_id);
-            resolver.with_schema(database_id, |connection_schema| {
+    let databases: Vec<usize> = match what.database {
+        Some(database) => vec![database],
+        None => connection
+            .list_all_databases()
+            .into_iter()
+            .map(|(database, ..)| database)
+            .collect(),
+    };
+    if let Some(name) = &what.table {
+        let has_it = |database: &usize| {
+            resolver.with_schema(*database, |schema| {
+                schema.get_table(NamespaceId::ROOT, name).is_some()
+                    || schema.get_view(NamespaceId::ROOT, name).is_some()
+            })
+        };
+        if !databases.iter().any(has_it) {
+            let refusal = crate::dialect::Refusal::MissingRelation { name };
+            return Err(resolver.catalog.dialect.refusal_error(refusal));
+        }
+    }
+    let registers = Registers::init(program, what.max_errors);
+    let mut is_found = false;
+    for database in databases {
+        // Only the first database that has the table is checked.
+        if is_found && what.table.is_some() {
+            break;
+        }
+        is_found = match &what.table {
+            Some(name) => resolver.with_schema(database, |schema| {
+                schema.get_table(NamespaceId::ROOT, name).is_some()
+            }),
+            None => true,
+        };
+        if !is_found {
+            continue;
+        }
+        program.begin_read_on_database(database, resolver)?;
+        match connection.mv_store_for_db(database) {
+            Some(mv_store) => {
+                // Integrity checks read the target's physical file. Its root pages match the
+                // shared MVCC schema, not a connection's potentially older transaction snapshot.
+                // Row checks read through the transaction, so they only cover the objects that
+                // this transaction can still see.
+                let file_schema = connection.clone_shared_schema(database);
+                resolver.with_schema(database, |connection_schema| {
+                    translate_integrity_check_for_schema(
+                        &file_schema,
+                        connection_schema,
+                        program,
+                        resolver,
+                        (database, what, &registers),
+                        connection,
+                        Some(mv_store.as_ref()),
+                    )
+                })?;
+            }
+            None => resolver.with_schema(database, |schema| {
                 translate_integrity_check_for_schema(
-                    &file_schema,
-                    connection_schema,
+                    schema,
+                    schema,
                     program,
                     resolver,
-                    database_id,
-                    max_errors,
-                    quick,
-                    Some(mv_store.as_ref()),
+                    (database, what, &registers),
+                    connection,
+                    None,
                 )
-            })
+            })?,
         }
-        None => resolver.with_schema(database_id, |schema| {
-            translate_integrity_check_for_schema(
-                schema,
-                schema,
-                program,
-                resolver,
-                database_id,
-                max_errors,
-                quick,
-                None,
-            )
-        }),
     }
+
+    let has_errors_label = program.allocate_label();
+    program.emit_insn(Insn::If {
+        reg: registers.had_error,
+        target_pc: has_errors_label,
+        jump_if_null: false,
+    });
+    program.emit_string8("ok".to_string(), registers.message);
+    program.emit_result_row(registers.message, 1);
+    program.preassign_label_to_next_insn(has_errors_label);
+    let column_name = if what.quick {
+        "quick_check"
+    } else {
+        "integrity_check"
+    };
+    program.add_pragma_result_column(column_name.into());
+    Ok(())
 }
 
 fn emit_integrity_result_row(program: &mut ProgramBuilder, registers: &Registers) {
+    let continue_label = program.allocate_label();
+    emit_integrity_result_row_then(program, registers, continue_label);
+    program.preassign_label_to_next_insn(continue_label);
+}
+
+/// Reports what the message register has, and goes on at `continue_label` if more errors are
+/// reported.
+fn emit_integrity_result_row_then(
+    program: &mut ProgramBuilder,
+    registers: &Registers,
+    continue_label: BranchOffset,
+) {
     program.emit_int(1, registers.had_error);
     program.emit_result_row(registers.message, 1);
-
-    let continue_label = program.allocate_label();
     program.emit_insn(Insn::IfPos {
         reg: registers.remaining_errors,
         target_pc: continue_label,
@@ -135,22 +179,25 @@ fn emit_integrity_result_row(program: &mut ProgramBuilder, registers: &Registers
         description_reg: None,
         description: CompactString::default(),
     });
-    program.preassign_label_to_next_insn(continue_label);
 }
 
-fn emit_row_missing_from_index_error(
+/// Reports `before`, the number of the row, `after` and the name of the index, and goes on at
+/// `next`.
+fn emit_row_of_index_error(
     program: &mut ProgramBuilder,
     registers: &Registers,
     row_number_reg: usize,
+    (before, after): (&str, &str),
     index_name: &str,
+    next: BranchOffset,
 ) {
-    program.emit_string8("row ".to_string(), registers.message);
+    program.emit_string8(before.to_string(), registers.message);
     program.emit_insn(Insn::Concat {
         lhs: registers.message,
         rhs: row_number_reg,
         dest: registers.message,
     });
-    program.emit_string8(" missing from index ".to_string(), registers.scratch);
+    program.emit_string8(after.to_string(), registers.scratch);
     program.emit_insn(Insn::Concat {
         lhs: registers.message,
         rhs: registers.scratch,
@@ -162,33 +209,37 @@ fn emit_row_missing_from_index_error(
         rhs: registers.scratch,
         dest: registers.message,
     });
-    emit_integrity_result_row(program, registers);
+    emit_integrity_result_row_then(program, registers, next);
 }
 
-#[expect(clippy::too_many_arguments)]
 fn translate_integrity_check_for_schema(
     schema: &Schema,
     connection_schema: &Schema,
     program: &mut ProgramBuilder,
     resolver: &Resolver,
-    database_id: usize,
-    max_errors: usize,
-    quick: bool,
+    (database_id, what, registers): (usize, &IntegrityCheckOf, &Registers),
+    connection: &crate::Connection,
     mv_store: Option<&crate::MvStore>,
 ) -> crate::Result<()> {
+    let quick = what.quick;
+    let only = what
+        .table
+        .as_ref()
+        .and_then(|name| schema.get_table(NamespaceId::ROOT, name));
     // 1) Run low-level btree/freelist/overflow verification first. This mirrors
     // SQLite's OP_IntegrityCk front-pass and can already emit corruption errors
     // before any row-by-row semantic checks run.
-    let mut root_pages = resolved_root_pages(schema, mv_store);
+    let mut root_pages = resolved_root_pages(schema, only.as_ref(), mv_store);
     let live_root_pages: HashSet<i64> = root_pages.iter().copied().collect();
-    let connection_root_pages: HashSet<i64> = resolved_root_pages(connection_schema, mv_store)
-        .into_iter()
-        .collect();
+    let connection_root_pages: HashSet<i64> =
+        resolved_root_pages(connection_schema, None, mv_store)
+            .into_iter()
+            .collect();
 
     let passive = mv_store.is_some_and(|mv_store| mv_store.uses_passive_checkpoint());
     let mut dropped_roots = Vec::new();
     for &dropped_root in &schema.dropped_root_pages {
-        if live_root_pages.contains(&dropped_root) {
+        if only.is_some() || live_root_pages.contains(&dropped_root) {
             continue;
         }
         if passive {
@@ -198,12 +249,10 @@ fn translate_integrity_check_for_schema(
         }
     }
 
-    let registers = Registers::init(program, max_errors);
-
     program.emit_insn(Insn::IntegrityCk {
         data: Box::new(IntegrityCkData {
             db: database_id,
-            max_errors,
+            remaining_errors_register: registers.remaining_errors,
             roots: root_pages,
             dropped_roots,
             message_register: registers.message,
@@ -228,7 +277,7 @@ fn translate_integrity_check_for_schema(
         rhs: registers.message,
         dest: registers.message,
     });
-    emit_integrity_result_row(program, &registers);
+    emit_integrity_result_row(program, registers);
     program.preassign_label_to_next_insn(no_structural_error_label);
 
     // 2) For each ordinary btree table, scan every row and validate:
@@ -238,12 +287,16 @@ fn translate_integrity_check_for_schema(
     //    - index cardinality cross-checks
     for (namespace, table) in schema.namespace_ids().flat_map(|namespace| {
         schema
-            .tables(namespace)
+            .tables_as_listed(namespace)
+            .into_iter()
             .map(move |table| (namespace, table))
     }) {
         let Table::BTree(btree_table) = table.as_ref() else {
             continue;
         };
+        if only.as_ref().is_some_and(|only| !Arc::ptr_eq(only, table)) {
+            continue;
+        }
 
         if btree_table.root_page <= 0 || !connection_root_pages.contains(&btree_table.root_page) {
             continue;
@@ -280,6 +333,7 @@ fn translate_integrity_check_for_schema(
                 col_used_mask: ColumnUsedMask::default(),
                 column_use_counts: Vec::new(),
                 expression_index_usages: Vec::new(),
+                read_columns: None,
                 namespace: table_namespace,
                 indexed: None,
                 plan_estimate: None,
@@ -353,23 +407,43 @@ fn translate_integrity_check_for_schema(
             value: 1,
         });
 
+        // The last column: the whole header of the record is read, and is found damaged if it is.
+        let last = btree_table
+            .columns()
+            .iter()
+            .enumerate()
+            .rfind(|(_, column)| !column.is_virtual_generated() && !column.is_rowid_alias());
+        if let Some((last, _)) = last {
+            let next = program.allocate_label();
+            program.emit_insn(Insn::IsType {
+                reg: registers.scratch,
+                column: Some((
+                    table_cursor_id,
+                    btree_table.logical_to_physical_column(last),
+                )),
+                target_pc: next,
+                types: 0,
+            });
+            program.preassign_label_to_next_insn(next);
+        }
+
         if let Some(key_registers) = key_registers {
             emit_key_order_check(
                 program,
-                &registers,
+                registers,
                 btree_table,
                 table_cursor_id,
                 key_registers,
             )?;
         }
 
-        // check for NOT NULL columns, plus all non-IPK columns in strict tables
+        // As SQLite, all columns that are NOT NULL or whose type says what their values are.
         let checked_columns = btree_table
             .columns()
             .iter()
             .enumerate()
             .filter(|(_, c)| !c.is_rowid_alias()) // nothing to check on IPK cols
-            .filter(|(_, c)| c.notnull() || btree_table.is_strict)
+            .filter(|(_, c)| c.notnull() || btree_table.is_strict || c.affinity() != Affinity::Blob)
             .collect::<Vec<_>>();
 
         for (idx, col) in &checked_columns {
@@ -391,25 +465,27 @@ fn translate_integrity_check_for_schema(
             if col.notnull() {
                 emit_notnull_check(
                     program,
-                    &registers,
+                    registers,
                     btree_table,
                     col_name,
                     col_reg,
-                    btree_table.is_strict.then_some(column_checked),
+                    Some(column_checked),
                 );
             }
-            if btree_table.is_strict {
-                // A stored column is checked by its serial type, as SQLite
-                // does: a NaN REAL reads into the register as NULL.
-                let stored_column = (!col.is_virtual_generated()).then(|| {
-                    (
-                        table_cursor_id,
-                        btree_table.logical_to_physical_column(*idx),
-                    )
-                });
+            // A stored column is checked by its serial type, as SQLite
+            // does: a NaN REAL reads into the register as NULL.
+            let stored_column = (!col.is_virtual_generated()).then(|| {
+                (
+                    table_cursor_id,
+                    btree_table.logical_to_physical_column(*idx),
+                )
+            });
+            if !btree_table.is_strict {
+                emit_loose_type_check(program, registers, btree_table, col, col_reg, stored_column);
+            } else {
                 emit_strict_type_check(
                     program,
-                    &registers,
+                    registers,
                     btree_table,
                     col,
                     col_name,
@@ -420,23 +496,34 @@ fn translate_integrity_check_for_schema(
             program.preassign_label_to_next_insn(column_checked);
         }
 
-        for check_expr in &bound_checks {
-            let check_ok = program.allocate_label();
-            // A CHECK constraint passes when it is TRUE or NULL. Only FALSE
-            // is a violation.
-            translate_check_constraint_jumps(
-                program,
-                &table_references,
-                check_expr,
-                check_ok,
-                resolver,
-            )?;
+        if !bound_checks.is_empty() && !connection.check_constraints_ignored() {
+            // One report for all CHECK constraints of the row. One passes when it is TRUE or
+            // NULL. Only FALSE is a violation.
+            let (checks_ok, check_failed) = (program.allocate_label(), program.allocate_label());
+            for check_expr in &bound_checks {
+                let next = program.allocate_label();
+                translate_check_constraint_jumps(
+                    program,
+                    &table_references,
+                    check_expr,
+                    next,
+                    resolver,
+                )?;
+                program.emit_insn(Insn::Goto {
+                    target_pc: check_failed,
+                });
+                program.preassign_label_to_next_insn(next);
+            }
+            program.emit_insn(Insn::Goto {
+                target_pc: checks_ok,
+            });
+            program.preassign_label_to_next_insn(check_failed);
             program.emit_string8(
-                format!("CHECK constraint failed in {}", btree_table.name.key()),
+                format!("CHECK constraint failed in {}", btree_table.name.as_str()),
                 registers.message,
             );
-            emit_integrity_result_row(program, &registers);
-            program.preassign_label_to_next_insn(check_ok);
+            emit_integrity_result_row(program, registers);
+            program.preassign_label_to_next_insn(checks_ok);
         }
 
         for bound_index in &bound_indexes {
@@ -533,27 +620,91 @@ fn translate_integrity_check_for_schema(
             if !quick {
                 let found_label = program.allocate_label();
                 // Verify the table row has a matching index entry (key columns + rowid).
-                program.emit_insn(Insn::Found {
+                program.emit_insn(Insn::FoundEntry {
                     cursor_id: bound_index.cursor_id,
                     target_pc: found_label,
                     record_reg: key_start_reg,
                     num_regs: bound_index.index.entry_len(),
                 });
-                //TODO these 3 registers are always used together, need to package them in a struct
-                emit_row_missing_from_index_error(
+                let name = bound_index.index.name.as_str();
+                emit_row_of_index_error(
                     program,
-                    &registers,
+                    registers,
                     row_number_reg,
-                    bound_index.index.name.as_str(),
+                    ("row ", " missing from index "),
+                    name,
+                    skip_current_index,
                 );
                 program.preassign_label_to_next_insn(found_label);
 
+                if bound_index.index.has_rowid {
+                    // The rowid has to be the last thing in the record of the index.
+                    let rowid_ok = program.allocate_label();
+                    program.emit_insn(Insn::IdxRowId {
+                        cursor_id: bound_index.cursor_id,
+                        dest: registers.scratch,
+                    });
+                    program.emit_insn(Insn::Eq {
+                        lhs: registers.scratch,
+                        rhs: row_key_reg,
+                        target_pc: rowid_ok,
+                        flags: CmpInsFlags::default(),
+                        collation: CollationSeq::for_internal_values(),
+                    });
+                    emit_row_of_index_error(
+                        program,
+                        registers,
+                        row_number_reg,
+                        ("rowid not at end-of-record for row ", " of index "),
+                        name,
+                        skip_current_index,
+                    );
+                    program.preassign_label_to_next_insn(rowid_ok);
+                }
+
+                // A column with another collation than BINARY has to have the very text of the
+                // table.
+                let (values_ok, values_differ) =
+                    (program.allocate_label(), program.allocate_label());
+                let mut has_collation = false;
+                for (i, column) in bound_index.index.columns.iter().enumerate() {
+                    if column.collation == CollationSeq::BINARY {
+                        continue;
+                    }
+                    has_collation = true;
+                    program.emit_insn(Insn::Column {
+                        cursor_id: bound_index.cursor_id,
+                        column: i,
+                        dest: registers.scratch,
+                        default: None,
+                    });
+                    program.emit_insn(Insn::Ne {
+                        lhs: registers.scratch,
+                        rhs: key_start_reg + i,
+                        target_pc: values_differ,
+                        flags: CmpInsFlags::default(),
+                        collation: CollationSeq::for_internal_values(),
+                    });
+                }
+                if has_collation {
+                    program.emit_insn(Insn::Goto {
+                        target_pc: values_ok,
+                    });
+                }
+                program.preassign_label_to_next_insn(values_differ);
+                if has_collation {
+                    emit_row_of_index_error(
+                        program,
+                        registers,
+                        row_number_reg,
+                        ("row ", " values differ from index "),
+                        name,
+                        skip_current_index,
+                    );
+                }
+                program.preassign_label_to_next_insn(values_ok);
+
                 if bound_index.index.unique {
-                    // This intentionally runs even after a "missing from index"
-                    // report above. SQLite does the same: a single corrupt row
-                    // can violate multiple invariants and each should be
-                    // independently reportable.
-                    //
                     // Uniqueness rule matches SQLite:
                     //   unique key is valid if any key column is NULL, OR
                     //   the next index entry is strictly greater on key columns.
@@ -592,7 +743,7 @@ fn translate_integrity_check_for_schema(
                         ),
                         registers.message,
                     );
-                    emit_integrity_result_row(program, &registers);
+                    emit_integrity_result_row(program, registers);
                     program.preassign_label_to_next_insn(unique_ok);
                 }
             }
@@ -608,7 +759,7 @@ fn translate_integrity_check_for_schema(
         program.preassign_label_to_next_insn(table_empty_label);
 
         for bound_index in &bound_indexes {
-            if bound_index.where_expr.is_none() {
+            if !quick {
                 let actual_count_reg = program.alloc_register();
                 program.emit_insn(Insn::Count {
                     cursor_id: bound_index.cursor_id,
@@ -631,7 +782,7 @@ fn translate_integrity_check_for_schema(
                     ),
                     registers.message,
                 );
-                emit_integrity_result_row(program, &registers);
+                emit_integrity_result_row(program, registers);
                 program.preassign_label_to_next_insn(counts_match);
             }
 
@@ -645,27 +796,14 @@ fn translate_integrity_check_for_schema(
         });
     }
 
-    let has_errors_label = program.allocate_label();
-    program.emit_insn(Insn::If {
-        reg: registers.had_error,
-        target_pc: has_errors_label,
-        jump_if_null: false,
-    });
-    program.emit_string8("ok".to_string(), registers.message);
-    program.emit_result_row(registers.message, 1);
-    program.preassign_label_to_next_insn(has_errors_label);
-
-    let column_name = if quick {
-        "quick_check"
-    } else {
-        "integrity_check"
-    };
-    program.add_pragma_result_column(column_name.into());
-
     Ok(())
 }
 
-fn resolved_root_pages(schema: &Schema, mv_store: Option<&crate::MvStore>) -> Vec<i64> {
+fn resolved_root_pages(
+    schema: &Schema,
+    only: Option<&Arc<Table>>,
+    mv_store: Option<&crate::MvStore>,
+) -> Vec<i64> {
     let mut root_pages = Vec::new();
 
     // integrity_check verifies the physical file, so a placeholder (negative) root for an
@@ -677,24 +815,49 @@ fn resolved_root_pages(schema: &Schema, mv_store: Option<&crate::MvStore>) -> Ve
         }
     };
 
-    for (namespace, table) in schema.namespace_ids().flat_map(|namespace| {
+    if only.is_some() {
+        root_pages.push(0);
+    }
+    for (namespace, (table, _)) in schema.namespace_ids().flat_map(|namespace| {
         schema
-            .tables(namespace)
-            .map(move |table| (namespace, table))
+            .tables_and_views_as_listed(namespace)
+            .into_iter()
+            .map(move |found| (namespace, found))
     }) {
-        if let Table::BTree(btree_table) = table.as_ref() {
-            let table_root = resolve_root(btree_table.root_page);
-            if table_root < 0 {
-                continue;
+        if only.is_some_and(|only| !table.is_some_and(|table| Arc::ptr_eq(only, table))) {
+            continue;
+        }
+        let Some(Table::BTree(btree_table)) = table.map(Arc::as_ref) else {
+            // SQLite takes the page 0 of a view for the mark of a check of one table, if the
+            // view comes first: then pages that belong to nothing are not reported.
+            if mv_store.is_none() {
+                root_pages.push(0);
             }
-            root_pages.push(table_root);
-            for index in schema.indices_including_backing(namespace, &btree_table.name.key()) {
-                let index_root = resolve_root(index.root_page);
-                if index_root > 0 {
-                    root_pages.push(index_root);
-                }
+            continue;
+        };
+        let table_root = resolve_root(btree_table.root_page);
+        if table_root < 0 {
+            continue;
+        }
+        let mut of_table = Vec::new();
+        for index in schema.indices_including_backing(namespace, &btree_table.name.key()) {
+            let index_root = resolve_root(index.root_page);
+            if index_root > 0 {
+                of_table.push((index.name.as_str().to_string(), index_root));
             }
         }
+        // The rows of a WITHOUT ROWID table are in the index of its PRIMARY KEY, and the
+        // newest index is the first one.
+        let mut place = 0;
+        if !btree_table.has_rowid {
+            place = place_of_primary_key(of_table.iter().map(|(name, _)| name.as_str()));
+        }
+        of_table.insert(place, (String::new(), table_root));
+        root_pages.extend(of_table.into_iter().map(|(_, root)| root));
+    }
+
+    if only.is_some() {
+        return root_pages;
     }
 
     // A materialized view created by an incompatible (older) storage version
@@ -714,6 +877,24 @@ fn resolved_root_pages(schema: &Schema, mv_store: Option<&crate::MvStore>) -> Ve
     }
 
     root_pages
+}
+
+/// Where the index of the PRIMARY KEY of a table without rowid is among its other indexes, which
+/// have these `names`. SQLite has the newest one first, and this one is as old as its constraint.
+pub(crate) fn place_of_primary_key<'a>(names: impl Iterator<Item = &'a str>) -> usize {
+    let numbers: Vec<Option<usize>> = names.map(automatic_index_number).collect();
+    let own = (1..)
+        .find(|number| !numbers.contains(&Some(*number)))
+        .unwrap_or(1);
+    let is_older = |number: &Option<usize>| number.is_some_and(|number| number < own);
+    let place = numbers.iter().position(is_older);
+    place.unwrap_or(numbers.len())
+}
+
+/// The number in the name of an index that SQLite makes for a UNIQUE or a PRIMARY KEY.
+fn automatic_index_number(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix(crate::util::PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)?;
+    rest.rsplit_once('_')?.1.parse().ok()
 }
 
 struct Registers {
@@ -823,13 +1004,13 @@ fn emit_strict_type_check(
         reg: col_reg,
         column: stored_column,
         target_pc: type_ok,
-        value_type,
+        types: value_type.strict_types(),
     });
     program.emit_string8(
         format!(
             "non-{} value in {}.{}",
             column.ty_str.to_ascii_uppercase(),
-            btree_table.name.key(),
+            btree_table.name.as_str(),
             col_name
         ),
         registers.message,
@@ -837,6 +1018,65 @@ fn emit_strict_type_check(
     emit_integrity_result_row(program, registers);
     program.preassign_label_to_next_insn(type_ok);
     Ok(())
+}
+
+/// Reports a number in a TEXT column, and in a column for numbers a text that is one: the affinity
+/// of the column would have made it one.
+fn emit_loose_type_check(
+    program: &mut ProgramBuilder,
+    registers: &Registers,
+    btree_table: &Arc<BTreeTable>,
+    column: &Column,
+    col_reg: usize,
+    stored_column: Option<(CursorID, usize)>,
+) {
+    let bits = |types: [ValueType; 3]| types.into_iter().fold(0, |all, t| all | t.type_bit());
+    let no_numbers = bits([ValueType::Null, ValueType::Text, ValueType::Blob]);
+    let no_text =
+        bits([ValueType::Null, ValueType::Integer, ValueType::Float]) | ValueType::Blob.type_bit();
+    let type_ok = program.allocate_label();
+    let what = match column.affinity() {
+        Affinity::Blob | Affinity::None => return,
+        Affinity::Text => {
+            program.emit_insn(Insn::IsType {
+                reg: col_reg,
+                column: stored_column,
+                target_pc: type_ok,
+                types: no_numbers,
+            });
+            "NUMERIC"
+        }
+        Affinity::Numeric | Affinity::Integer | Affinity::Real => {
+            program.emit_insn(Insn::IsType {
+                reg: col_reg,
+                column: stored_column,
+                target_pc: type_ok,
+                types: no_text,
+            });
+            program.emit_insn(Insn::Affinity {
+                start_reg: col_reg,
+                count: std::num::NonZeroUsize::MIN,
+                affinities: [Affinity::Numeric.aff_mask()].into_iter().collect(),
+            });
+            program.emit_insn(Insn::IsType {
+                reg: col_reg,
+                column: None,
+                target_pc: type_ok,
+                types: no_numbers,
+            });
+            "TEXT"
+        }
+    };
+    program.emit_string8(
+        format!(
+            "{what} value in {}.{}",
+            btree_table.name.as_str(),
+            column.name.as_str()
+        ),
+        registers.message,
+    );
+    emit_integrity_result_row(program, registers);
+    program.preassign_label_to_next_insn(type_ok);
 }
 
 /// Reports a NULL in `col_reg`. After the report, jumps to `after_type_check`
@@ -855,7 +1095,7 @@ fn emit_notnull_check(
         target_pc: not_null_ok,
     });
     program.emit_string8(
-        format!("NULL value in {}.{}", btree_table.name.key(), col_name),
+        format!("NULL value in {}.{}", btree_table.name.as_str(), col_name),
         registers.message,
     );
     emit_integrity_result_row(program, registers);

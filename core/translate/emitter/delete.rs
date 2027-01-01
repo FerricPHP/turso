@@ -700,11 +700,8 @@ fn emit_delete_insns<'a>(
     checks_fks: bool,
 ) -> Result<()> {
     let table_reference = table_references.joined_tables().first().unwrap();
-    if table_reference
-        .virtual_table()
-        .is_some_and(|t| t.readonly())
-    {
-        return Err(crate::LimboError::ReadOnly);
+    if let Some(table) = table_reference.virtual_table().filter(|t| t.readonly()) {
+        crate::bail_parse_error!("table {} may not be modified", table.name);
     }
     let internal_id = table_reference.internal_id;
 
@@ -1090,11 +1087,8 @@ fn emit_delete_insns_when_triggers_present(
     row_key.emit_seek(program, main_table_cursor_id, skip_not_found_label);
 
     let table_reference = table_references.joined_tables().first().unwrap();
-    if table_reference
-        .virtual_table()
-        .is_some_and(|t| t.readonly())
-    {
-        return Err(crate::LimboError::ReadOnly);
+    if let Some(table) = table_reference.virtual_table().filter(|t| t.readonly()) {
+        crate::bail_parse_error!("table {} may not be modified", table.name);
     }
     let btree_table = table_reference.btree();
     let namespace = table_reference.namespace;

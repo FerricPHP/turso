@@ -170,6 +170,7 @@ impl LateralSelect {
                 alias: Some(alias(&join.alias)),
                 lateral: true,
                 set_operation_input: false,
+                stands_for_table: false,
             },
             LateralForm::JsonEach => ast::SelectTable::TableCall(
                 ast::QualifiedName::single(ast::Name::exact("json_each".to_string())),
@@ -216,6 +217,7 @@ impl LateralSelect {
                 alias: Some(alias(LATERAL_ROWS_ALIAS)),
                 lateral: false,
                 set_operation_input: false,
+                stands_for_table: false,
             }),
             joins: Vec::new(),
         };

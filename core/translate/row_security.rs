@@ -130,6 +130,8 @@ pub(super) fn plan_filters(
                 expr,
                 origin,
                 consumed: false,
+                source: Default::default(),
+                merge: 0,
             }));
         }
     }

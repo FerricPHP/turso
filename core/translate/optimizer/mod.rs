@@ -5,8 +5,8 @@ use super::{
         Aggregate, DeletePlan, Distinctness, GroupBy, InSeekSource, IterationDirection, JoinInfo,
         JoinOrderMember, JoinOrigin, JoinType, JoinedTable, MinMaxDef, MultiIndexBranch,
         MultiIndexScanOp, Operation, Plan, Search, SeekDef, SeekKey, SelectPlan, SetOperation,
-        SimpleAggregate, TablePlanEstimate, TableReferences, UnmatchedRightRowsPlan, UpdatePlan,
-        WhereTerm, WhereTermOrigin,
+        SimpleAggregate, SqliteEstimate, TablePlanEstimate, TableReferences, TermSource,
+        UnmatchedRightRowsPlan, UpdatePlan, WhereTerm, WhereTermOrigin,
     },
 };
 use crate::alloc::{TursoIteratorExt, TursoVecExt};
@@ -93,11 +93,12 @@ pub(crate) mod access_method;
 pub(crate) mod constraints;
 pub(crate) mod cost;
 mod cost_params;
-mod distinct_scan;
+mod flatten;
 pub(crate) mod join;
 mod lift_common_subexpressions;
 pub(crate) mod multi_index;
 pub(crate) mod order;
+mod sqlite_planner;
 pub(crate) mod unnest;
 
 #[derive(Debug, Default)]
@@ -705,18 +706,14 @@ pub(crate) fn optimize_plan(
     resolver: &Resolver,
     connection: &crate::Connection,
 ) -> Result<()> {
+    flatten::flatten_unions(plan, &mut program.table_reference_counter, resolver)?;
     let resources_before = subquery_resources(plan);
     match plan {
         Plan::Select(plan) => optimize_select_plan(plan, resolver)?,
         Plan::Delete(plan) => optimize_delete_plan(plan, resolver)?,
         Plan::Update(plan) => optimize_update_plan(program, plan, resolver, connection)?,
-        Plan::CompoundSelect {
-            left, right_most, ..
-        } => {
-            optimize_select_plan(right_most, resolver)?;
-            for (plan, _) in left {
-                optimize_select_plan(plan, resolver)?;
-            }
+        Plan::CompoundSelect { .. } => {
+            optimize_arms(plan, &mut |arm| optimize_arm_plan(arm, resolver))?;
         }
         Plan::RecursiveCte(recursive_cte) => {
             optimize_recursive_cte_query(&mut recursive_cte.initial_query, resolver)?;
@@ -826,6 +823,42 @@ fn subquery_resources(plan: &Plan) -> SubqueryResources {
     resources
 }
 
+/// Optimizes the SELECTs of a compound query. Those of a UNION ALL with an ORDER BY are read in
+/// that order where an index has it (multiSelectOrderBy()), so equal rows come as the index has
+/// them. All rows are sorted anyway.
+fn optimize_arms(
+    plan: &mut Plan,
+    optimize: &mut dyn FnMut(&mut SelectPlan) -> Result<()>,
+) -> Result<()> {
+    let Plan::CompoundSelect {
+        left,
+        right_most,
+        order_by,
+        ..
+    } = plan
+    else {
+        unreachable!("the caller has looked at it");
+    };
+    let is_union_all =
+        (left.iter()).all(|(_, operator)| *operator == ast::CompoundOperator::UnionAll);
+    let keys = order_by
+        .as_deref()
+        .filter(|keys| is_union_all && keys.iter().all(|(.., collation)| collation.is_none()));
+    let arms = left.iter_mut().map(|(arm, _)| arm);
+    for arm in arms.chain([right_most.as_mut()]) {
+        let has_order = keys.is_some() && arm.values.is_empty() && arm.window.is_none();
+        for (column, order, nulls, _) in keys.unwrap_or_default().iter().filter(|_| has_order) {
+            let value = arm.result_columns[*column].expr.clone();
+            arm.order_by.push((Box::new(value), *order, *nulls));
+        }
+        optimize(arm)?;
+        if has_order {
+            arm.order_by.clear();
+        }
+    }
+    Ok(())
+}
+
 fn optimize_recursive_cte_query(query: &mut Plan, resolver: &Resolver) -> Result<()> {
     let mut cache = SubqueryPlanCache::default();
     optimize_recursive_cte_query_with_cache(query, resolver, &mut cache)
@@ -837,15 +870,10 @@ fn optimize_recursive_cte_query_with_cache(
     cache: &mut SubqueryPlanCache,
 ) -> Result<()> {
     match query {
-        Plan::Select(select) => optimize_select_plan_with_cache(select, resolver, cache),
-        Plan::CompoundSelect {
-            left, right_most, ..
-        } => {
-            for (select, _) in left {
-                optimize_select_plan_with_cache(select, resolver, cache)?;
-            }
-            optimize_select_plan_with_cache(right_most, resolver, cache)
-        }
+        Plan::Select(select) => optimize_select_plan_with_cache(select, resolver, cache, false),
+        Plan::CompoundSelect { .. } => optimize_arms(query, &mut |arm| {
+            optimize_select_plan_with_cache(arm, resolver, cache, true)
+        }),
         Plan::RecursiveCte(_) | Plan::Delete(_) | Plan::Update(_) => Err(
             LimboError::InternalError("recursive CTE query is not a SELECT".to_string()),
         ),
@@ -1121,6 +1149,35 @@ struct TableAccessPlan {
     order_target: Option<OrderTarget>,
     sort_eliminated: bool,
     initial_input_rows: f64,
+    sqlite_estimate: Option<SqliteEstimate>,
+}
+
+impl TableAccessPlan {
+    /// Whether the rows of `own_query`, which this plan is for, come as those of `query` with the
+    /// plan `other`: the tables of `query` are read in the same order in the same way, and other
+    /// tables only within them.
+    fn keeps_order_of(&self, other: &Self, query: &SelectPlan, own_query: &SelectPlan) -> bool {
+        let reads = |plan: &Self, query: &SelectPlan| {
+            let tables = query.joined_tables();
+            let reads = plan.join.data.iter();
+            let reads = reads.map(|(table, method)| {
+                let way = plan.access_methods[*method].params.order_of_rows();
+                (tables[*table].internal_id, way)
+            });
+            reads.collect::<Vec<_>>()
+        };
+        let all = reads(other, query);
+        let mut own = reads(self, own_query);
+        let is_one = |id: &TableInternalId| all.iter().any(|(other, _)| other == id);
+        if self.sort_eliminated != other.sort_eliminated
+            || own.first().is_some_and(|(id, _)| !is_one(id))
+            || own.iter().any(|(_, way)| way.is_none())
+        {
+            return false;
+        }
+        own.retain(|(id, _)| is_one(id));
+        own == all
+    }
 }
 
 #[derive(Default)]
@@ -1171,7 +1228,13 @@ impl CorrelatedPlanKey {
 #[turso_macros::trace_stack]
 pub(super) fn optimize_select_plan(plan: &mut SelectPlan, resolver: &Resolver) -> Result<()> {
     let mut cache = SubqueryPlanCache::default();
-    optimize_select_plan_with_cache(plan, resolver, &mut cache)
+    optimize_select_plan_with_cache(plan, resolver, &mut cache, false)
+}
+
+/// [optimize_select_plan] for a part of a compound query.
+pub(super) fn optimize_arm_plan(plan: &mut SelectPlan, resolver: &Resolver) -> Result<()> {
+    let mut cache = SubqueryPlanCache::default();
+    optimize_select_plan_with_cache(plan, resolver, &mut cache, true)
 }
 
 /// Whether the unnested form can be emitted.
@@ -1198,7 +1261,9 @@ fn optimize_select_plan_with_cache(
     plan: &mut SelectPlan,
     resolver: &Resolver,
     cache: &mut SubqueryPlanCache,
+    is_arm: bool,
 ) -> Result<()> {
+    flatten::flatten_subqueries(plan, is_arm, resolver)?;
     if !plan
         .non_from_clause_subqueries
         .iter()
@@ -1295,7 +1360,12 @@ fn keep_cheaper_select_plan_form(
     let cost_limit = plan.estimated_cost.map(Cost);
     let rewritten_table_plan =
         find_select_plan_form(&mut rewritten, resolver, cache, false, cost_limit)?;
-    if use_unnested_form(plan, &rewritten) {
+    let keeps_order = plan.sqlite_estimate.is_none()
+        || match (&original_table_plan, &rewritten_table_plan) {
+            (Some(original), Some(own)) => own.keeps_order_of(original, plan, &rewritten),
+            _ => false,
+        };
+    if keeps_order && use_unnested_form(plan, &rewritten) {
         // Equal work is better without one subquery call per outer row.
         std::mem::swap(plan, &mut rewritten);
         apply_select_table_plan(plan, rewritten_table_plan, resolver)
@@ -1320,6 +1390,7 @@ fn unnested_select_plan_form(
     if !unnest::rewrite_correlated_subqueries(&mut unplanned, resolver, mode)? {
         return Ok(None);
     }
+    unplanned.has_reduced_joins = false;
     // The join limit counts only the tables of the FROM clause, as in SQLite.
     // When the rewrite moves subquery tables into the join past that limit,
     // run the subqueries in their correlated form instead.
@@ -1538,7 +1609,11 @@ fn choose_select_table_plan(
     let params: &cost_params::CostModelParams = &cost_params::DEFAULT_PARAMS;
     let available_indexes =
         AvailableIndexes::for_table_references(resolver, &plan.table_references);
-    rewrite_or_terms(&mut plan.where_clause, &available_indexes)?;
+    rewrite_or_terms(
+        &mut plan.where_clause,
+        &available_indexes,
+        resolver.typing.has_typer(),
+    )?;
     if let ConstantConditionEliminationResult::ImpossibleCondition = eliminate_constant_conditions(
         &mut plan.where_clause,
         plan.table_references.has_right_or_full_join(),
@@ -1552,6 +1627,9 @@ fn choose_select_table_plan(
 
     plan.simple_aggregate = detect_simple_aggregate(plan, resolver)?;
     let distinct_on_order_by = order_by_of_distinct_on(plan);
+    if !std::mem::replace(&mut plan.has_reduced_joins, true) {
+        reduce_outer_joins(&mut plan.where_clause, &mut plan.table_references, resolver);
+    }
     let mut table_plan = find_table_access_plan(
         schema,
         resolver,
@@ -1627,6 +1705,25 @@ fn choose_select_table_plan(
             }
         }
         plan.estimated_output_rows = Some(rows);
+        plan.sqlite_estimate = table_plan.sqlite_estimate.map(|estimate| {
+            let limit = plan.limit.as_ref().and_then(|limit| match &**limit {
+                Expr::Literal(ast::Literal::Numeric(number)) => number.parse::<u32>().ok(),
+                _ => None,
+            });
+            let mut rows = estimate.rows;
+            if plan.group_by.is_some() {
+                // (SQLite does not look at the rows that are grouped.)
+                rows = 66;
+            } else if !plan.aggregates.is_empty() {
+                rows = 0;
+            } else if plan.distinctness.is_distinct() {
+                rows -= 30;
+            }
+            SqliteEstimate {
+                rows: limit.map_or(rows, |limit| rows.min(cost::log_est(limit))),
+                ..estimate
+            }
+        });
     }
 
     plan_correlated_subqueries(plan, resolver, &subquery_calls, cache, save_subquery_plans)?;
@@ -1805,7 +1902,11 @@ fn optimize_delete_plan(plan: &mut DeletePlan, resolver: &Resolver) -> Result<()
     #[cfg(all(feature = "fts", not(target_family = "wasm")))]
     transform_match_to_fts_match(&mut plan.where_clause, resolver, &plan.table_references)?;
 
-    rewrite_or_terms(&mut plan.where_clause, &available_indexes)?;
+    rewrite_or_terms(
+        &mut plan.where_clause,
+        &available_indexes,
+        resolver.typing.has_typer(),
+    )?;
     if let ConstantConditionEliminationResult::ImpossibleCondition =
         eliminate_constant_conditions(&mut plan.where_clause, false)?
     {
@@ -1858,7 +1959,11 @@ fn optimize_update_plan(
     #[cfg(all(feature = "fts", not(target_family = "wasm")))]
     transform_match_to_fts_match(&mut plan.where_clause, resolver, &target_tables)?;
     let mut available_indexes = AvailableIndexes::for_table_references(resolver, &target_tables);
-    rewrite_or_terms(&mut plan.where_clause, &available_indexes)?;
+    rewrite_or_terms(
+        &mut plan.where_clause,
+        &available_indexes,
+        resolver.typing.has_typer(),
+    )?;
     if let ConstantConditionEliminationResult::ImpossibleCondition =
         eliminate_constant_conditions(&mut plan.where_clause, false)?
     {
@@ -2404,7 +2509,10 @@ pub(super) fn write_set_plan(
         values: vec![],
         window: None,
         input_cardinality_hint: None,
+        has_pushed_terms: false,
+        has_reduced_joins: false,
         estimated_output_rows: None,
+        sqlite_estimate: None,
         estimated_cost: None,
         non_from_clause_subqueries,
         simple_aggregate: None,
@@ -2450,14 +2558,14 @@ fn optimize_subqueries(
             // Use match to handle both SelectPlan and CompoundSelect variants
             match from_clause_subquery.plan.as_mut() {
                 Plan::Select(select_plan) => {
-                    optimize_select_plan_with_cache(select_plan, resolver, cache)?
+                    optimize_select_plan_with_cache(select_plan, resolver, cache, false)?
                 }
                 Plan::CompoundSelect {
                     left, right_most, ..
                 } => {
-                    optimize_select_plan_with_cache(right_most, resolver, cache)?;
+                    optimize_select_plan_with_cache(right_most, resolver, cache, true)?;
                     for (select_plan, _) in left {
-                        optimize_select_plan_with_cache(select_plan, resolver, cache)?;
+                        optimize_select_plan_with_cache(select_plan, resolver, cache, true)?;
                     }
                 }
                 Plan::RecursiveCte(recursive_cte) => {
@@ -2545,7 +2653,7 @@ fn optimize_plan_for_calls(
     call_count: f64,
     cache: &mut SubqueryPlanCache,
 ) -> Result<()> {
-    let mut optimize = |plan: &mut SelectPlan| -> Result<()> {
+    let mut optimize = |plan: &mut SelectPlan, is_arm: bool| -> Result<()> {
         if plan
             .input_cardinality_hint
             .is_some_and(|hint| hint >= call_count)
@@ -2553,19 +2661,12 @@ fn optimize_plan_for_calls(
             return Ok(());
         }
         plan.input_cardinality_hint = Some(call_count);
-        optimize_select_plan_with_cache(plan, resolver, cache)
+        optimize_select_plan_with_cache(plan, resolver, cache, is_arm)
     };
 
     match plan {
-        Plan::Select(plan) => optimize(plan),
-        Plan::CompoundSelect {
-            left, right_most, ..
-        } => {
-            for (plan, _) in left {
-                optimize(plan)?;
-            }
-            optimize(right_most)
-        }
+        Plan::Select(plan) => optimize(plan, false),
+        Plan::CompoundSelect { .. } => optimize_arms(plan, &mut |arm| optimize(arm, true)),
         Plan::RecursiveCte(_) | Plan::Delete(_) | Plan::Update(_) => Ok(()),
     }
 }
@@ -2951,6 +3052,145 @@ fn estimate_select_output_rows(plan: &SelectPlan, input_rows: f64, schema: &Sche
     rows_per_call.map_or(input_rows, |rows| input_rows.min(calls * rows))
 }
 
+/// Turns outer joins into stricter ones that give the same rows.
+fn reduce_outer_joins(
+    where_clause: &mut [WhereTerm],
+    table_references: &mut TableReferences,
+    resolver: &Resolver<'_>,
+) {
+    for table_index in 0..table_references.joined_tables().len() {
+        reduce_outer_join(where_clause, table_references, table_index, resolver);
+    }
+}
+
+/// [reduce_outer_joins] for one table.
+fn reduce_outer_join(
+    where_clause: &mut [WhereTerm],
+    table_references: &mut TableReferences,
+    table_index: usize,
+    resolver: &Resolver<'_>,
+) {
+    // A WHERE term that is never true on a NULL row lets an outer join drop
+    // the NULL rows it would add, which turns it into a stricter join:
+    //
+    //   t1 LEFT JOIN t2  ... WHERE t2.x = 5   -- runs as t1 JOIN t2
+    //   t1 FULL JOIN t2  ... WHERE t2.x = 5   -- runs as t1 RIGHT JOIN t2
+    //   t1 FULL JOIN t2  ... WHERE t1.x = 5   -- runs as t1 LEFT JOIN t2
+    //   t1 RIGHT JOIN t2 ... WHERE t1.x = 5   -- runs as t1 JOIN t2
+    //
+    // Like SQLite (select.c, tag-select-0220), this checks each table once,
+    // from left to right, and never goes back to change a join it already
+    // checked. Expression index usages below depend on which tables can still
+    // get NULL rows.
+    let table = &table_references.joined_tables()[table_index];
+    let table_id = table.internal_id;
+    let join_type = table
+        .join_info
+        .as_ref()
+        .map(|join_info| join_info.join_type);
+    let has_later_right_or_full_join = table_references.is_left_of_right_or_full_join(table_id);
+
+    // An outer join's own ON terms do not prove that its right table has a
+    // row. SQLite also ignores inner ON terms to the left of a RIGHT or
+    // FULL JOIN, because that join's NULL rows skip them.
+    let right_side_must_exist =
+        matches!(join_type, Some(JoinType::LeftOuter | JoinType::FullOuter))
+            && where_clause.iter().enumerate().any(|(at, term)| {
+                let term_can_reduce_join = if has_later_right_or_full_join {
+                    term.origin.join_origin().is_none()
+                } else {
+                    !term.origin.is_outer_join()
+                };
+                term_can_reduce_join
+                    && where_term_rejects_null_row(
+                        operand_of_not_null(where_clause, at).unwrap_or(&term.expr),
+                        table_id,
+                        Some(table_references),
+                        resolver.catalog.typer_if_any(),
+                    )
+            });
+    if right_side_must_exist {
+        let join_info = table_references.joined_tables_mut()[table_index]
+            .join_info
+            .as_mut()
+            .expect("an outer right table has join information");
+        join_info.join_type = match join_info.join_type {
+            JoinType::LeftOuter => {
+                join_info.was_outer = true;
+                change_join_origin_to_inner(where_clause, table_id);
+                JoinType::Inner
+            }
+            JoinType::FullOuter => JoinType::RightOuter,
+            _ => unreachable!("only a LEFT or FULL JOIN reaches this branch"),
+        };
+    }
+
+    if !has_later_right_or_full_join {
+        return;
+    }
+
+    // SQLite ignores every ON term for this test. An inner ON term to
+    // the left of a RIGHT JOIN does not require that left row to exist.
+    let left_side_must_exist = where_clause.iter().any(|term| {
+        term.origin.join_origin().is_none()
+            && where_term_rejects_null_row(
+                &term.expr,
+                table_id,
+                Some(table_references),
+                resolver.catalog.typer_if_any(),
+            )
+    });
+    if !left_side_must_exist {
+        return;
+    }
+
+    for later_table in table_references.joined_tables_mut()[table_index + 1..].iter_mut() {
+        let Some(join_info) = later_table.join_info.as_mut() else {
+            continue;
+        };
+        join_info.join_type = match join_info.join_type {
+            JoinType::RightOuter => {
+                change_join_origin_to_inner(where_clause, later_table.internal_id);
+                JoinType::Inner
+            }
+            JoinType::FullOuter => JoinType::LeftOuter,
+            other => other,
+        };
+    }
+}
+
+/// The `x` of `x IS NOT NULL`, if SQLite sees that the term at `at` needs a value of `x`. It does
+/// where the term is on the left side of an AND, or alone (sqlite3ExprImpliesNonNullRow()).
+fn operand_of_not_null(where_clause: &[WhereTerm], at: usize) -> Option<&ast::Expr> {
+    let (operand, false) = null_test(&where_clause[at].expr)? else {
+        return None;
+    };
+    // The conditions of WHERE come first, and then those of each ON.
+    let clause_of = |term: &WhereTerm| term.origin.join_origin().map(|join| join.right_table());
+    let own = clause_of(&where_clause[at]);
+    let merge = where_clause[at].merge;
+    let is_of_group = |term: &WhereTerm| term.merge == merge;
+    let same = |(_, term): &(usize, &WhereTerm)| {
+        is_of_group(term)
+            && clause_of(term) == own
+            && term.source == TermSource::Query
+            && !term.consumed
+    };
+    let mut clause = where_clause.iter().enumerate().filter(same);
+    let is_first = clause.next().is_some_and(|(first, _)| first == at);
+    let is_first_clause = own.is_none()
+        || (where_clause.iter().enumerate())
+            .filter(|(_, term)| is_of_group(term))
+            .all(|(other, term)| {
+                clause_of(term).is_some() && (other >= at || clause_of(term) == own)
+            });
+    // The conditions of the query itself are at the right of those of merged subqueries.
+    let is_left = merge != 0
+        || where_clause.iter().all(is_of_group)
+        || where_clause.iter().filter(|term| is_of_group(term)).count() > 1;
+    (is_first && ((is_first_clause && is_left) || clause.next().is_some())).then_some(operand)
+}
+
 /// Returns true if a WHERE-term predicate is null-rejecting for a table: the
 /// term can never be TRUE when every column of the table is NULL. On a row an
 /// outer join null-extended, every column of the table IS NULL, so such a
@@ -3168,6 +3408,7 @@ fn optimize_table_access(
     offset: &mut Option<Box<Expr>>,
     initial_input_cardinality: f64,
 ) -> Result<Option<JoinOrder>> {
+    reduce_outer_joins(where_clause, table_references, resolver);
     let Some(plan) = find_table_access_plan(
         schema,
         resolver,
@@ -3238,95 +3479,6 @@ fn find_table_access_plan(
             "at most {} tables in a join",
             TableReferences::MAX_JOINED_TABLES
         );
-    }
-
-    // A WHERE term that is never true on a NULL row lets an outer join drop
-    // the NULL rows it would add, which turns it into a stricter join:
-    //
-    //   t1 LEFT JOIN t2  ... WHERE t2.x = 5   -- runs as t1 JOIN t2
-    //   t1 FULL JOIN t2  ... WHERE t2.x = 5   -- runs as t1 RIGHT JOIN t2
-    //   t1 FULL JOIN t2  ... WHERE t1.x = 5   -- runs as t1 LEFT JOIN t2
-    //   t1 RIGHT JOIN t2 ... WHERE t1.x = 5   -- runs as t1 JOIN t2
-    //
-    // Like SQLite (select.c, tag-select-0220), this checks each table once,
-    // from left to right, and never goes back to change a join it already
-    // checked. Expression index usages below depend on which tables can still
-    // get NULL rows.
-    for table_index in 0..table_references.joined_tables().len() {
-        let table = &table_references.joined_tables()[table_index];
-        let table_id = table.internal_id;
-        let join_type = table
-            .join_info
-            .as_ref()
-            .map(|join_info| join_info.join_type);
-        let has_later_right_or_full_join = table_references.is_left_of_right_or_full_join(table_id);
-
-        // An outer join's own ON terms do not prove that its right table has a
-        // row. SQLite also ignores inner ON terms to the left of a RIGHT or
-        // FULL JOIN, because that join's NULL rows skip them.
-        let right_side_must_exist =
-            matches!(join_type, Some(JoinType::LeftOuter | JoinType::FullOuter))
-                && where_clause.iter().any(|term| {
-                    let term_can_reduce_join = if has_later_right_or_full_join {
-                        term.origin.join_origin().is_none()
-                    } else {
-                        !term.origin.is_outer_join()
-                    };
-                    term_can_reduce_join
-                        && where_term_rejects_null_row(
-                            &term.expr,
-                            table_id,
-                            Some(table_references),
-                            resolver.catalog.typer_if_any(),
-                        )
-                });
-        if right_side_must_exist {
-            let join_info = table_references.joined_tables_mut()[table_index]
-                .join_info
-                .as_mut()
-                .expect("an outer right table has join information");
-            join_info.join_type = match join_info.join_type {
-                JoinType::LeftOuter => {
-                    change_join_origin_to_inner(where_clause, table_id);
-                    JoinType::Inner
-                }
-                JoinType::FullOuter => JoinType::RightOuter,
-                _ => unreachable!("only a LEFT or FULL JOIN reaches this branch"),
-            };
-        }
-
-        if !has_later_right_or_full_join {
-            continue;
-        }
-
-        // SQLite ignores every ON term for this test. An inner ON term to
-        // the left of a RIGHT JOIN does not require that left row to exist.
-        let left_side_must_exist = where_clause.iter().any(|term| {
-            term.origin.join_origin().is_none()
-                && where_term_rejects_null_row(
-                    &term.expr,
-                    table_id,
-                    Some(table_references),
-                    resolver.catalog.typer_if_any(),
-                )
-        });
-        if !left_side_must_exist {
-            continue;
-        }
-
-        for later_table in table_references.joined_tables_mut()[table_index + 1..].iter_mut() {
-            let Some(join_info) = later_table.join_info.as_mut() else {
-                continue;
-            };
-            join_info.join_type = match join_info.join_type {
-                JoinType::RightOuter => {
-                    change_join_origin_to_inner(where_clause, later_table.internal_id);
-                    JoinType::Inner
-                }
-                JoinType::FullOuter => JoinType::LeftOuter,
-                other => other,
-            };
-        }
     }
 
     let has_expression_idx_or_partial_idx = table_references.joined_tables().iter().any(|t| {
@@ -3402,6 +3554,28 @@ fn find_table_access_plan(
     } else {
         Vec::new()
     };
+    // What SQLite sorts by, or wants in groups.
+    let literal_limit = || match limit.as_deref() {
+        Some(Expr::Literal(ast::Literal::Numeric(number))) => number.parse().ok(),
+        _ => None,
+    };
+    let (distinctness, distinct_aggregates) = distinct;
+    let has_aggregates = !distinct_aggregates.is_empty();
+    let (wanted_terms, wanted_limit, is_distinct) = match group_by.as_deref() {
+        Some(group_by) => (group_by.exprs.len(), None, false),
+        None if simple_aggregate.is_some_and(|a| matches!(a, SimpleAggregate::MinMax(_))) => {
+            (1, None, false)
+        }
+        None if has_aggregates => match distinct_aggregates {
+            [aggregate] if aggregate.is_distinct() => (aggregate.args.len(), None, true),
+            _ => (0, None, false),
+        },
+        None if !order_by.is_empty() => {
+            (order_by.len(), literal_limit(), distinctness.is_distinct())
+        }
+        None if distinctness.is_distinct() => (result_columns.len(), literal_limit(), true),
+        None => (0, None, false),
+    };
     let simple_aggregate_target = match simple_aggregate {
         Some(sa) => simple_aggregate_order_target(sa, table_references, resolver)?,
         None => None,
@@ -3409,15 +3583,7 @@ fn find_table_access_plan(
     let maybe_order_target = match simple_aggregate_target {
         Some(target) => Some(target),
         None if order_by.is_empty() && group_by.is_none() => {
-            let mut target =
-                distinct_order_target(result_columns, distinct, table_references, resolver)?;
-            if let Some(target) = &mut target {
-                target.limit = limit.as_ref().and_then(|limit| match &**limit {
-                    Expr::Literal(ast::Literal::Numeric(number)) => number.parse().ok(),
-                    _ => None,
-                });
-            }
-            target
+            distinct_order_target(result_columns, distinct, table_references, resolver)?
         }
         None => compute_order_target(
             order_by,
@@ -3437,19 +3603,7 @@ fn find_table_access_plan(
         params,
         resolver,
     )?;
-    // FIXME: The loop code of an outer join, and of the unmatched rows of a
-    // RIGHT or FULL JOIN, does not support an IN column in a seek key yet.
-    let has_right_or_full_join = table_references.has_right_or_full_join();
-    for (table, constraints) in table_references
-        .joined_tables()
-        .iter()
-        .zip(constraints_per_table.iter_mut())
-    {
-        let is_outer = table.join_info.as_ref().is_some_and(JoinInfo::is_outer);
-        if is_for_write || is_outer || has_right_or_full_join {
-            constraints.remove_in_seek_keys();
-        }
-    }
+    remove_in_seek_keys_of_outer_joins(&mut constraints_per_table, table_references, is_for_write);
 
     // Enforce INDEXED BY / NOT INDEXED after outer-join rewrites settle, because
     // a null-rejecting WHERE term can turn a LEFT JOIN into an INNER JOIN and
@@ -3462,11 +3616,69 @@ fn find_table_access_plan(
         &mut constraints_per_table,
     )?;
 
+    let is_write_of_one = is_for_write && is_single_table;
+    let planned = if is_for_write && !is_write_of_one {
+        None
+    } else {
+        sqlite_planner::plan(&sqlite_planner::Query {
+            tables: table_references,
+            constraints: &constraints_per_table,
+            available_indexes,
+            where_clause,
+            subqueries,
+            schema,
+            resolver,
+            params,
+            wanted: sqlite_planner::Wanted {
+                target: maybe_order_target.as_ref(),
+                terms: wanted_terms,
+                limit: wanted_limit,
+                is_distinct,
+                columns: result_columns.len(),
+            },
+            runs: initial_input_cardinality,
+            allows_automatic_index: resolver.automatic_index,
+            is_for_write,
+            like_rules: resolver.like_rules,
+        })?
+    };
+    let sqlite_estimate = planned.as_ref().map(|plan| plan.estimate);
+    let is_ordered_in_sqlite = planned.as_ref().map(|plan| plan.is_ordered);
+    let planned = match planned {
+        Some(plan) => {
+            if !plan.implied.is_empty() {
+                where_clause.extend(plan.implied);
+                constraints_per_table = constraints_from_where_clause(
+                    where_clause,
+                    table_references,
+                    available_indexes,
+                    subqueries,
+                    schema,
+                    params,
+                    resolver,
+                )?;
+                remove_in_seek_keys_of_outer_joins(
+                    &mut constraints_per_table,
+                    table_references,
+                    is_for_write,
+                );
+            }
+            for planned in &plan.tables {
+                if let sqlite_planner::Access::Automatic(keys) = &planned.access {
+                    constraints_per_table[planned.table].set_temporary_index_keys(keys);
+                }
+            }
+            Some(plan.tables)
+        }
+        None => None,
+    };
+
     let planning_context = JoinPlanningContext {
         maybe_order_target: maybe_order_target.as_ref(),
         cost_limit,
         allow_automatic_index: resolver.automatic_index,
         is_for_write,
+        planned: planned.as_deref(),
         resolver,
         schema,
         analyze_stats: &schema.analyze_stats,
@@ -3522,6 +3734,13 @@ fn find_table_access_plan(
         )?,
         None => false,
     };
+    // SQLite sorts more often, and functions of the query are called before the first row then.
+    let sort_eliminated = sort_eliminated
+        && (is_ordered_in_sqlite != Some(false)
+            || !maybe_order_target.as_ref().is_some_and(|target| {
+                let by = &target.purpose;
+                matches!(by, OrderTargetPurpose::EliminatesSort(_))
+            }));
     let subquery_calls = count_subquery_calls_for_plan(
         &planning_context,
         &best_plan,
@@ -3541,6 +3760,7 @@ fn find_table_access_plan(
         order_target: maybe_order_target,
         sort_eliminated,
         initial_input_rows: initial_input_cardinality,
+        sqlite_estimate,
     }))
 }
 
@@ -3902,6 +4122,7 @@ fn apply_table_access_plan(
         order_target: maybe_order_target,
         sort_eliminated,
         initial_input_rows,
+        sqlite_estimate: _,
     } = plan;
 
     if sort_eliminated {
@@ -5075,6 +5296,23 @@ impl Optimizable for ast::Expr {
     }
 }
 
+/// FIXME: The loop code of an outer join, and of the unmatched rows of a
+/// RIGHT or FULL JOIN, does not support an IN column in a seek key yet.
+fn remove_in_seek_keys_of_outer_joins(
+    constraints_per_table: &mut [TableConstraints],
+    table_references: &TableReferences,
+    is_for_write: bool,
+) {
+    let has_right_or_full_join = table_references.has_right_or_full_join();
+    let tables = table_references.joined_tables().iter();
+    for (table, constraints) in tables.zip(constraints_per_table) {
+        let is_outer = table.join_info.as_ref().is_some_and(JoinInfo::is_outer);
+        if is_for_write || is_outer || has_right_or_full_join {
+            constraints.remove_in_seek_keys();
+        }
+    }
+}
+
 fn ephemeral_index_build(
     table_reference: &JoinedTable,
     table_references: &TableReferences,
@@ -5088,7 +5326,7 @@ fn ephemeral_index_build(
             GeneratedType::Virtual { .. } => c.generated_expr().cloned(),
             GeneratedType::Stored { .. } | GeneratedType::NotGenerated => None,
         };
-        let is_key = constraint_refs.iter().any(|c| c.table_col_pos == Some(i));
+        let key = constraints::constraint_of_key(constraints, constraint_refs, i);
         Ok(IndexColumn {
             after_key: false,
             name: c.name.clone(),
@@ -5097,7 +5335,7 @@ fn ephemeral_index_build(
             pos_in_table: i,
             collation: constraints::temporary_index_collation(
                 c,
-                is_key,
+                key,
                 resolver.catalog.typer_if_any(),
             )?,
             explicit_collation: None,
@@ -5105,12 +5343,14 @@ fn ephemeral_index_build(
             expr: expr.map(Box::new),
         })
     };
+    let has_rowid = table_reference.table.btree().is_some_and(|b| b.has_rowid);
     let mut ephemeral_columns: crate::alloc::Vec<IndexColumn> = table_reference
         .columns()
         .iter()
         .enumerate()
-        // Only copy columns that the query reads.
+        // Only copy columns that the query reads. An entry has the rowid at its end.
         .filter(|(index, _)| table_reference.column_is_used(*index))
+        .filter(|(_, column)| !has_rowid || !column.is_rowid_alias())
         .map(|(i, c)| make_index_column(i, c))
         .try_collect::<Result<_>>()??;
     // sort so that constraints first, then rest in whatever order they were in in the table
@@ -5347,7 +5587,12 @@ fn build_seek_def(
     turso_assert!(last.lower_bound.is_some() || last.upper_bound.is_some());
 
     // pop last key as we will do some form of range search
-    let last = key.pop().unwrap();
+    let mut last = key.pop().unwrap();
+    // The lower bound of an IS NOT NULL is that the key isn't NULL (constraint_of_not_null()).
+    let is_not_null = matches!(&last.lower_bound, Some((ast::Operator::IsNot, ..)));
+    if is_not_null {
+        last.lower_bound = None;
+    }
     let stored_nulls = last.nulls_order;
     // after that all key components must be equality constraints
     turso_debug_assert!(key.iter().all(|k| k.eq.is_some()));
@@ -5366,7 +5611,7 @@ fn build_seek_def(
         // as an end key it makes the scan stop right before them. Which side
         // the NULLs live on depends on the column: before all values with
         // NULLS FIRST, after all values with NULLS LAST.
-        if !has_prefix {
+        if !has_prefix && !is_not_null {
             return;
         }
         // 1) Choose a better starting point.

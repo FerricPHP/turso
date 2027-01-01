@@ -273,7 +273,17 @@ impl TextEncoding {
     pub(crate) const Utf16Be: Self = Self(U32BE::new(3));
 
     pub(crate) fn is_utf8(&self) -> bool {
-        self == &Self::Utf8 || self == &Self::Unset
+        matches!(self.in_use(), Self::Utf8)
+    }
+
+    /// The encoding that SQLite takes the number for: it looks at two bits, and 0 is UTF-8.
+    /// (`sqlite3InitOne()`)
+    pub(crate) fn in_use(self) -> Self {
+        match self.0.get() & 3 {
+            2 => Self::Utf16Le,
+            3 => Self::Utf16Be,
+            _ => Self::Utf8,
+        }
     }
 }
 

@@ -2453,6 +2453,7 @@ impl PostgreSQLTranslator {
                                 alias: None,
                                 lateral: false,
                                 set_operation_input: false,
+                                stands_for_table: false,
                             }),
                             joins: vec![],
                         }),
@@ -2929,6 +2930,7 @@ impl PostgreSQLTranslator {
                     alias: None,
                     lateral: false,
                     set_operation_input: !is_set_operation(stmt),
+                    stands_for_table: false,
                 }),
                 joins: vec![],
             }),
@@ -3156,6 +3158,7 @@ impl PostgreSQLTranslator {
             alias,
             lateral: range_sub.lateral,
             set_operation_input: false,
+            stands_for_table: false,
         })
     }
 

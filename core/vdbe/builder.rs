@@ -344,6 +344,11 @@ pub struct ProgramBuilder {
     free_register_ranges: Vec<Range<usize>>,
     /// The subqueries that run when an expression reads their result.
     subqueries_when_read: Vec<(SubqueryResultStorage, SubqueryWhenRead)>,
+    /// The cursors of `IN` subqueries that a loop reads each value of.
+    in_loop_cursors: Vec<CursorID>,
+    /// The `IN` subqueries that read a b-tree of the database in place of an
+    /// ephemeral index: for each column of the subquery its place in the key.
+    in_operator_columns: Vec<(CursorID, Vec<usize>)>,
     /// How many of these subqueries are being emitted, one in another. Their
     /// registers are not used again: the code runs later than it is emitted.
     subquery_when_read_depth: usize,
@@ -907,6 +912,8 @@ impl ProgramBuilder {
             next_free_register: 1,
             free_register_ranges: Vec::new(),
             subqueries_when_read: Vec::new(),
+            in_loop_cursors: Vec::new(),
+            in_operator_columns: Vec::new(),
             subquery_when_read_depth: 0,
             next_free_cursor_id: 0,
             free_cursor_ids: Vec::new(),
@@ -2392,6 +2399,7 @@ impl ProgramBuilder {
                 Insn::RowSetTest { pc_if_found, .. } => resolve(pc_if_found, "RowSetTest")?,
                 Insn::NoConflict { target_pc, .. } => resolve(target_pc, "NoConflict")?,
                 Insn::Found { target_pc, .. } => resolve(target_pc, "Found")?,
+                Insn::FoundEntry { target_pc, .. } => resolve(target_pc, "Found")?,
                 Insn::NotFound { target_pc, .. } => resolve(target_pc, "NotFound")?,
                 Insn::FkIfZero { target_pc, .. } => resolve(target_pc, "FkIfZero")?,
                 Insn::Filter { target_pc, .. } => resolve(target_pc, "Filter")?,
@@ -2547,6 +2555,39 @@ impl ProgramBuilder {
         self.cursor_ref
             .get(cursor_id)
             .map(|(_, cursor_type)| cursor_type)
+    }
+
+    /// Notes that a loop reads each value of the `IN` subquery of `cursor_id`.
+    pub(crate) fn loop_reads_in_subquery(&mut self, cursor_id: CursorID) {
+        if !self.in_loop_cursors.contains(&cursor_id) {
+            self.in_loop_cursors.push(cursor_id);
+        }
+    }
+
+    pub(crate) fn is_in_subquery_read_by_loop(&self, cursor_id: CursorID) -> bool {
+        self.in_loop_cursors.contains(&cursor_id)
+    }
+
+    /// Makes the cursor of an `IN` subquery one of a b-tree of the database.
+    /// `columns` has for each column of the subquery its place in the key.
+    pub(crate) fn read_in_subquery_from(
+        &mut self,
+        cursor_id: CursorID,
+        cursor_type: CursorType,
+        columns: Vec<usize>,
+    ) {
+        self.cursor_ref[cursor_id].1 = cursor_type;
+        self.in_operator_columns.retain(|(id, _)| *id != cursor_id);
+        self.in_operator_columns.push((cursor_id, columns));
+    }
+
+    /// The place of column `column` of an `IN` subquery in the key of its cursor.
+    pub(crate) fn in_subquery_key_column(&self, cursor_id: CursorID, column: usize) -> usize {
+        let of_cursor = self.in_operator_columns.iter();
+        let mut of_cursor = of_cursor.filter(|(id, _)| *id == cursor_id);
+        of_cursor
+            .next()
+            .map_or(column, |(_, columns)| columns[column])
     }
 
     #[inline]
