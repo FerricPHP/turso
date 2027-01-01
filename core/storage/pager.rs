@@ -51,9 +51,9 @@ use super::btree::{
 };
 use super::page_cache::{CacheError, CacheResizeResult, PageCache, PageCacheKey, SpillResult};
 use super::sqlite3_ondisk::{
-    begin_write_btree_page, read_btree_cell, read_u32, BTreeCell, FREELIST_LEAF_PTR_SIZE,
-    FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR, FREELIST_TRUNK_OFFSET_LEAF_COUNT,
-    FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR,
+    begin_write_btree_page, payload_overflows, read_btree_cell, read_u32, BTreeCell, CellLinks,
+    OverflowChain, FREELIST_LEAF_PTR_SIZE, FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR,
+    FREELIST_TRUNK_OFFSET_LEAF_COUNT, FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR,
 };
 use super::sqlite3_ondisk::{read_varint, read_varint_len, split_varint};
 use super::wal::{CheckpointMode, WalAutoActions};
@@ -829,6 +829,66 @@ impl PageInner {
         let cell_pointer_array_start = self.cell_pointer_array_offset();
         let cell_pointer = cell_pointer_array_start + (idx * CELL_PTR_SIZE_BYTES);
         self.read_u16_no_offset(cell_pointer) as usize
+    }
+
+    /// The pages that the cell `idx` points to, read as SQLite's clearDatabasePage() reads them to
+    /// empty a b-tree. Nothing else of the cell has to be right, so that a damaged index can be
+    /// dropped and built again: a cell pointer past the page is taken modulo the size of the page,
+    /// and only a cell with overflow pages must lie inside of it.
+    pub(super) fn cell_links(&self, idx: usize, usable_size: usize) -> crate::Result<CellLinks> {
+        let buf = self.as_ptr();
+        // btreeInitPage(): MX_CELL.
+        let most_cells = (buf.len() - 8) / 6;
+        if self.cell_count() > most_cells {
+            crate::bail_corrupt_error!("a page has {} cells", self.cell_count());
+        }
+        let page_type = self.page_type()?;
+        let start = self.cell_get_raw_start_offset(idx) & (buf.len() - 1);
+        let byte = |at: usize| buf.get(at).copied().unwrap_or(0);
+        let word = |at: usize| u32::from_be_bytes(std::array::from_fn(|i| byte(at + i)));
+        let (left_child, mut pos) = match page_type {
+            PageType::TableInterior => {
+                return Ok(CellLinks {
+                    left_child: Some(word(start)),
+                    overflow: None,
+                });
+            }
+            PageType::IndexInterior => (Some(word(start)), start + 4),
+            PageType::IndexLeaf | PageType::TableLeaf => (None, start),
+        };
+        // btreeParseCellPtr() and btreeParseCellPtrIndex() keep 32 bits of the size.
+        let mut payload_size = 0_u32;
+        for _ in 0..9 {
+            let next = byte(pos);
+            pos += 1;
+            payload_size = (payload_size << 7) | u32::from(next & 0x7f);
+            if next < 0x80 {
+                break;
+            }
+        }
+        if page_type == PageType::TableLeaf {
+            // The rowid.
+            let length = (0..8).take_while(|i| byte(pos + i) >= 0x80).count();
+            pos += length + 1;
+        }
+        let payload_size = payload_size as usize;
+        let max_local = payload_overflow_threshold_max(page_type, usable_size);
+        let min_local = payload_overflow_threshold_min(page_type, usable_size);
+        let overflow = match payload_overflows(payload_size, max_local, min_local, usable_size) {
+            None => None,
+            Some(size) if pos + size > buf.len() => {
+                crate::bail_corrupt_error!("the cell {idx} extends past the end of its page")
+            }
+            Some(size) => {
+                let local = size - 4;
+                let rest = payload_size - local;
+                Some(OverflowChain::new(word(pos + local), rest, usable_size))
+            }
+        };
+        Ok(CellLinks {
+            left_child,
+            overflow,
+        })
     }
 
     #[inline]

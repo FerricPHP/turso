@@ -803,6 +803,43 @@ impl BTreeCell {
             BTreeCell::TableInteriorCell(_) => None,
         }
     }
+
+    /// The overflow pages of the cell, which was read from a page with `usable_size` bytes.
+    pub(super) fn overflow_chain(&self, usable_size: usize) -> Option<OverflowChain> {
+        let (first, payload_size, local) = match self {
+            BTreeCell::TableLeafCell(c) => (c.first_overflow_page?, c.payload_size, c.payload),
+            BTreeCell::IndexLeafCell(c) => (c.first_overflow_page?, c.payload_size, c.payload),
+            BTreeCell::IndexInteriorCell(c) => (c.first_overflow_page?, c.payload_size, c.payload),
+            BTreeCell::TableInteriorCell(_) => return None,
+        };
+        let rest = (payload_size as usize).saturating_sub(local.len());
+        Some(OverflowChain::new(first, rest, usable_size))
+    }
+}
+
+/// The overflow pages of a cell. Their number comes from the size of the payload, as in SQLite's
+/// clearCellOverflow(): where the chain ends by itself doesn't count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OverflowChain {
+    pub first: u32,
+    pub pages: usize,
+}
+
+impl OverflowChain {
+    /// The chain that begins at the page `first` and holds `size` bytes of payload.
+    pub fn new(first: u32, size: usize, usable_size: usize) -> Self {
+        Self {
+            first,
+            pages: size.div_ceil(usable_size - 4),
+        }
+    }
+}
+
+/// The pages that a cell points to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CellLinks {
+    pub left_child: Option<u32>,
+    pub overflow: Option<OverflowChain>,
 }
 
 #[derive(Debug, Clone)]

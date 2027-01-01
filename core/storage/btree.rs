@@ -24,11 +24,12 @@ use crate::{
         pager::{BtreeFreeSpaceFields, BtreePageAllocMode, Pager},
         sqlite3_ondisk::{
             payload_overflows, read_u32, read_varint, varint_len, write_varint, BTreeCell,
-            DatabaseHeader, PageContent, PageSize, PageType, TableInteriorCell,
-            CELL_PTR_SIZE_BYTES, FREELIST_LEAF_PTR_SIZE, FREELIST_TRUNK_HEADER_SIZE,
-            FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR, FREELIST_TRUNK_OFFSET_LEAF_COUNT,
-            FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR, INTERIOR_PAGE_HEADER_SIZE_BYTES,
-            LEAF_PAGE_HEADER_SIZE_BYTES, LEFT_CHILD_PTR_SIZE_BYTES,
+            CellLinks, DatabaseHeader, OverflowChain, PageContent, PageSize, PageType,
+            TableInteriorCell, CELL_PTR_SIZE_BYTES, FREELIST_LEAF_PTR_SIZE,
+            FREELIST_TRUNK_HEADER_SIZE, FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR,
+            FREELIST_TRUNK_OFFSET_LEAF_COUNT, FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR,
+            INTERIOR_PAGE_HEADER_SIZE_BYTES, LEAF_PAGE_HEADER_SIZE_BYTES,
+            LEFT_CHILD_PTR_SIZE_BYTES,
         },
         state_machines::{
             AdvanceState, CountState, EmptyTableState, MoveToRightState, MoveToState, RewindState,
@@ -186,7 +187,7 @@ enum DestroyState {
     LoadPage,
     ProcessPage,
     ClearOverflowPages {
-        cell: BTreeCell,
+        links: CellLinks,
     },
     /// Transitional state used after a spill yield from one of the descent
     /// reads inside `ProcessPage` or after `ClearOverflowPages` returned
@@ -568,8 +569,10 @@ impl Debug for CursorState {
 #[derive(Debug, Clone)]
 enum OverflowState {
     Start,
+    /// `left` counts the pages of the chain from this one on.
     ProcessPage {
         next_page: PageRef,
+        left: usize,
     },
     /// Transitional state used to make `OverflowState::ProcessPage`
     /// re-entry-safe across yields. Once `free_page` has returned `Done` for
@@ -578,6 +581,7 @@ enum OverflowState {
     /// that is already in the freelist.
     ReadNext {
         next: u32,
+        left: usize,
     },
     Done,
 }
@@ -1634,14 +1638,14 @@ impl BTreeCursor {
 
                 let cell_idx = self.stack.current_cell_index();
 
-                // If we are at the end of the page and we haven't just come back from the right child,
-                // we now need to move to the rightmost child.
-                if cell_idx == i32::MAX && !self.going_upwards {
-                    let rightmost_pointer =
                 if cell_idx == i32::MAX {
                     self.check_child_page()?;
                 }
 
+                // If we are at the end of the page and we haven't just come back from the right child,
+                // we now need to move to the rightmost child.
+                if cell_idx == i32::MAX && !self.going_upwards {
+                    let rightmost_pointer =
                         self.stack.top_ref().get_contents().rightmost_pointer()?;
                     if let Some(rightmost_pointer) = rightmost_pointer {
                         let past_rightmost_pointer = cell_count as i32 + 1;
@@ -1969,13 +1973,13 @@ impl BTreeCursor {
                     self.stack.advance();
                     return Ok(IOResult::Done(true));
                 }
+                if cell_idx == -1 {
+                    self.check_child_page()?;
+                }
 
                 let mem_page = mem_page.clone();
                 let contents = mem_page.get_contents();
                 tracing::debug!(
-                if cell_idx == -1 {
-                    self.check_child_page()?;
-                }
                     id = mem_page.get().id(),
                     cell = self.stack.current_cell_index(),
                     cell_count,
@@ -2129,10 +2133,6 @@ impl BTreeCursor {
         self.stack.push_backwards(page)
     }
 
-    /// Move the cursor to the root page of the btree.
-    ///
-    /// Blocking shim retained for tests and any caller that doesn't have an
-    /// outer state machine yet. Production state machines should prefer
     /// Refuses the page at the top of the stack as SQLite's moveToChild() does, if the cursor came
     /// to it from a parent: a child page has cells, and is of a table or of an index like its
     /// parent. The child is read when it is pushed, so the check comes with its first use.
@@ -2162,6 +2162,10 @@ impl BTreeCursor {
         Ok(())
     }
 
+    /// Move the cursor to the root page of the btree.
+    ///
+    /// Blocking shim retained for tests and any caller that doesn't have an
+    /// outer state machine yet. Production state machines should prefer
     /// [`BTreeCursor::move_to_root_nonblock`] so they can yield through spill
     /// IO instead of blocking inside the pager.
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
@@ -2225,11 +2229,11 @@ impl BTreeCursor {
                     }
                 }
                 MoveToRightState::ProcessPage => {
+                    self.check_child_page()?;
                     let mem_page = self.stack.top_ref();
                     let page_idx = mem_page.get().id();
                     let contents = mem_page.get_contents();
                     if contents.is_leaf() {
-                    self.check_child_page()?;
                         self.move_to_right_state = (MoveToRightState::Start, Some(page_idx));
                         if contents.cell_count() > 0 {
                             self.stack.set_cell_index(contents.cell_count() as i32 - 1);
@@ -2303,11 +2307,11 @@ impl BTreeCursor {
             SeekOp::LT => rowid.saturating_sub(1),
         };
         loop {
+            self.check_searched_page(true)?;
             let contents = self.stack.top_ref().get_contents();
             if contents.is_leaf() {
                 self.seek_state = CursorSeekState::FoundLeaf { eq_seen: false };
                 return Ok(IOResult::Done(()));
-            self.check_searched_page(true)?;
             }
             let (mut start, mut end) = (0, contents.cell_count());
             while start < end {
@@ -2419,11 +2423,11 @@ impl BTreeCursor {
                 self.seek_state,
                 CursorSeekState::MovingBetweenPages { eq_seen: true }
             );
+            self.check_searched_page(false)?;
             let contents = self.stack.top_ref().get_contents();
             if contents.is_leaf() {
                 self.seek_state = CursorSeekState::FoundLeaf { eq_seen };
                 return Ok(IOResult::Done(()));
-            self.check_searched_page(false)?;
             }
             let mut search = match self.seek_state {
                 CursorSeekState::Start | CursorSeekState::MovingBetweenPages { .. } => {
@@ -5556,11 +5560,11 @@ impl BTreeCursor {
 
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
     #[inline(always)]
-    fn clear_overflow_pages(&mut self, first_overflow_page: Option<u32>) -> IOResultOr<()> {
-        if first_overflow_page.is_none() && matches!(self.overflow_state, OverflowState::Start) {
+    fn clear_overflow_pages(&mut self, chain: Option<OverflowChain>) -> IOResultOr<()> {
+        if chain.is_none() && matches!(self.overflow_state, OverflowState::Start) {
             return Ok(IOResult::Done(()));
         }
-        self.free_overflow_pages(first_overflow_page)
+        self.free_overflow_pages(chain)
     }
 
     /// The part of [Self::clear_overflow_pages] for a cell with overflow pages,
@@ -5570,35 +5574,25 @@ impl BTreeCursor {
     /// with this code inlined, each overwrite or delete of a cell saved and
     /// restored the registers that only this code uses.
     #[inline(never)]
-    fn free_overflow_pages(&mut self, first_overflow_page: Option<u32>) -> IOResultOr<()> {
+    fn free_overflow_pages(&mut self, chain: Option<OverflowChain>) -> IOResultOr<()> {
         // `database_size` is invariant for the duration of this invocation, so
         // read the page-1 header at most once and reuse it for every overflow
         // page validation below instead of re-reading it per `ReadNext`.
         let mut database_size: Option<u32> = None;
         loop {
             match self.overflow_state.clone() {
-                OverflowState::Start => {
-                    if let Some(next_page) = first_overflow_page {
-                        let database_size =
-                            return_if_io!(self.overflow_database_size(&mut database_size));
-                        if unlikely(!Self::valid_overflow_page_id(next_page, database_size)) {
-                            self.overflow_state = OverflowState::Start;
-                            return Err(
-                                LimboError::Corrupt("Invalid overflow page number".into()).into()
-                            );
-                        }
-                        // No mutations precede this read in the Start branch,
-                        // so a spill yield safely re-enters here.
-                        let (page, c) = return_if_io!(self.read_page(next_page as i64));
-                        self.overflow_state = OverflowState::ProcessPage { next_page: page };
-                        if let Some(c) = c {
-                            io_yield_one!(c);
-                        }
-                    } else {
-                        self.overflow_state = OverflowState::Done;
+                // No mutations precede the read of the first page, so a spill
+                // yield safely re-enters here, as it does in ReadNext.
+                OverflowState::Start => match chain {
+                    Some(OverflowChain { first, pages }) => {
+                        return_if_io!(self.read_overflow_page(first, pages, &mut database_size));
                     }
-                }
-                OverflowState::ProcessPage { next_page: page } => {
+                    None => self.overflow_state = OverflowState::Done,
+                },
+                OverflowState::ProcessPage {
+                    next_page: page,
+                    left,
+                } => {
                     turso_assert!(page.is_loaded(), "page should be loaded");
 
                     let contents = page.get_contents();
@@ -5610,26 +5604,13 @@ impl BTreeCursor {
                     // free_page returned `Done` — commit `next` to state
                     // BEFORE any fallible IO so re-entry cannot invoke
                     // `free_page` again on the now-freed page.
-                    if next != 0 {
-                        self.overflow_state = OverflowState::ReadNext { next };
-                    } else {
-                        self.overflow_state = OverflowState::Done;
-                    }
+                    self.overflow_state = match left - 1 {
+                        0 => OverflowState::Done,
+                        left => OverflowState::ReadNext { next, left },
+                    };
                 }
-                OverflowState::ReadNext { next } => {
-                    let database_size =
-                        return_if_io!(self.overflow_database_size(&mut database_size));
-                    if unlikely(!Self::valid_overflow_page_id(next, database_size)) {
-                        self.overflow_state = OverflowState::Start;
-                        return Err(
-                            LimboError::Corrupt("Invalid overflow page number".into()).into()
-                        );
-                    }
-                    let (page, c) = return_if_io!(self.pager.read_page(next as i64));
-                    self.overflow_state = OverflowState::ProcessPage { next_page: page };
-                    if let Some(c) = c {
-                        io_yield_one!(c);
-                    }
+                OverflowState::ReadNext { next, left } => {
+                    return_if_io!(self.read_overflow_page(next, left, &mut database_size));
                 }
                 OverflowState::Done => {
                     self.overflow_state = OverflowState::Start;
@@ -5637,6 +5618,29 @@ impl BTreeCursor {
                 }
             };
         }
+    }
+
+    /// Reads the overflow page `id` to free it: the first of `left` pages.
+    fn read_overflow_page(
+        &mut self,
+        id: u32,
+        left: usize,
+        database_size: &mut Option<u32>,
+    ) -> IOResultOr<()> {
+        let database_size = return_if_io!(self.overflow_database_size(database_size));
+        // A page of the b-tree itself is no overflow page: SQLite sees that it is in use.
+        if unlikely(
+            !Self::valid_overflow_page_id(id, database_size) || self.stack.contains(id as usize),
+        ) {
+            self.overflow_state = OverflowState::Start;
+            return Err(LimboError::Corrupt("Invalid overflow page number".into()).into());
+        }
+        let (next_page, c) = return_if_io!(self.read_page(id as i64));
+        self.overflow_state = OverflowState::ProcessPage { next_page, left };
+        if let Some(c) = c {
+            io_yield_one!(c);
+        }
+        Ok(IOResult::Done(()))
     }
 
     /// Read `database_size` from the page-1 header at most once per
@@ -5782,7 +5786,7 @@ impl BTreeCursor {
 
                     //  We have not yet processed all cells in this page
                     //  Get the current cell
-                    let cell = contents.cell_get(cell_idx as usize, self.usable_space())?;
+                    let links = contents.cell_links(cell_idx as usize, self.usable_space())?;
 
                     match contents.is_leaf() {
                         //  For a leaf cell, clear the overflow pages associated with this cell
@@ -5791,7 +5795,7 @@ impl BTreeCursor {
                             // ClearOverflowPages and LoadPage states only
                             // come back to ProcessPage. The loop stays in
                             // ProcessPage, which moves to the next cell.
-                            let no_overflow = cell.first_overflow_page().is_none()
+                            let no_overflow = links.overflow.is_none()
                                 && matches!(self.overflow_state, OverflowState::Start);
                             let destroy_info = self
                                 .state
@@ -5799,28 +5803,24 @@ impl BTreeCursor {
                                 .expect("unable to get a mut reference to destroy state in cursor");
                             destroy_info.removed_entries += 1;
                             if !no_overflow {
-                                destroy_info.state = DestroyState::ClearOverflowPages { cell };
+                                destroy_info.state = DestroyState::ClearOverflowPages { links };
                             }
                             continue;
                         }
                         //  For interior cells, check the type of cell to determine what to do
-                        false => match &cell {
+                        false => match links.left_child {
                             //  For index interior cells, remove the overflow pages
-                            BTreeCell::IndexInteriorCell(_) => {
+                            _ if !contents.is_table() => {
                                 let destroy_info = self.state.mut_destroy_info().expect(
                                     "unable to get a mut reference to destroy state in cursor",
                                 );
                                 destroy_info.removed_entries += 1;
-                                destroy_info.state = DestroyState::ClearOverflowPages { cell };
+                                destroy_info.state = DestroyState::ClearOverflowPages { links };
                                 continue;
                             }
                             //  For all other interior cells, load the left child page
-                            _ => {
-                                let child_page_id = match &cell {
-                                    BTreeCell::TableInteriorCell(cell) => cell.left_child_page,
-                                    BTreeCell::IndexInteriorCell(cell) => cell.left_child_page,
-                                    _ => panic!("expected interior cell"),
-                                };
+                            left_child => {
+                                let child_page_id = left_child.expect("an interior cell");
                                 // Spill yield routed through `PendingDescent`
                                 // — see the rightmost branch comment above.
                                 match self.pager.read_page(child_page_id as i64)? {
@@ -5850,11 +5850,11 @@ impl BTreeCursor {
                         },
                     }
                 }
-                DestroyState::ClearOverflowPages { cell } => {
-                    return_if_io!(self.clear_overflow_pages(cell.first_overflow_page()));
-                    match cell {
+                DestroyState::ClearOverflowPages { links } => {
+                    return_if_io!(self.clear_overflow_pages(links.overflow));
+                    match links.left_child {
                         //  For an index interior cell, clear the left child page now that overflow pages have been cleared
-                        BTreeCell::IndexInteriorCell(index_int_cell) => {
+                        Some(left_child) => {
                             // `clear_overflow_pages` has returned `Done` and
                             // reset its internal state to `Start`. Re-entry
                             // into `ClearOverflowPages` would re-run it
@@ -5862,7 +5862,7 @@ impl BTreeCursor {
                             // route a spill yield from the read through
                             // `PendingDescent` to skip back into the descent
                             // path.
-                            let target = index_int_cell.left_child_page as i64;
+                            let target = left_child as i64;
                             match self.pager.read_page(target)? {
                                 IOResult::Done((child_page, c)) => {
                                     self.stack.push(child_page)?;
@@ -5884,14 +5884,13 @@ impl BTreeCursor {
                             }
                         }
                         //  For any leaf cell, advance the index now that overflow pages have been cleared
-                        BTreeCell::TableLeafCell(_) | BTreeCell::IndexLeafCell(_) => {
+                        None => {
                             let destroy_info = self
                                 .state
                                 .mut_destroy_info()
                                 .expect("unable to get a mut reference to destroy state in cursor");
                             destroy_info.state = DestroyState::LoadPage;
                         }
-                        _ => panic!("unexpected cell type"),
                     }
                 }
                 DestroyState::PendingDescent { target } => {
@@ -6466,8 +6465,14 @@ impl BTreeCursor {
                             "the cell region and the parsed cell disagree on the first overflow page"
                         );
                     }
-                    let old_first_overflow_page = *old_first_overflow_page;
-                    return_if_io!(self.clear_overflow_pages(old_first_overflow_page));
+                    let chain = match *old_first_overflow_page {
+                        Some(_) => {
+                            let contents = page.get_contents();
+                            contents.cell_links(cell_idx, self.usable_space())?.overflow
+                        }
+                        None => None,
+                    };
+                    return_if_io!(self.clear_overflow_pages(chain));
                     let contents = page.get_contents();
 
                     // if it all fits in local space and old_local_size is enough, do an in-place overwrite
@@ -7325,7 +7330,8 @@ impl CursorTrait for BTreeCursor {
 
                 DeleteState::ClearOverflowPages { cell, .. } => {
                     let cell = cell.clone();
-                    return_if_io!(self.clear_overflow_pages(cell.first_overflow_page()));
+                    let chain = cell.overflow_chain(self.usable_space());
+                    return_if_io!(self.clear_overflow_pages(chain));
 
                     let CursorState::Delete(DeleteState::ClearOverflowPages {
                         cell_idx,
@@ -7722,15 +7728,15 @@ impl CursorTrait for BTreeCursor {
 
                             if cell_idx <= contents.cell_count() {
                                 break;
+                    if self.stack.current_cell_index() == 0 {
+                        self.check_child_page()?;
+                    }
                             }
                         }
                     }
 
                     let cell_idx = self.stack.current_cell_index() as usize;
 
-                    if self.stack.current_cell_index() == 0 {
-                        self.check_child_page()?;
-                    }
                     turso_assert_less_than_or_equal!(cell_idx, contents.cell_count());
                     turso_assert!(!contents.is_leaf());
 
@@ -12912,13 +12918,13 @@ mod tests {
                             seen.insert(cols.clone());
                         }
                         result = cols;
+                primary_key: Default::default(),
                         break;
                     }
                     result
                 };
                 tracing::info!("insert {}/{}: {:?}", i + 1, inserts, key);
                 keys.push(key.clone());
-                primary_key: Default::default(),
                 let regs = key
                     .iter()
                     .map(|col| Register::Value(Value::from_i64(*col)))
@@ -13088,13 +13094,13 @@ mod tests {
                 || table.seek(key.clone(), SeekOp::GE { eq_only: true }),
                 &pager,
             )
+            primary_key: Default::default(),
             .unwrap();
             let key = BTreeKey::new_table_rowid(rowid, Some(&record));
             run_until_done(|| table.insert(&key), &pager).unwrap();
             let seek = || {
                 index.seek(
                     SeekKey::IndexKey(record.as_record_ref()),
-            primary_key: Default::default(),
                     SeekOp::GE { eq_only: true },
                 )
             };
@@ -13198,13 +13204,13 @@ mod tests {
                     let key = {
                         let result;
                         loop {
+                primary_key: Default::default(),
                             let sizeof_blob = size(&mut rng);
                             let blob = (0..sizeof_blob)
                                 .map(|_| (rng.next_u64() % 256) as u8)
                                 .collect::<Vec<_>>();
                             if seen.contains(&blob) {
                                 continue;
-                primary_key: Default::default(),
                             } else {
                                 seen.insert(blob.clone());
                             }
@@ -13608,13 +13614,13 @@ mod tests {
                 run_until_done(
                     || {
                         cursor.seek(
+                primary_key: Default::default(),
                             SeekKey::IndexKey(record.as_record_ref()),
                             SeekOp::GE { eq_only: false },
                         )
                     },
                     pager.deref(),
                 )
-                primary_key: Default::default(),
                 .unwrap();
                 run_until_done(
                     || cursor.insert(&BTreeKey::new_index_key(record.as_record_ref())),
@@ -13873,7 +13879,7 @@ mod tests {
         // Clear overflow pages
         pager
             .io
-            .block(|| cursor.clear_overflow_pages(leaf_cell.first_overflow_page()))?;
+            .block(|| cursor.clear_overflow_pages(Some(OverflowChain { first: 2, pages: 3 })))?;
         let (freelist_pages, freelist_trunk_page) = pager
             .io
             .block(|| {
@@ -14066,7 +14072,7 @@ mod tests {
         // Try to clear non-existent overflow pages
         pager
             .io
-            .block(|| cursor.clear_overflow_pages(leaf_cell.first_overflow_page()))?;
+            .block(|| cursor.clear_overflow_pages(leaf_cell.overflow_chain(4096)))?;
         let (freelist_pages, freelist_trunk_page) = pager.io.block(|| {
             pager.with_header(|header| {
                 (
@@ -15575,13 +15581,13 @@ mod tests {
             || {
                 cursor.seek(
                     SeekKey::IndexKey(record.as_record_ref()),
+            primary_key: Default::default(),
                     SeekOp::GE { eq_only: true },
                 )
             },
             pager.deref(),
         )
         .unwrap();
-            primary_key: Default::default(),
         assert_eq!(found, SeekResult::Found);
         run_until_done(|| cursor.delete(), pager.deref()).unwrap();
 
@@ -15785,13 +15791,13 @@ mod tests {
             .unwrap();
         }
         run_until_done(|| cursor.last(), pager.deref()).unwrap();
+            primary_key: Default::default(),
         let depth = cursor.stack.current() + 1;
         assert!(
             depth >= shape.min_depth,
             "{shape:?}: the tree has only {depth} levels"
         );
         (pager, cursor)
-            primary_key: Default::default(),
     }
 
     /// Reads column 0 (`k`) of the current index entry.
@@ -17006,13 +17012,13 @@ mod tests {
                         writer.seek(
                             SeekKey::IndexKey(record.as_record_ref()),
                             SeekOp::GE { eq_only: true },
+                primary_key: Default::default(),
                         )
                     },
                     pager.deref(),
                 )
                 .unwrap()
             };
-                primary_key: Default::default(),
             let insert = |writer: &mut BTreeCursor, k: i64| {
                 seek_writer(writer, k);
                 let record = key(k);
