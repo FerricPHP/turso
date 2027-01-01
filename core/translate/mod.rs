@@ -324,6 +324,8 @@ impl Connection {
                 types(plan::naming_select(&query.plan).0)
             }
             Statement::Query(BoundStatement::Insert(insert)) => types(&insert.returning.columns),
+            // (One with RETURNING isn't a transfer.)
+            Statement::Query(BoundStatement::Transfer(..)) => Vec::new(),
             Statement::Query(BoundStatement::Update(update)) => update
                 .returning
                 .as_ref()

@@ -13920,14 +13920,6 @@ mod tests {
         }
         pager.io.step()?;
 
-        // Create leaf cell pointing to start of overflow chain
-        let leaf_cell = BTreeCell::TableLeafCell(TableLeafCell {
-            rowid: 1,
-            payload: unsafe { transmute::<&[u8], &'static [u8]>(large_payload.as_slice()) },
-            first_overflow_page: Some(2), // Point to first overflow page
-            payload_size: large_payload.len() as u64,
-        });
-
         let initial_freelist_pages = pager
             .io
             .block(|| pager.with_header(|header| header.freelist_pages))?
@@ -16319,10 +16311,10 @@ mod tests {
         }));
     }
 
-    /// The header of a page can have a wrong number of free bytes. A balance corrects it, also if
-    /// the page keeps its cells.
+    /// A balance doesn't write to a page that keeps its cells, as SQLite's editPage(): a wrong
+    /// number of free bytes in its header stays.
     #[test]
-    fn balance_corrects_free_space_of_page_that_keeps_its_cells() {
+    fn balance_leaves_a_page_that_keeps_its_cells() {
         let mut first_child = None;
         insert_after_corruption(|_, _, children| {
             let page = children[0].get_contents();
@@ -16332,7 +16324,7 @@ mod tests {
         .unwrap();
         let (page, cell_count) = first_child.unwrap();
         assert_eq!(page.get_contents().cell_count(), cell_count);
-        assert_eq!(page.get_contents().num_frag_free_bytes(), 0);
+        assert_eq!(page.get_contents().num_frag_free_bytes(), 50);
     }
 
     /// Changes the pages of a table: the root and its three children. Then inserts a row that the
