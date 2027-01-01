@@ -93,6 +93,7 @@ pub(crate) mod access_method;
 pub(crate) mod constraints;
 pub(crate) mod cost;
 mod cost_params;
+mod distinct_scan;
 pub(crate) mod join;
 mod lift_common_subexpressions;
 pub(crate) mod multi_index;
@@ -976,7 +977,6 @@ fn detect_simple_aggregate(
     // Common preconditions shared by count(*) and min/max.
     if plan.aggregates.len() != 1
         || plan.table_references.joined_tables().len() != 1
-        || plan.result_columns.len() != 1
         || plan.group_by.is_some()
         || plan.contains_constant_false_condition
         || plan.aggregates.first().unwrap().filter_expr.is_some()
@@ -998,10 +998,25 @@ fn detect_simple_aggregate(
     // loop at the first qualifying row and then computes the result column as
     // usual, so it also accepts a wrapper such as `COALESCE(MIN(x), 0)`, like
     // SQLite's minMaxQuery().
-    let result_is_aggregate = exprs_are_equivalent(result_expr, &agg.original_expr);
-    if !result_is_aggregate
-        && (!matches!(agg.func, AggFunc::Min | AggFunc::Max)
-            || !wrapper_reads_only_aggregate(result_expr, &agg.original_expr)?)
+    let result_is_aggregate =
+        plan.result_columns.len() == 1 && exprs_are_equivalent(result_expr, &agg.original_expr);
+    let is_min_or_max = matches!(agg.func, AggFunc::Min | AggFunc::Max);
+    if !result_is_aggregate && !is_min_or_max {
+        return Ok(None);
+    }
+    // Other columns beside MIN or MAX are of the row with that value. The loop
+    // keeps them for the first row it reads, but not what a subquery makes of
+    // them.
+    let mut reads_only_aggregate = true;
+    for column in &plan.result_columns {
+        reads_only_aggregate &= exprs_are_equivalent(&column.expr, &agg.original_expr)
+            || wrapper_reads_only_aggregate(&column.expr, &agg.original_expr)?;
+    }
+    if !reads_only_aggregate
+        && plan
+            .non_from_clause_subqueries
+            .iter()
+            .any(|subquery| subquery.correlated)
     {
         return Ok(None);
     }
@@ -3394,7 +3409,15 @@ fn find_table_access_plan(
     let maybe_order_target = match simple_aggregate_target {
         Some(target) => Some(target),
         None if order_by.is_empty() && group_by.is_none() => {
-            distinct_order_target(result_columns, distinct, table_references, resolver)?
+            let mut target =
+                distinct_order_target(result_columns, distinct, table_references, resolver)?;
+            if let Some(target) = &mut target {
+                target.limit = limit.as_ref().and_then(|limit| match &**limit {
+                    Expr::Literal(ast::Literal::Numeric(number)) => number.parse().ok(),
+                    _ => None,
+                });
+            }
+            target
         }
         None => compute_order_target(
             order_by,
@@ -3900,7 +3923,9 @@ fn apply_table_access_plan(
                 }
                 order_by.clear();
             }
-            OrderTargetPurpose::Extremum | OrderTargetPurpose::Distinct => {}
+            OrderTargetPurpose::Extremum
+            | OrderTargetPurpose::Distinct
+            | OrderTargetPurpose::EqualKeys => {}
         }
     }
 

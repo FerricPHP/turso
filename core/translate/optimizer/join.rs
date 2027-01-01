@@ -3237,6 +3237,7 @@ mod tests {
                 nulls_order: None,
             }],
             purpose: OrderTargetPurpose::EliminatesSort(EliminatesSortBy::Order),
+            limit: None,
         };
         let table_references = TableReferences::new(joined_tables, vec![]);
         let available_indexes = AvailableIndexes::default();

@@ -67,6 +67,9 @@ pub(super) enum OrderTargetPurpose {
     /// SQLite's WHERE_ORDERBY_MIN/MAX planning mode.
     Extremum,
     Distinct,
+    /// The plan is there, and equal keys of DISTINCT have to come next to each other in it, in
+    /// whatever direction it reads.
+    EqualKeys,
 }
 
 /// Which directions the columns of an index may have for an [OrderTarget].
@@ -84,7 +87,8 @@ impl OrderTargetPurpose {
     /// What wherePathSatisfiesOrderBy() asks for with WHERE_GROUPBY and WHERE_DISTINCTBY.
     fn directions(&self) -> Directions {
         match self {
-            OrderTargetPurpose::EliminatesSort(EliminatesSortBy::Group) => Directions::Any,
+            OrderTargetPurpose::EliminatesSort(EliminatesSortBy::Group)
+            | OrderTargetPurpose::EqualKeys => Directions::Any,
             OrderTargetPurpose::Distinct => Directions::Alike,
             OrderTargetPurpose::EliminatesSort(
                 EliminatesSortBy::Order | EliminatesSortBy::GroupByAndOrder,
@@ -102,7 +106,8 @@ impl OrderTargetPurpose {
                 EliminatesSortBy::Group | EliminatesSortBy::GroupByAndOrder,
             )
             | OrderTargetPurpose::Extremum
-            | OrderTargetPurpose::Distinct => KeyRequirement::Equality,
+            | OrderTargetPurpose::Distinct
+            | OrderTargetPurpose::EqualKeys => KeyRequirement::Equality,
         }
     }
 }
@@ -114,6 +119,8 @@ impl OrderTargetPurpose {
 pub(super) struct OrderTarget {
     pub(super) columns: Vec<ColumnOrder>,
     pub(super) purpose: OrderTargetPurpose,
+    /// The number in the LIMIT of a DISTINCT.
+    pub(super) limit: Option<u32>,
 }
 
 impl OrderTarget {
@@ -147,6 +154,7 @@ impl OrderTarget {
         Ok(Some(OrderTarget {
             columns: cols,
             purpose,
+            limit: None,
         }))
     }
 
@@ -322,12 +330,11 @@ pub(super) fn plan_groups_equal_keys(
     resolver: &Resolver,
 ) -> Result<bool> {
     for order in [SortOrder::Asc, SortOrder::Desc] {
-        // TODO: sqlite also does this for DISTINCT b, a on an index (a, b), we don't yet
         let Some(target) = OrderTarget::maybe_from_iterator(
             exprs.iter().map(|expr| (*expr, order, None)),
             tables,
             resolver,
-            OrderTargetPurpose::Distinct,
+            OrderTargetPurpose::EqualKeys,
         )?
         else {
             return Ok(false);
@@ -812,6 +819,7 @@ fn finalized_scan_subquery_order_consumed(
                 &OrderTarget {
                     columns: mapped_target,
                     purpose: OrderTargetPurpose::EliminatesSort(EliminatesSortBy::Order),
+                    limit: None,
                 },
                 0,
             )
@@ -1004,7 +1012,10 @@ pub(super) fn btree_access_order_consumed(
         .position(|c| c.is_rowid_alias());
 
     let directions = order_target.purpose.directions();
-    if directions != Directions::AsWritten && iter_dir == IterationDirection::Backwards {
+    if directions != Directions::AsWritten
+        && order_target.purpose != OrderTargetPurpose::EqualKeys
+        && iter_dir == IterationDirection::Backwards
+    {
         return OrderConsumption::NONE;
     }
     // The terms of GROUP BY and DISTINCT can come in any order, so here they come in the one of

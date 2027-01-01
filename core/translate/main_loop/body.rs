@@ -262,11 +262,28 @@ fn emit_loop_source<'a>(
                         minmax_keeps_best_reg: None,
                     }),
                 });
+                if let Some(flag) = t_ctx.reg_nonagg_emit_once_flag {
+                    emit_bare_columns(program, t_ctx, plan)?;
+                    program.emit_int(1, flag);
+                }
                 program.emit_insn(Insn::Goto {
                     target_pc: loop_end,
                 });
 
                 program.preassign_label_to_next_insn(label_on_null);
+                if let Some(flag) = t_ctx.reg_nonagg_emit_once_flag {
+                    // When every value is NULL, the columns are of the first row.
+                    let has_row = program.allocate_label();
+                    program.emit_insn(Insn::If {
+                        reg: flag,
+                        target_pc: has_row,
+                        jump_if_null: false,
+                    });
+                    emit_bare_columns(program, t_ctx, plan)?;
+                    program.emit_int(1, flag);
+                    program.preassign_label_to_next_insn(has_row);
+                    cache_bare_columns(t_ctx);
+                }
                 return Ok(());
             }
 
@@ -331,45 +348,8 @@ fn emit_loop_source<'a>(
                 None
             };
 
-            let col_start = t_ctx.reg_result_cols_start.unwrap();
-
-            // Process only non-aggregate columns
-            let non_agg_columns = plan
-                .result_columns
-                .iter()
-                .enumerate()
-                .filter(|(_, rc)| !rc.contains_aggregates);
-
-            for (i, rc) in non_agg_columns {
-                let reg = col_start + i;
-
-                // Must use no_constant_opt to prevent constant hoisting: in compound
-                // selects (UNION ALL), all branches share the same result registers,
-                // so hoisted constants from the last branch overwrite earlier branches.
-                translate_expr_no_constant_opt(
-                    program,
-                    Some(&plan.table_references),
-                    &rc.expr,
-                    reg,
-                    &t_ctx.resolver,
-                    NoConstantOptReason::RegisterReuse,
-                )?;
-            }
-
-            // Save the values of the columns that are read after the loop,
-            // where the cursors no longer point at this row.
-            for (column, reg) in &t_ctx.ungrouped_agg_bare_columns {
-                translate_expr(
-                    program,
-                    Some(&plan.table_references),
-                    column,
-                    *reg,
-                    &t_ctx.resolver,
-                )?;
-                t_ctx
-                    .resolver
-                    .cache_expr_reg(Cow::Owned(column.clone()), *reg);
-            }
+            emit_bare_columns(program, t_ctx, plan)?;
+            cache_bare_columns(t_ctx);
 
             if let Some(label) = label_emit_nonagg_only_once {
                 program.preassign_label_to_next_insn(label);
@@ -645,4 +625,58 @@ pub(super) fn emit_unmatched_row_conditions_and_loop<'a>(
         LoopBodyEmitter::emit_with_row_continue_label(program, t_ctx, plan, skip_label)?;
     }
     Ok(())
+}
+
+/// Keeps the columns beside the aggregates of a query without GROUP BY that are
+/// of the current row: after the loop the cursors no longer point at it.
+fn emit_bare_columns(
+    program: &mut ProgramBuilder,
+    t_ctx: &TranslateCtx<'_>,
+    plan: &SelectPlan,
+) -> Result<()> {
+    let col_start = t_ctx.reg_result_cols_start.unwrap();
+
+    // Process only non-aggregate columns
+    let non_agg_columns = plan
+        .result_columns
+        .iter()
+        .enumerate()
+        .filter(|(_, rc)| !rc.contains_aggregates);
+
+    for (i, rc) in non_agg_columns {
+        let reg = col_start + i;
+
+        // Must use no_constant_opt to prevent constant hoisting: in compound
+        // selects (UNION ALL), all branches share the same result registers,
+        // so hoisted constants from the last branch overwrite earlier branches.
+        translate_expr_no_constant_opt(
+            program,
+            Some(&plan.table_references),
+            &rc.expr,
+            reg,
+            &t_ctx.resolver,
+            NoConstantOptReason::RegisterReuse,
+        )?;
+    }
+
+    for (column, reg) in &t_ctx.ungrouped_agg_bare_columns {
+        translate_expr(
+            program,
+            Some(&plan.table_references),
+            column,
+            *reg,
+            &t_ctx.resolver,
+        )?;
+    }
+    Ok(())
+}
+
+/// What is computed after the loop reads the columns that [emit_bare_columns]
+/// kept.
+fn cache_bare_columns(t_ctx: &mut TranslateCtx<'_>) {
+    for (column, reg) in &t_ctx.ungrouped_agg_bare_columns {
+        t_ctx
+            .resolver
+            .cache_expr_reg(Cow::Owned(column.clone()), *reg);
+    }
 }

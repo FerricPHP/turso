@@ -32,6 +32,7 @@ use crate::vdbe::affinity::Affinity;
 use crate::vdbe::hash_table::DEFAULT_MEM_BUDGET;
 use crate::{
     schema::{FromClauseSubquery, Index, IndexColumn, Table},
+    stats::TableStat,
     translate::plan::{IndexMethodQuery, IterationDirection, JoinOrderMember, JoinedTable},
     vtab::VirtualTable,
     LimboError, Result,
@@ -47,6 +48,7 @@ use super::{
         estimate_index_cost, estimate_rows_per_seek, estimate_scan_cost, estimate_seek_cost,
         estimate_sort_cpu_cost, AnalyzeCtx, Cost, IndexInfo, TableRows,
     },
+    distinct_scan,
     join::JoinPlanningContext,
     multi_index::{MultiIndexBranchParams, MultiIndexTableWork},
     order::{
@@ -299,8 +301,12 @@ impl AccessMethodSearch<'_, '_> {
             analyze_stats,
             params,
             is_for_write,
+            table_references,
+            where_clause,
+            resolver,
             ..
         } = *planning_context;
+        let is_join = table_references.joined_tables().len() > 1;
         let keeps_right_rows = rhs_table
             .join_info
             .as_ref()
@@ -375,8 +381,57 @@ impl AccessMethodSearch<'_, '_> {
             [None, Some(0)].map(move |cut| (candidate, cut))
         });
         let mut full_key_is_ordered = false;
+        // What SQLite reads for a DISTINCT, MIN() or MAX() on one table.
+        let choice = match (maybe_order_target, &rhs_table.table) {
+            (Some(target), Table::BTree(table))
+                if table_references.joined_tables().len() == 1 && has_rowid_candidate =>
+            {
+                let stats =
+                    analyze_stats.table_stats(rhs_table.namespace.id, rhs_table.table.name());
+                let of_all = |stats: &TableStat| {
+                    let mut indexes = stats.index_stats.values();
+                    stats
+                        .row_count
+                        .or_else(|| indexes.find_map(|stat| stat.total_rows))
+                };
+                let counts = distinct_scan::Counts {
+                    table: stats.and_then(of_all),
+                    of_index: &|index, columns| {
+                        let stat = stats?.index_stat(&index.name)?;
+                        match columns {
+                            0 => stat.total_rows,
+                            n => stat.avg_rows_per_distinct_prefix.get(n - 1).copied(),
+                        }
+                    },
+                };
+                distinct_scan::choice(
+                    table,
+                    &counts,
+                    rhs_constraints,
+                    where_clause,
+                    target,
+                    |index| rhs_table.index_is_covering(index),
+                    |at| {
+                        let mut keys = SmallVec::new();
+                        fill_usable_constraints_for_lhs_mask(
+                            &rhs_constraints.constraints,
+                            &rhs_constraints.candidates[at].refs,
+                            lhs_mask,
+                            rhs_table_idx,
+                            &mut keys,
+                        );
+                        keys.to_vec()
+                    },
+                )
+            }
+            _ => None,
+        };
+        let choice = choice.map(|at| &rhs_constraints.candidates[at]);
         for (candidate, cut) in candidates {
             if cut.is_some() && !has_in_terms {
+                continue;
+            }
+            if choice.is_some_and(|choice| !std::ptr::eq(choice, candidate)) {
                 continue;
             }
             usable_constraint_refs.clear();
@@ -510,7 +565,7 @@ impl AccessMethodSearch<'_, '_> {
             if cut.is_none() {
                 full_key_is_ordered = is_index_ordered;
             }
-            if index_info.is_none() && !is_index_ordered {
+            if index_info.is_none() && !is_index_ordered && choice.is_none() {
                 continue;
             }
             // What the scan of a whole index costs that has all columns of the query,
@@ -521,9 +576,34 @@ impl AccessMethodSearch<'_, '_> {
                         && index_info.is_some_and(|info| info.covering) =>
                 {
                     let (factor, is_taken) = covering_scan_factor(table, index);
-                    let is_taken = is_taken && !(is_for_write && table.has_rowid);
+                    // An UPDATE changes the rows in the order of the table, unless SQLite
+                    // seeks for a term that has no seek here.
+                    let is_taken = is_taken
+                        && (!is_for_write
+                            || !table.has_rowid
+                            || super::sqlite_can_use_index(rhs_table, where_clause, resolver)?);
+                    // In a join the rowids can have the first terms of an order that the
+                    // later tables go on with.
+                    let is_taken = is_taken
+                        && !maybe_order_target.is_some_and(|target| {
+                            let begins = |index: Option<&Index>| {
+                                btree_access_order_consumed(
+                                    rhs_table,
+                                    IterationDirection::Forwards,
+                                    index,
+                                    &[],
+                                    &rhs_constraints.constraints,
+                                    target,
+                                    0,
+                                )
+                                .consumed
+                                    > 0
+                            };
+                            is_join && begins(None) && !begins(Some(index))
+                        });
                     let is_partial = index.where_clause.is_some();
-                    if has_rowid_candidate && !is_index_ordered && !is_partial && !is_taken {
+                    let is_choice = is_index_ordered || choice.is_some();
+                    if has_rowid_candidate && !is_choice && !is_partial && !is_taken {
                         continue;
                     }
                     Some(factor)
@@ -590,6 +670,15 @@ impl AccessMethodSearch<'_, '_> {
                     Some(&analyze_ctx),
                 ),
             };
+            // What an index saves in a scan is too little to change the order of the tables: SQLite
+            // rounds it away beside what the other tables cost.
+            let kept_cost = match covering_scan {
+                Some(_) if is_join => {
+                    let rows = *candidate_base_row_count;
+                    estimate_scan_cost(rows, input_cardinality, params)
+                }
+                _ => cost,
+            };
             let ranked_cost = if has_in_terms {
                 let rows_read = match index_info {
                     Some(index_info) if !usable_constraint_refs.is_empty() => {
@@ -627,10 +716,10 @@ impl AccessMethodSearch<'_, '_> {
             let costs_equal = (ranked_cost.0 - adjusted_best.0).abs() < 1e-9;
             // The adjusted output only breaks a tie of costs. Most candidates cost
             // more than the best one, and they do not need it.
-            if !is_cheaper && !costs_equal {
+            if !is_cheaper && !costs_equal && choice.is_none() {
                 continue;
             }
-            best_adjusted_output = if is_cheaper {
+            best_adjusted_output = if is_cheaper || choice.is_some() {
                 None
             } else {
                 // Adjusted output: lower means the loop delivers fewer rows downstream.
@@ -661,7 +750,7 @@ impl AccessMethodSearch<'_, '_> {
                 index: candidate.index.clone(),
                 constraint_refs: std::mem::take(&mut usable_constraint_refs),
                 base_row_count: candidate_base_row_count,
-                cost,
+                cost: kept_cost,
             };
         }
 

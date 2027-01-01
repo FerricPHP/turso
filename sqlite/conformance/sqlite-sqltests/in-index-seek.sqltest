@@ -1522,16 +1522,15 @@ expect {
     r|c2|d9
 }
 
-# The loop of an IN column cannot read its values in descending order yet.
-# Thus the seek stops before the IN column, and a backward scan of the index
-# gives the order without a sort.
+# The loop of an IN column reads its values in descending order too, so the
+# index gives the order without a sort.
 @setup in_key_pk4
 @skip-if sqlite "query plan explanation output is different in sqlite"
 test in-key-plan-order-by-in-column-desc-limit {
     EXPLAIN QUERY PLAN SELECT b, c, d FROM pk4 WHERE a = 'x' AND b IN ('r', 'p', 'z') ORDER BY b DESC, c DESC LIMIT 6;
 }
 expect {
-    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=?)
+    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=?)
 }
 
 @setup in_key_pk4

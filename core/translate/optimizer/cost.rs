@@ -123,7 +123,7 @@ pub(super) fn rows_per_leaf_page_for_index(
 }
 
 /// 10 times the base 2 logarithm of `x`, as SQLite rounds it (sqlite3LogEst()).
-fn log_est(mut x: u32) -> i32 {
+pub(super) fn log_est(mut x: u32) -> i32 {
     if x < 2 {
         return 0;
     }
@@ -167,7 +167,12 @@ pub(super) fn covering_scan_factor(table: &BTreeTable, index: &Index) -> (f64, b
         of_index < of_table || (of_index == of_table && !table.checks_primary_key_before(index))
     };
     let factor = f64::from(of_index - of_table) / 10.0;
-    let before_the_table = if of_index == of_table { 0.999 } else { 1.0 };
+    // Of two that cost the same a table with rowids comes before its indexes.
+    let before_the_table = match (of_index == of_table, table.has_rowid) {
+        (false, _) => 1.0,
+        (true, false) => 0.999,
+        (true, true) => 1.001,
+    };
     (factor.exp2() * before_the_table, is_taken)
 }
 

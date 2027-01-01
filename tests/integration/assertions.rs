@@ -402,7 +402,7 @@ mod tests {
             &conn,
             "EXPLAIN QUERY PLAN SELECT id FROM t"
         ))
-        .uses_no_index()
+        .uses_index("idx_name")
         .scans_table("t")
         .has_table_access_order(["t"])
         .has_step_containing("SCAN t")
