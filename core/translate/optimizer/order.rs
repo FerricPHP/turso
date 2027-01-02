@@ -2,6 +2,7 @@ use crate::ast::{self, SortOrder, TableInternalId};
 use crate::dialect::{DialectTyper, KeyRequirement};
 use crate::schema::{impl_effective_nulls_order, Column, Table};
 use crate::translate::expr_context::ExprContext;
+use crate::turso_debug_assert;
 use crate::vdbe::affinity::Affinity;
 use crate::Result;
 use crate::{
@@ -23,7 +24,6 @@ use crate::{
     },
     util::exprs_are_equivalent,
 };
-use crate::{turso_assert_greater_than_or_equal, turso_debug_assert};
 
 use super::{access_method::AccessMethod, cost::index_access_is_unique_point_lookup, join::JoinN};
 
@@ -261,17 +261,14 @@ pub(super) fn compute_order_target(
             // it contains all the necessary columns required for the ORDER BY, and the GROUP BY columns are now in the correct order.
             // First, however, we need to make sure the GROUP BY sorter's column sort directions and NULLS
             // ordering match the ORDER BY requirements.
-            turso_assert_greater_than_or_equal!(group_by.exprs.len(), order_by.len());
-            for (i, (_, order_by_dir, order_by_nulls)) in order_by.iter().enumerate() {
-                group_by.sort_order[i] = *order_by_dir;
-                group_by.nulls_order[i] = *order_by_nulls;
-            }
-            // The sort_by_key above reordered group_by.exprs but not sort_order,
-            // so remaining positions may have stale values. GROUP BY columns not
-            // in ORDER BY should default to ASC (matching SQLite's tie-breaking).
-            for i in order_by.len()..group_by.sort_order.len() {
-                group_by.sort_order[i] = SortOrder::Asc;
-                group_by.nulls_order[i] = None;
+            // GROUP BY columns not in ORDER BY are ASC (matching SQLite's tie-breaking).
+            for (i, expr) in group_by.exprs.iter().enumerate() {
+                let term = order_by
+                    .iter()
+                    .find(|(order_by_expr, _, _)| exprs_are_equivalent(expr, order_by_expr));
+                let (order, nulls) = term.map_or((SortOrder::Asc, None), |term| (term.1, term.2));
+                group_by.sort_order[i] = order;
+                group_by.nulls_order[i] = nulls;
             }
             // Now we can remove the ORDER BY from the query.
             order_by.clear();

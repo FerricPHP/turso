@@ -846,7 +846,10 @@ fn optimize_arms(
         .filter(|keys| is_union_all && keys.iter().all(|(.., collation)| collation.is_none()));
     let arms = left.iter_mut().map(|(arm, _)| arm);
     for arm in arms.chain([right_most.as_mut()]) {
-        let has_order = keys.is_some() && arm.values.is_empty() && arm.window.is_none();
+        let has_order = keys.is_some()
+            && arm.values.is_empty()
+            && arm.window.is_none()
+            && !arm.distinctness.is_distinct_on();
         for (column, order, nulls, _) in keys.unwrap_or_default().iter().filter(|_| has_order) {
             let value = arm.result_columns[*column].expr.clone();
             arm.order_by.push((Box::new(value), *order, *nulls));

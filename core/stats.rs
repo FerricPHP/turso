@@ -1,4 +1,5 @@
 use crate::namespace::NamespaceId;
+use crate::sync::atomic::Ordering;
 use crate::sync::Arc;
 use crate::types::IOResultOr;
 use rustc_hash::FxHashMap as HashMap;
@@ -211,7 +212,12 @@ fn refresh_analyze_stats_nonblock_inner(
                     return Ok(IOResult::Done(()));
                 }
                 if matches!(conn.get_tx_state(), TransactionState::Write { .. }) {
-                    return Ok(IOResult::Done(()));
+                    if conn.get_mv_tx().is_some() {
+                        return Ok(IOResult::Done(()));
+                    }
+                    // Only this connection sees them until the transaction ends.
+                    conn.has_analyzed_in_transaction
+                        .store(true, Ordering::Relaxed);
                 }
                 let schema_snapshot = { conn.schema.read().clone() };
                 if schema_snapshot
@@ -252,7 +258,9 @@ fn refresh_analyze_stats_nonblock_inner(
                         // example during `reparse_schema`) can be updated in
                         // place without cloning.
                         *st = RefreshAnalyzeStatsState::Start;
-                        let install = if publish_to_shared {
+                        let is_in_write =
+                            matches!(conn.get_tx_state(), TransactionState::Write { .. });
+                        let install = if publish_to_shared && !is_in_write {
                             install_analyze_stats(conn, stats)
                         } else {
                             conn.with_schema_mut(|schema| {

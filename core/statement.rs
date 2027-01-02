@@ -635,6 +635,15 @@ impl Statement {
         self.finish_step(res, waker)
     }
 
+    /// Whether the transaction that this statement has ended had an ANALYZE in it.
+    fn ends_transaction_with_analyze(&self) -> bool {
+        let flag = &self.connection.has_analyzed_in_transaction;
+        flag.load(Ordering::Relaxed)
+            && self.origin.is_top_level()
+            && self.connection.has_no_open_transaction_state()
+            && flag.swap(false, Ordering::Relaxed)
+    }
+
     /// Advance the post-ANALYZE stats refresh. Returns `IO`/`Yield` while the
     /// `sqlite_stat1` scan waits and `Done` once it finished or gave up; the
     /// refresh is best-effort, so its errors are logged, not surfaced.
@@ -801,7 +810,7 @@ impl Statement {
             self.state.query_deadline = None;
 
             // After ANALYZE completes, refresh in-memory stats so planners can use them.
-            if self.program.refreshes_analyze_stats {
+            if self.program.refreshes_analyze_stats || self.ends_transaction_with_analyze() {
                 // The stats refresh runs a SELECT on this same connection. At
                 // this point ANALYZE is already Done, so it must not count as a
                 // sibling root statement for that internal SELECT.

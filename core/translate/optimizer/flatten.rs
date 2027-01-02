@@ -29,6 +29,11 @@ use rustc_hash::FxHashMap as HashMap;
 
 use super::{constraints, Optimizable};
 
+/// How large the expressions can be that the merge of a subquery makes. Subqueries in each other
+/// that have a column several times multiply them again and again: SQLite takes gigabytes then. Not
+/// merged, such a subquery gives the same rows.
+const MOST_MERGED: usize = 50_000;
+
 /// Makes a UNION ALL of each query, here and within, that reads one in FROM: one query for each of
 /// its parts.
 pub(super) fn flatten_unions(
@@ -413,7 +418,7 @@ fn drop_order_without_use(plan: &mut SelectPlan, at: usize) {
         return;
     };
     let is_used = (!has_order && !is_join) || needs_order || needs_ordered_rows(sub);
-    if !is_used && sub.limit.is_none() {
+    if !is_used && sub.limit.is_none() && !sub.distinctness.is_distinct_on() {
         sub.order_by.clear();
     }
 }
@@ -527,6 +532,9 @@ fn flatten(
     let Some(columns) = values_of_columns(plan, at, id, is_outer, resolver)? else {
         return Ok(false);
     };
+    if size_of_merged(plan, id, &columns) > MOST_MERGED {
+        return Ok(false);
+    }
     let has_value =
         |column: usize| !matches!(columns[column], Expr::Column { .. } | Expr::RowId { .. });
     name_collations(plan, id, &has_value, resolver)?;
@@ -535,6 +543,22 @@ fn flatten(
     }
     merge(plan, at, id, is_outer, &columns)?;
     Ok(true)
+}
+
+/// How many parts the expressions have that come in place of the columns of a subquery.
+fn size_of_merged(plan: &SelectPlan, id: TableInternalId, columns: &[Expr]) -> usize {
+    let sizes: Vec<usize> = columns.iter().map(size_of_expr).collect();
+    let used = Uses::of(plan, id).columns;
+    used.iter().map(|column| sizes[*column]).sum()
+}
+
+fn size_of_expr(expr: &Expr) -> usize {
+    let mut size = 0;
+    let _ = walk_expr(expr, &mut |_| {
+        size += 1;
+        Ok(WalkControl::Continue)
+    });
+    size
 }
 
 /// Takes the tests for NOT NULL of columns that are NOT NULL out of the subquery. As conditions of
@@ -1180,6 +1204,7 @@ fn takes_terms(sub: &Plan, resolver: &Resolver<'_>) -> Result<bool> {
             && sub.limit.is_none()
             && sub.offset.is_none()
             && sub.values.is_empty()
+            && !sub.distinctness.is_distinct_on()
             && sub.codegen_error.is_none()
     };
     match sub {

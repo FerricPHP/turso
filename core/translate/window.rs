@@ -229,6 +229,13 @@ fn split_window_layer(
             compute_group_by_sort_order(&group_by.exprs, &order);
     }
 
+    // The rows come in the order of the window, so an ORDER BY that asks for no more is removed
+    // (sqlite3WindowRewrite()).
+    let keeps_first = outer_plan.distinctness.is_distinct_on();
+    if !keeps_first && is_order_of_window(&outer_plan.order_by, &current_window) {
+        outer_plan.order_by.clear();
+    }
+
     // Build the ORDER BY clause for the subquery by concatenating the window’s PARTITION BY
     // columns with its ORDER BY columns.This ensures that rows in the subquery are returned
     // in the correct order for partitioning and window function evaluation.
@@ -325,6 +332,23 @@ fn split_window_layer(
     });
     move_subqueries_read_by_inner_plan(outer_plan, &mut inner_plan)?;
     Ok((Box::new(current_window), inner_plan, subquery_id))
+}
+
+/// Whether `order_by` begins as the PARTITION BY and ORDER BY of `window` do and has nothing more.
+fn is_order_of_window(
+    order_by: &[(Box<Expr>, SortOrder, Option<crate::ast::NullsOrder>)],
+    window: &Window,
+) -> bool {
+    let partition = window.partition_by.iter();
+    let partition = partition.map(|expr| (expr, SortOrder::Asc, None));
+    let order = window.order_by.iter();
+    let order = order.map(|(expr, direction, nulls)| (expr, *direction, *nulls));
+    let mut of_window = partition.chain(order);
+    order_by.iter().all(|(expr, direction, nulls)| {
+        of_window.next().is_some_and(|(of_window, own, own_nulls)| {
+            own == *direction && own_nulls == *nulls && exprs_are_equivalent(of_window, expr)
+        })
+    })
 }
 
 /// Moves the bound subqueries that the expressions of `inner_plan` read from

@@ -861,6 +861,9 @@ pub struct Connection {
     /// handles; a handle re-positions on its next blob operation after the
     /// checkpoint's cache clear).
     pub(crate) n_active_blob_statements: AtomicI32,
+    /// Whether ANALYZE ran in the transaction that is open. Its statistics are read again when the
+    /// transaction ends, for the other connections, or as they were before.
+    pub(crate) has_analyzed_in_transaction: AtomicBool,
     /// How many unfinished statements have opened a transaction with a
     /// `Transaction` instruction, that is, read or write a database file.
     /// SQLite's `db->nVdbeRead`. Each [`Reading`] counts as one.
@@ -1093,6 +1096,7 @@ impl Connection {
             n_active_writes: AtomicI32::new(0),
             n_active_root_statements: AtomicI32::new(0),
             n_active_blob_statements: AtomicI32::new(0),
+            has_analyzed_in_transaction: AtomicBool::new(false),
             n_active_read_statements: AtomicI32::new(0),
             n_active_destroy_statements: AtomicI32::new(0),
             n_active_mvcc_commits: AtomicI32::new(0),
@@ -2292,7 +2296,7 @@ impl Connection {
         self.get_tx_state().is_pending_concurrent()
     }
 
-    fn has_no_open_transaction_state(&self) -> bool {
+    pub(crate) fn has_no_open_transaction_state(&self) -> bool {
         self.get_tx_state().no_btree_tx_open()
             && self.get_mv_tx().is_none()
             && self.next_attached_mv_tx().is_none()
