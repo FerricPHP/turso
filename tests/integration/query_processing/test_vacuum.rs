@@ -305,6 +305,48 @@ fn test_auto_vacuum_pragma_applies_to_fresh_database() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The pointer map is written at the commit. Until then, it does not say which
+/// overflow page is the next one of a row.
+#[test]
+fn test_auto_vacuum_overflow_pages_of_rows_changed_in_a_transaction() -> anyhow::Result<()> {
+    let opts = DatabaseOpts::new().with_autovacuum(true);
+    let tmp_db = TempDatabase::builder().with_opts(opts).build();
+    let conn = tmp_db.connect_limbo();
+    let insert = |id: i64, size: i64| {
+        conn.execute(format!(
+            "INSERT INTO t VALUES ({id}, hex(zeroblob({size})))"
+        ))
+    };
+
+    conn.execute("PRAGMA page_size = 512")?;
+    conn.execute("PRAGMA auto_vacuum = 1")?;
+    conn.execute("CREATE TABLE t(a INTEGER PRIMARY KEY, b)")?;
+    for (id, size) in [(1, 2000), (2, 1000), (3, 3000)] {
+        insert(id, size)?;
+    }
+    conn.execute("BEGIN")?;
+    conn.execute("DELETE FROM t WHERE a = 2")?;
+    insert(8, 900)?;
+    insert(9, 2500)?;
+    for id in [8, 9, 3] {
+        conn.execute(format!("DELETE FROM t WHERE a = {id}"))?;
+    }
+    conn.execute("COMMIT")?;
+    assert_eq!(run_integrity_check(&conn), "ok");
+    assert_eq!(scalar_i64(&conn, "PRAGMA page_count"), 10);
+
+    conn.execute("BEGIN")?;
+    conn.execute("DELETE FROM t")?;
+    insert(4, 1500)?;
+    conn.execute("DELETE FROM t WHERE a = 4")?;
+    insert(5, 700)?;
+    conn.execute("COMMIT")?;
+    assert_eq!(run_integrity_check(&conn), "ok");
+    assert_eq!(scalar_i64(&conn, "PRAGMA page_count"), 5);
+    assert_eq!(scalar_i64(&conn, "SELECT length(b) FROM t"), 1400);
+    Ok(())
+}
+
 /// On a fresh database, `PRAGMA auto_vacuum` runs without a transaction, so it
 /// must not leave page 1 dirty. A dirty page 1 made the rollback of the next
 /// read that was dropped before it finished panic, which kept the statement

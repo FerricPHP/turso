@@ -1205,33 +1205,42 @@ fn create_utf16le_db(db_path: &Path) {
 }
 
 #[test]
-fn test_utf16_db_returns_unsupported_encoding_error() {
+fn test_utf16_db_is_read_and_written() {
     let tmp_dir = TempDir::new().unwrap();
     let db_path = tmp_dir.path().join("test.db");
 
     create_utf16le_db(&db_path);
 
-    let io = std::sync::Arc::new(turso_core::PlatformIO::new().unwrap());
-    let opts = DatabaseOpts::new();
-
-    let result = Database::open_file_with_flags(
-        io.clone(),
-        db_path.to_str().unwrap(),
-        OpenFlags::default(),
-        opts,
-        None,
-        Arc::new(SqliteDialect),
-    );
-
-    assert!(
-        matches!(result, Err(turso_core::LimboError::UnsupportedEncoding(_))),
-        "Opening UTF-16 database should return UnsupportedEncoding error, got: {result:?}"
-    );
-
-    if let Err(turso_core::LimboError::UnsupportedEncoding(msg)) = result {
-        assert!(
-            msg.contains("UTF-16le"),
-            "Error message should mention UTF-16le encoding, got: {msg}"
-        );
+    {
+        let io = std::sync::Arc::new(turso_core::PlatformIO::new().unwrap());
+        let db = Database::open_file_with_flags(
+            io,
+            db_path.to_str().unwrap(),
+            OpenFlags::default(),
+            DatabaseOpts::new(),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        let rows: Vec<(i64, String)> = conn.exec_rows("SELECT id, val FROM t");
+        assert_eq!(rows, [(1, "test".to_string())]);
+        conn.execute("INSERT INTO t (val) VALUES ('\u{e9}\u{1f600}')")
+            .unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
     }
+
+    assert_eq!(read_text_encoding(&db_path), 2);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let text: (String, String) = conn
+        .query_row("SELECT val, hex(val) FROM t WHERE id = 2", (), |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(
+        text,
+        ("\u{e9}\u{1f600}".to_string(), "E9003DD800DE".to_string())
+    );
 }

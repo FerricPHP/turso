@@ -414,8 +414,6 @@ pub enum LimboError {
     PlanningError(String),
     #[error("Checkpoint failed: {0}")]
     CheckpointFailed(String),
-    #[error("Unsupported text encoding: {0}. Only UTF-8 is supported.")]
-    UnsupportedEncoding(String),
     #[error("Out of memory")]
     OutOfMemory,
     /// An error that code of a dialect raised, for example one of its
@@ -881,7 +879,6 @@ impl LimboError {
             | Self::BlobHandleExpired
             | Self::PlanningError(..)
             | Self::CheckpointFailed(..)
-            | Self::UnsupportedEncoding(..)
             | Self::OutOfMemory
             | Self::Dialect(..)
             | Self::DependentObjects(..)
@@ -984,7 +981,6 @@ impl LimboError {
             | Self::BlobHandleExpired
             | Self::PlanningError(..)
             | Self::CheckpointFailed(..)
-            | Self::UnsupportedEncoding(..)
             | Self::OutOfMemory
             | Self::DependentObjects(..)
             | Self::UndefinedObject { .. }
