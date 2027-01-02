@@ -199,6 +199,11 @@ impl Pager {
         ))
     }
 
+    /// Whether the transaction has written pages. The map knows of them when it is committed.
+    pub(super) fn has_stale_pointer_map(&self) -> bool {
+        !self.written_pages.lock().is_empty()
+    }
+
     /// Writes the entries of all pages that the transaction has given another place or parent.
     pub(crate) fn update_pointer_map(&self) -> Result<()> {
         // They stay until the commit: a savepoint can take the entries back.

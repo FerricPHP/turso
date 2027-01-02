@@ -6464,12 +6464,14 @@ impl BTreeCursor {
 
     /// The overflow page after `page`, if that is the next page of the file and the pointer map
     /// says so (getOverflowPage()): `page` need not be read then.
+    #[cfg(feature = "autovacuum")]
     fn next_overflow_page_in_map(&mut self, page: u32) -> IOResultOr<Option<u32>> {
         use crate::storage::pager::ptrmap::{is_ptrmap_page, PtrmapType};
         if matches!(
             self.pager.get_auto_vacuum_mode(),
             crate::storage::pager::AutoVacuumMode::None
-        ) {
+        ) || self.pager.has_stale_pointer_map()
+        {
             return Ok(IOResult::Done(None));
         }
         let (size, pages) = return_if_io!(self
@@ -6489,6 +6491,11 @@ impl BTreeCursor {
             let is_next = entry.entry_type == PtrmapType::Overflow2 && entry.parent_page_no == page;
             is_next.then_some(guess)
         })))
+    }
+
+    #[cfg(not(feature = "autovacuum"))]
+    fn next_overflow_page_in_map(&mut self, _page: u32) -> IOResultOr<Option<u32>> {
+        Ok(IOResult::Done(None))
     }
 
     /// Map payload offset `pos` (0 = first payload byte) to the physical span that
