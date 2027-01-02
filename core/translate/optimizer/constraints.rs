@@ -14,8 +14,8 @@ use crate::{
         collate::CollationSeq,
         expr::{
             as_binary_components, bound_to_table, comparison_of, do_comparison_affinity,
-            expr_is_volatile, get_expr_affinity, in_list_operands, key_operand, truth_test_rhs,
-            unwrap_parens, walk_expr_mut, Comparison, KeyUse, Rhs, WalkControl,
+            expr_is_volatile, get_expr_affinity, in_list_operands, in_operand_columns, key_operand,
+            truth_test_rhs, unwrap_parens, walk_expr_mut, Comparison, KeyUse, Rhs, WalkControl,
         },
         expression_index::{index_expression_position, schema_expr_is},
         plan::{
@@ -31,11 +31,11 @@ use crate::{
     },
     types::Value,
     util::{exprs_are_equivalent, parse_numeric_literal},
-    vdbe::affinity::Affinity,
+    vdbe::{affinity::Affinity, CursorID},
     Result,
 };
 use crate::{turso_assert, turso_debug_assert};
-use smallvec::SmallVec;
+use smallvec::{smallvec, SmallVec};
 use std::sync::Arc;
 use turso_ext::{ConstraintInfo, ConstraintOp};
 
@@ -104,10 +104,7 @@ pub struct Constraint {
     ///
     /// `None` for forms whose comparison affinity has no single resolved value:
     /// FTS MATCH and virtual-table push-downs (operators outside SQLite's
-    /// comparison set), and row-value IN (`(a,b) IN (...)`, which SQLite
-    /// handles per-LHS-column via `sqlite3VectorFieldSubexpr` — Turso does
-    /// not yet plumb per-column affinity into the index-selection path, so
-    /// such constraints fall through to scans).
+    /// comparison set).
     comparison_affinity: Option<Affinity>,
     /// Whether this constraint's seek key can be NULL and still match rows.
     /// True only for `IS` whose constraining value is not known to be
@@ -131,6 +128,20 @@ pub struct Constraint {
     /// `random()`. A term the loop evaluates for each row then compares the
     /// column with a different value in each row.
     pub(super) constraining_expr_is_volatile: bool,
+    /// Of `(a, b) IN (SELECT ...)`, which has a constraint for each column: which one this is.
+    pub(super) row: Option<Box<ColumnOfRow>>,
+}
+
+/// A column on the left side of `(a, b) IN (SELECT ...)`.
+#[derive(Debug, Clone)]
+pub(super) struct ColumnOfRow {
+    /// Its place in the row.
+    pub(super) column: usize,
+    /// How many columns the row has.
+    pub(super) width: usize,
+    /// How the first column of the row compares. SQLite chooses an index for any column of the
+    /// row by that.
+    pub(super) first: (Affinity, CollationSeq),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -242,7 +253,7 @@ impl Constraint {
     /// Returns true when an index column with affinity `idx_aff` can satisfy
     /// this constraint per SQLite's `sqlite3IndexAffinityOk`. Constraints
     /// whose form has no SQLite-defined comparison affinity (FTS MATCH,
-    /// virtual-table push-downs, row-value IN) carry `None` and bypass the
+    /// virtual-table push-downs) carry `None` and bypass the
     /// check — those paths handle types themselves.
     pub(super) fn satisfies_index_affinity(&self, idx_aff: Affinity) -> bool {
         match self.comparison_affinity {
@@ -251,17 +262,36 @@ impl Constraint {
         }
     }
 
-    /// Whether this is `x IN (value, ...)` on a column of the table, which an
+    /// Whether SQLite takes an index column with this affinity and collation for the constraint.
+    pub(super) fn is_served_in_sqlite(
+        &self,
+        column: Option<Affinity>,
+        collation: &CollationSeq,
+    ) -> bool {
+        match &self.row {
+            Some(row) => {
+                row.first.1 == *collation
+                    && column.is_none_or(|own| own.index_affinity_ok(row.first.0))
+            }
+            None => {
+                self.collation.as_ref().is_none_or(|own| own == collation)
+                    && column.is_none_or(|own| self.satisfies_index_affinity(own))
+            }
+        }
+    }
+
+    /// Whether this is `x IN (value, ...)` or `x IN (SELECT ...)` on a column of the table, which an
     /// index search can use as one key column: it seeks once for each value.
     /// The values must not read a table of the query, because the search reads
     /// them into a temporary index before its loop starts.
-    fn is_in_list_seek_key(&self, where_clause: &[WhereTerm]) -> bool {
+    fn is_in_seek_key(&self, where_clause: &[WhereTerm]) -> bool {
         matches!(self.operator, ConstraintOperator::In { not: false, .. })
             && !self.is_rowid
             && self.table_col_pos.is_some()
             && self.lhs_mask.is_empty()
             && !self.constraining_expr_is_volatile
-            && in_list_operands(&where_clause[self.where_clause_pos.0].expr).is_some()
+            && self.row.is_none()
+            && in_seek_key_operand(&where_clause[self.where_clause_pos.0].expr).is_some()
     }
 
     /// Whether this constraint can drive an index seek on its target column.
@@ -1118,6 +1148,7 @@ pub(super) fn table_constraints_from_where_clause(
                     collation: key_use.collation,
                     typed: key_use.typed,
                     constraining_expr_is_volatile: is_volatile(constraining)?,
+                    row: None,
                 });
             }
         }
@@ -1187,7 +1218,7 @@ pub(super) fn table_constraints_from_where_clause(
                         constraining_expr: None,
                         lhs_mask: rhs_mask,
                         selectivity: estimate_in_selectivity(estimated_values, row_count, not),
-                        usable: false, // `is_in_list_seek_key` decides if an IN is a seek key column
+                        usable: false, // `is_in_seek_key` decides if an IN is a seek key column
                         outer_join_compatible: can_use_before_null_extension(false),
                         is_rowid,
                         comparison_affinity: key_use.affinity,
@@ -1195,6 +1226,7 @@ pub(super) fn table_constraints_from_where_clause(
                         collation: key_use.collation,
                         typed: key_use.typed,
                         constraining_expr_is_volatile: rhs_is_volatile,
+                        row: None,
                     });
                 }
             }
@@ -1248,25 +1280,29 @@ pub(super) fn table_constraints_from_where_clause(
                     .map(|rows| rows.clamp(0.0, row_count.sqrt().max(1.0)))
                     .unwrap_or_else(|| params.in_subquery_rows.min(row_count));
                 let selectivity = estimate_in_selectivity(estimated_values, row_count, *not_in);
-                // SQLite's `comparisonAffinity` for IN-subquery combines the
-                // LHS column affinity with each result column via
-                // `sqlite3CompareAffinity` — that result is already cached on
-                // `SubqueryType::In::affinity_str`. For a single-LHS-column
-                // IN it is the first character; row-value IN has no single
-                // resolved affinity and is left as `None`.
-                let is_row_value = matches!(
-                    unwrap_parens(lhs_expr.as_ref()).ok(),
-                    Some(ast::Expr::Parenthesized(exprs)) if exprs.len() != 1
-                );
-                let cmp_aff = (!is_row_value)
-                    .then(|| affinity_str.chars().next().map(Affinity::from_char))
-                    .flatten();
-                let cmp_collation = Some(in_subquery_collation(subquery)?);
-
-                let lhs = key_operand(lhs_expr, resolver.catalog.typer_if_any());
-                if let Some((table_col_pos, is_rowid)) =
-                    in_operand_column(lhs, table_reference.internal_id, rowid_alias_column)
-                {
+                // `affinity_str` has the affinity that each column is compared with
+                // (`comparisonAffinity` of SQLite).
+                let typer = resolver.catalog.typer_if_any();
+                let columns = match in_operand_columns(lhs_expr)? {
+                    columns if columns.len() > 1 && can_search_for_rows(subquery) => columns,
+                    _ => vec![key_operand(lhs_expr, typer)],
+                };
+                let affinity_of = |at| affinity_str.chars().nth(at).map(Affinity::from_char);
+                let width = columns.len();
+                for (at, lhs) in columns.into_iter().enumerate() {
+                    let Some((table_col_pos, is_rowid)) =
+                        in_operand_column(lhs, table_reference.internal_id, rowid_alias_column)
+                    else {
+                        continue;
+                    };
+                    let row = match affinity_of(0).filter(|_| width > 1) {
+                        Some(affinity) => Some(Box::new(ColumnOfRow {
+                            column: at,
+                            width,
+                            first: (affinity, in_subquery_collation(subquery, 0)?),
+                        })),
+                        None => None,
+                    };
                     let value_selectivity = in_value_selectivity(
                         schema,
                         table_reference,
@@ -1286,17 +1322,18 @@ pub(super) fn table_constraints_from_where_clause(
                         expr: None,
                         constraining_expr: None,
                         lhs_mask: TableMask::default(), // non-correlated = no dependencies
-                        selectivity,
+                        selectivity: if at == 0 { selectivity } else { 1.0 },
                         usable: false, // IN uses a separate seek path (consider_in_list_seek)
                         outer_join_compatible: can_use_before_null_extension(false),
                         is_rowid,
-                        comparison_affinity: cmp_aff,
+                        comparison_affinity: affinity_of(at),
                         null_matching: false,
-                        collation: cmp_collation,
+                        collation: Some(in_subquery_collation(subquery, at)?),
                         // The typer does not choose the operator of
                         // `x IN (SELECT y ...)`.
                         typed: false,
                         constraining_expr_is_volatile: false,
+                        row,
                     });
                 }
             }
@@ -1312,7 +1349,7 @@ pub(super) fn table_constraints_from_where_clause(
 
     // For each constraint we found, add a reference to it for each index that may be able to use it.
     for (i, constraint) in cs.constraints.iter_mut().enumerate() {
-        let is_in_key = constraint.is_in_list_seek_key(where_clause);
+        let is_in_key = constraint.is_in_seek_key(where_clause);
         // Skip constraints that don't participate in range-seek matching (IN, collation mismatches)
         if !(constraint.usable || is_in_key) || !constraint.outer_join_compatible {
             continue;
@@ -1369,9 +1406,7 @@ pub(super) fn table_constraints_from_where_clause(
                     })
                 }),
             } {
-                // FIXME: An IN on the first index column still uses
-                // [crate::translate::plan::Search::InSeek].
-                if is_in_key && (position_in_index == 0 || index.ephemeral) {
+                if is_in_key && index.ephemeral {
                     continue;
                 }
                 // An index seek compares keys with the index column's
@@ -1475,6 +1510,7 @@ fn constraint_of_not_null(at: usize, term: &WhereTerm, table: &JoinedTable) -> O
         collation: None,
         typed: false,
         constraining_expr_is_volatile: false,
+        row: None,
     })
 }
 
@@ -1533,9 +1569,19 @@ fn in_operand_column(
     }
 }
 
-/// The collation `x IN (SELECT y ...)` compares with. The subquery's ephemeral
-/// index was built with it (the collation of `x = y`), so it is read from there.
-fn in_subquery_collation(subquery: &NonFromClauseSubquery) -> Result<CollationSeq> {
+/// Whether SQLite searches for the rows of `(a, b) IN (SELECT ...)` with an index on one of the
+/// columns (exprAnalyze()).
+fn can_search_for_rows(subquery: &NonFromClauseSubquery) -> bool {
+    matches!(
+        &subquery.state,
+        SubqueryState::Unevaluated { plan: Some(plan) }
+            if matches!(&**plan, Plan::Select(plan) if plan.window.is_none())
+    )
+}
+
+/// The collation that column `column` of `x IN (SELECT y ...)` compares with. The subquery's
+/// ephemeral index was built with it (the collation of `x = y`), so it is read from there.
+fn in_subquery_collation(subquery: &NonFromClauseSubquery, column: usize) -> Result<CollationSeq> {
     let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state else {
         return Err(crate::LimboError::InternalError(
             "an IN subquery must have its plan while its terms are analyzed".into(),
@@ -1543,7 +1589,7 @@ fn in_subquery_collation(subquery: &NonFromClauseSubquery) -> Result<CollationSe
     };
     match plan.select_query_destination() {
         Some(QueryDestination::EphemeralIndex { index, .. }) => {
-            Ok(index.columns[0].collation.clone())
+            Ok(index.columns[column].collation.clone())
         }
         _ => Err(crate::LimboError::InternalError(
             "an IN subquery must write to an ephemeral index".into(),
@@ -1656,10 +1702,10 @@ impl RangeConstraintRef {
         }) = self.eq
         {
             let constraint = &constraints[constraint_pos];
-            let Some((lhs, rhs)) =
-                in_list_operands(&where_clause[constraint.where_clause_pos.0].expr)
+            let Some((lhs, values)) =
+                in_seek_key_operand(&where_clause[constraint.where_clause_pos.0].expr)
             else {
-                unreachable!("an IN seek key must come from an IN list");
+                unreachable!("an IN seek key must come from an IN");
             };
             // The values get the affinity that the IN compares with, as in
             // [crate::translate::plan::Search::InSeek].
@@ -1667,11 +1713,19 @@ impl RangeConstraintRef {
                 constraint.comparison_affinity.unwrap_or(Affinity::Blob),
                 Affinity::None,
             );
-            return SeekRangeConstraint {
-                in_values: Some(InSeekSource::LiteralList {
-                    values: rhs.into_iter().cloned().collect(),
+            let values = match values {
+                InValues::List(values) => InSeekSource::LiteralList {
+                    values: values.into_iter().cloned().collect(),
                     affinity,
-                }),
+                },
+                InValues::Subquery(cursor_id) => InSeekSource::Subquery {
+                    cursor_id,
+                    columns: smallvec![0],
+                    is_whole: true,
+                },
+            };
+            return SeekRangeConstraint {
+                in_values: Some(values),
                 ..SeekRangeConstraint::new_eq(
                     self.sort_order,
                     self.nulls_order,
@@ -1707,6 +1761,31 @@ impl RangeConstraintRef {
     pub(super) fn is_in_key(&self) -> bool {
         self.eq.as_ref().is_some_and(|eq| eq.in_values.is_some())
     }
+}
+
+/// What an IN compares a column with.
+enum InValues<'e> {
+    List(Vec<&'e ast::Expr>),
+    /// The rows that this cursor has.
+    Subquery(CursorID),
+}
+
+/// The left side and the values of an IN that can be a column of a search key.
+fn in_seek_key_operand(expr: &ast::Expr) -> Option<(&ast::Expr, InValues<'_>)> {
+    if let ast::Expr::SubqueryResult {
+        lhs: Some(lhs),
+        query_type:
+            ast::SubqueryType::In {
+                cursor_id,
+                scan: false,
+                ..
+            },
+        ..
+    } = expr
+    {
+        return Some((lhs, InValues::Subquery(*cursor_id)));
+    }
+    in_list_operands(expr).map(|(lhs, values)| (lhs, InValues::List(values)))
 }
 
 /// Find which [Constraint]s are usable for a given join order.
@@ -1806,13 +1885,14 @@ pub(super) fn fill_usable_constraints_for_lhs_mask(
             // can participate in the seek key.
             break;
         }
-        if usable.last().is_some_and(RangeConstraintRef::is_in_key) {
-            // FIXME: SQLite also uses the key columns after an IN column. The
-            // seek key stops at the IN column until the loop code supports
-            // more than one IN column and a range after an IN column.
+        let operator = constraints[cref.constraint_vec_pos].operator;
+        if matches!(operator, ConstraintOperator::In { .. })
+            && usable.iter().any(RangeConstraintRef::is_in_key)
+        {
+            // FIXME: SQLite also uses a second IN column. The seek key stops
+            // there until the loop code supports more than one.
             break;
         }
-        let operator = constraints[cref.constraint_vec_pos].operator;
         let table_col_pos = constraints[cref.constraint_vec_pos].table_col_pos;
         if is_equality_operator(operator)
             && usable
@@ -1881,6 +1961,10 @@ pub(super) fn fill_usable_constraints_for_lhs_mask(
         };
         usable.push(constraint_group);
         current_required_column_pos += 1;
+    }
+    // An IN on the first index column alone uses [crate::translate::plan::Search::InSeek].
+    if matches!(&usable[..], [only] if only.is_in_key()) {
+        usable.clear();
     }
 }
 
@@ -2695,6 +2779,7 @@ impl AccessMethodSearch<'_, '_> {
             collation,
             typed,
             constraining_expr_is_volatile: is_volatile,
+            row: None,
         };
 
         Some(AnalyzedTerm {

@@ -1,0 +1,141 @@
+@database :memory:
+
+setup tables {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT);
+    CREATE INDEX ab ON t(a, b);
+    CREATE INDEX c ON t(c COLLATE NOCASE);
+    INSERT INTO t VALUES (1, 5, 1, 'x'), (2, 3, 2, 'X'), (3, 5, 2, 'y'), (4, 1, 1, 'z'),
+        (5, NULL, 1, 'x'), (6, 3, 2, NULL), (7, 3, 1, 'x'), (8, 1, 2, 'Y');
+    CREATE TABLE u(x INT, y INT, z TEXT);
+    INSERT INTO u VALUES (5, 1, 'x'), (3, 2, 'X'), (3, 2, 'y'), (1, 1, 'z'), (NULL, 1, 'x'), (1, NULL, 'y');
+}
+
+# The rows come in the order of the index, each once.
+@setup tables
+test row-in-subquery-searches-with-the-whole-key {
+    SELECT id FROM t WHERE (a, b) IN (SELECT x, y FROM u);
+}
+expect {
+    4
+    2
+    6
+    1
+}
+
+@setup tables
+test row-in-subquery-in-the-order-of-the-index {
+    SELECT id FROM t WHERE (b, a) IN (SELECT y, x FROM u);
+}
+expect {
+    4
+    2
+    6
+    1
+}
+
+# The index has one of the two columns. The other one is tested for each row.
+@setup tables
+test row-in-subquery-searches-with-a-part-of-the-key {
+    SELECT id FROM t WHERE (a, c) IN (SELECT x, z FROM u);
+}
+expect {
+    4
+    2
+    1
+}
+
+@setup tables
+test row-in-subquery-values {
+    SELECT id FROM t WHERE (a, b) IN (VALUES (5, 2), (1, 2), (5, 2));
+}
+expect {
+    8
+    3
+}
+
+@setup tables
+test row-in-subquery-rowid {
+    SELECT id FROM t WHERE (b, id) IN (SELECT y, x FROM u);
+}
+expect {
+    1
+    3
+    5
+}
+
+# A compound query isn't searched for.
+@setup tables
+test row-in-subquery-compound {
+    SELECT id FROM t WHERE (a, b) IN (SELECT 5, 1 UNION ALL SELECT 1, 1);
+}
+expect {
+    4
+    1
+}
+
+@setup tables
+test row-in-subquery-uses-the-index {
+    EXPLAIN QUERY PLAN SELECT id FROM t WHERE (a, b) IN (SELECT x, y FROM u WHERE x > 1);
+}
+expect pattern {
+    SEARCH t USING COVERING INDEX ab
+}
+
+# The rows of one value of the first column don't come in the order of the second one.
+test row-in-subquery-order-by-with-a-descending-column {
+    CREATE TABLE e(p INT, q INT);
+    CREATE INDEX pq ON e(p DESC, q);
+    INSERT INTO e VALUES (1, 1), (2, 1), (1, 2), (2, 2), (3, 3);
+    SELECT p, q FROM e WHERE (p, q) IN (SELECT p, q FROM e WHERE p < 3) ORDER BY p DESC;
+    SELECT p, q FROM e WHERE (p, q) IN (SELECT p, q FROM e WHERE p < 3) ORDER BY p DESC, q;
+}
+expect {
+    2|2
+    2|1
+    1|2
+    1|1
+    2|1
+    2|2
+    1|1
+    1|2
+}
+
+# The second column of an index is searched for with the rows of the subquery.
+test in-subquery-after-an-equal-column {
+    CREATE TABLE t(a INT, b INT, c TEXT);
+    CREATE INDEX ab ON t(a, b DESC, c);
+    INSERT INTO t VALUES (1, 5, 'x'), (1, 3, 'y'), (2, 5, 'x'), (1, 5, 'w'), (1, NULL, 'z'), (1, 7, 'q');
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), ('3'), (NULL), (9), (5);
+    SELECT b, c FROM t WHERE a = 1 AND b IN (SELECT x FROM u);
+    SELECT b, c FROM t WHERE a = 1 AND b IN (SELECT x FROM u) ORDER BY b, c;
+    SELECT count(*) FROM t WHERE a = 1 AND b NOT IN (SELECT x FROM u WHERE x > 3);
+}
+expect {
+    5|w
+    5|x
+    3|y
+    3|y
+    5|w
+    5|x
+    1
+}
+
+# After ANALYZE, SQLite goes to each value of `c` for `a = 2`. NULL is one of them.
+test or-with-a-condition-on-the-second-column-of-an-index {
+    CREATE TABLE t(a INT, b INT, c INT);
+    CREATE INDEX cab ON t(c DESC, a, b);
+    WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x + 1 FROM n WHERE x < 199)
+        INSERT INTO t SELECT x % 50, x, nullif(x % 3, 2) FROM n;
+    ANALYZE;
+    SELECT a, b, c FROM t WHERE (a = 2 AND b IN (2, 52, 102, 152)) OR (c = 0 AND b < 7);
+}
+expect {
+    2|52|1
+    2|102|0
+    2|2|
+    2|152|
+    0|0|0
+    3|3|0
+    6|6|0
+}

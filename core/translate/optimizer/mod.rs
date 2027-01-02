@@ -38,7 +38,7 @@ use crate::{
         expression_index::index_expression_position,
         insert::ROWID_COLUMN,
         optimizer::{
-            access_method::{AccessMethod, AccessMethodParams, AccessMethodSearch},
+            access_method::{AccessMethod, AccessMethodParams, AccessMethodSearch, InSeekKey},
             constraints::{
                 ConstraintUseCandidate, RangeConstraintRef, SeekRangeConstraint, TableConstraints,
             },
@@ -1090,6 +1090,21 @@ fn detect_simple_aggregate(
         }
         _ => None,
     })
+}
+
+/// Whether the result has a column of a table that isn't in `aggregate`.
+fn reads_column_beside(result: &[ResultSetColumn], aggregate: &Aggregate) -> Result<bool> {
+    let mut reads = false;
+    for column in result {
+        walk_expr(&column.expr, &mut |expr| {
+            if exprs_are_equivalent(expr, &aggregate.original_expr) {
+                return Ok(WalkControl::SkipChildren);
+            }
+            reads |= matches!(expr, Expr::Column { .. } | Expr::RowId { .. });
+            Ok(WalkControl::Continue)
+        })?;
+    }
+    Ok(reads)
 }
 
 /// Returns true when `result_expr` reads no table column, subquery or
@@ -3587,6 +3602,16 @@ fn find_table_access_plan(
     };
     let (distinctness, distinct_aggregates) = distinct;
     let has_aggregates = !distinct_aggregates.is_empty();
+    // SQLite doesn't look for an order for the DISTINCT of an aggregate function beside columns.
+    let has_columns = match distinct_aggregates {
+        [aggregate] if aggregate.is_distinct() => reads_column_beside(result_columns, aggregate)?,
+        _ => false,
+    };
+    let distinct_aggregates = if has_columns {
+        &[]
+    } else {
+        distinct_aggregates
+    };
     let (wanted_terms, wanted_limit, is_distinct) = match group_by.as_deref() {
         Some(group_by) => (group_by.exprs.len(), None, false),
         None if simple_aggregate.is_some_and(|a| matches!(a, SimpleAggregate::MinMax(_))) => {
@@ -3609,6 +3634,7 @@ fn find_table_access_plan(
     let maybe_order_target = match simple_aggregate_target {
         Some(target) => Some(target),
         None if order_by.is_empty() && group_by.is_none() => {
+            let distinct = (distinctness, distinct_aggregates);
             distinct_order_target(result_columns, distinct, table_references, resolver)?
         }
         None => compute_order_target(
@@ -3660,6 +3686,7 @@ fn find_table_access_plan(
                 terms: wanted_terms,
                 limit: wanted_limit,
                 is_distinct,
+                is_of_aggregate: is_distinct && has_aggregates,
                 columns: result_columns.len(),
             },
             runs: initial_input_cardinality,
@@ -4062,9 +4089,11 @@ fn operation_for_unmatched_right_rows(
             index,
             affinity,
             where_term_idx,
+            key,
         } => {
-            let source = in_seek_source(&original_where_clause[where_term_idx].expr, affinity)?;
-            where_clause_for_unmatched_rows[where_term_idx].consumed = true;
+            let term = &original_where_clause[where_term_idx].expr;
+            let source = in_seek_source(term, affinity, &key)?;
+            where_clause_for_unmatched_rows[where_term_idx].consumed |= key.is_whole;
             Ok(Operation::Search(Search::InSeek {
                 index,
                 iter_dir,
@@ -4522,8 +4551,9 @@ fn apply_table_access_plan(
                 index,
                 affinity,
                 where_term_idx,
+                key,
             } => {
-                let source = in_seek_source(&where_clause[*where_term_idx].expr, *affinity)?;
+                let source = in_seek_source(&where_clause[*where_term_idx].expr, *affinity, key)?;
                 let is_outer_join = table_references.joined_tables()[table_idx]
                     .join_info
                     .as_ref()
@@ -4536,7 +4566,7 @@ fn apply_table_access_plan(
                         is_outer_join,
                     );
                 }
-                where_clause[*where_term_idx].consumed = true;
+                where_clause[*where_term_idx].consumed |= key.is_whole;
                 table_references.joined_tables_mut()[table_idx].op =
                     Operation::Search(Search::InSeek {
                         index: index.clone(),
@@ -4752,7 +4782,7 @@ fn btree_search_operation(
     }))
 }
 
-fn in_seek_source(in_expr: &Expr, affinity: Affinity) -> Result<InSeekSource> {
+fn in_seek_source(in_expr: &Expr, affinity: Affinity, key: &InSeekKey) -> Result<InSeekSource> {
     if let Some((_, values)) = crate::translate::expr::in_list_operands(in_expr) {
         return Ok(InSeekSource::LiteralList {
             values: values.into_iter().cloned().collect(),
@@ -4767,6 +4797,8 @@ fn in_seek_source(in_expr: &Expr, affinity: Affinity) -> Result<InSeekSource> {
             not_in: _not_in,
         } => Ok(InSeekSource::Subquery {
             cursor_id: *cursor_id,
+            columns: key.columns.clone(),
+            is_whole: key.is_whole,
         }),
         _ => Err(LimboError::InternalError(
             "InSeek where term is not an InList or SubqueryResult expression".into(),

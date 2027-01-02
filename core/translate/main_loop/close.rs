@@ -976,7 +976,7 @@ fn replace_subquery_output(
                 }
                 Ok(found)
             }
-            InSeekSource::Subquery { cursor_id } => {
+            InSeekSource::Subquery { cursor_id, .. } => {
                 // An IN search stores only its result cursor. The old result
                 // identifies the search that must use the new cursor.
                 let (

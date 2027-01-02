@@ -4806,7 +4806,7 @@ impl Operation {
     /// in a loop.
     pub(super) fn for_each_in_subquery_loop(&self, f: &mut impl FnMut(CursorID)) {
         let mut source = |source: &InSeekSource| {
-            if let InSeekSource::Subquery { cursor_id } = source {
+            if let InSeekSource::Subquery { cursor_id, .. } = source {
                 f(*cursor_id);
             }
         };
@@ -4841,7 +4841,23 @@ pub(crate) enum InSeekSource {
     },
     /// Subquery already materialized by emit_non_from_clause_subquery;
     /// open_loop reuses the existing ephemeral cursor.
-    Subquery { cursor_id: CursorID },
+    Subquery {
+        cursor_id: CursorID,
+        /// The columns of the subquery that are searched for, in the order of the search key.
+        columns: SmallVec<[usize; 2]>,
+        /// Whether these are all columns of it.
+        is_whole: bool,
+    },
+}
+
+impl InSeekSource {
+    /// How many columns the search key has.
+    pub(super) fn key_len(&self) -> usize {
+        match self {
+            Self::LiteralList { .. } => 1,
+            Self::Subquery { columns, .. } => columns.len(),
+        }
+    }
 }
 
 #[allow(clippy::large_enum_variant)]

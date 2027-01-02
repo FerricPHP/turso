@@ -483,10 +483,14 @@ pub(super) fn plan_satisfies_order_target(
                     unique_prefix: false,
                 }
             }
-            // The values come in the order of the index, and so do all rows.
+            // The values come in the order of the index, and so do all rows. But of rows that are
+            // searched for with several columns, all come in the direction of the first one.
             AccessMethodParams::InSeek {
-                index, iter_dir, ..
-            } => btree_access_order_consumed(
+                index,
+                iter_dir,
+                key,
+                ..
+            } if key.columns.len() == 1 => btree_access_order_consumed(
                 table_ref,
                 *iter_dir,
                 index.as_deref(),

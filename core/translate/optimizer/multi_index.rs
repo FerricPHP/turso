@@ -9,7 +9,7 @@
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast;
 use crate::schema::Index;
-use crate::translate::expr::expr_references_any_subquery;
+use crate::translate::expr::{expr_references_any_subquery, walk_expr, WalkControl};
 use crate::translate::optimizer::access_method::{
     has_in_seek_constraint, AccessMethod, AccessMethodParams, AccessMethodSearch, BranchReadMode,
     ChosenBtreeCandidate, ChosenInSeekCandidate,
@@ -301,6 +301,8 @@ fn in_seek_source_from_expr(
             not_in: _not_in,
         } => Some(InSeekSource::Subquery {
             cursor_id: *cursor_id,
+            columns: chosen.key.columns.clone(),
+            is_whole: chosen.key.is_whole,
         }),
         _ => None,
     }
@@ -406,6 +408,19 @@ impl<'p> AccessMethodSearch<'_, 'p> {
         let analyze_stats = planning_context.analyze_stats;
         turso_debug_assert!(branch_can_seek(table_constraints));
         let mut chosen = ChosenBtreeCandidate::table_scan(base_row_count);
+        if let Some(part) = part.filter(|part| part.skips) {
+            // All of the index is read, which gives the rows in the same order.
+            return Ok(Some(MultiIdxBranch {
+                index: part.index.clone(),
+                access: MultiIdxBranchAccess::Seek {
+                    constraints: table_constraints.constraints.clone(),
+                    constraint_refs: Vec::new(),
+                },
+                cost: Cost(*base_row_count),
+                estimated_rows: 1.0,
+                union_prepost_filters: None,
+            }));
+        }
         let chosen_seek = self
             .choose_best_btree_candidate(table_constraints, rhs_idx, None, 1.0, part, &mut chosen)?
             .then_some(&chosen)
@@ -471,7 +486,8 @@ impl<'p> AccessMethodSearch<'_, 'p> {
                 part,
             )?,
         };
-        if let Some(chosen_in_seek) = in_seek {
+        // (The part of an IN that isn't searched for couldn't be tested here.)
+        if let Some(chosen_in_seek) = in_seek.filter(|chosen| chosen.key.is_whole) {
             let Some(source) = in_seek_source_from_expr(
                 &branch_terms[chosen_in_seek.constraint_idx].expr,
                 &chosen_in_seek,
@@ -547,7 +563,7 @@ impl<'p> AccessMethodSearch<'_, 'p> {
                 continue;
             }
             let expr = &term.expr;
-            if expr_references_any_subquery(expr) {
+            if expr_references_any_subquery(expr) && !self.can_test_subqueries_of(expr)? {
                 return Ok(None);
             }
             let mask = table_mask_from_expr(
@@ -568,6 +584,24 @@ impl<'p> AccessMethodSearch<'_, 'p> {
             post_filter_exprs,
             post_mask,
         }))
+    }
+
+    /// Whether the subqueries of a condition have run when the parts of an OR are searched for,
+    /// and SQLite searches for them.
+    fn can_test_subqueries_of(&self, expr: &ast::Expr) -> Result<bool> {
+        let is_planned = self
+            .planned()
+            .is_some_and(|planned| matches!(planned.access, Access::Or(_)));
+        let mut all_have_run = is_planned;
+        walk_expr(expr, &mut |expr| {
+            if let ast::Expr::SubqueryResult { subquery_id, .. } = expr {
+                let mut subqueries = self.planning_context.subqueries.iter();
+                all_have_run &= subqueries
+                    .any(|subquery| subquery.internal_id == *subquery_id && !subquery.correlated);
+            }
+            Ok(WalkControl::Continue)
+        })?;
+        Ok(all_have_run)
     }
 
     /// Estimate selectivity for a residual predicate that remains after a branch

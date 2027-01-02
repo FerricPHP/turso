@@ -82,22 +82,34 @@ fn emit_seek_multi_index_branch(
         )?;
     }
 
-    let max_key_regs = seek_def
-        .size(&seek_def.start)
-        .max(seek_def.size(&seek_def.end))
-        .max(1);
-    let key_start_reg = program.alloc_registers(max_key_regs);
-    SeekEmitter::new(
-        program,
-        table_references,
-        seek_def,
-        t_ctx,
-        branch_cursor_id,
-        key_start_reg,
-        branch_loop_end,
-        branch.index.as_ref(),
-    )
-    .emit(branch_loop_start, false)?;
+    if seek_def.prefix.is_empty()
+        && matches!(seek_def.start.last_component, SeekKeyComponent::None)
+        && matches!(seek_def.end.last_component, SeekKeyComponent::None)
+    {
+        // All of the index is read. (A search without a key would leave out NULLs.)
+        program.emit_insn(Insn::Rewind {
+            cursor_id: branch_cursor_id,
+            pc_if_empty: branch_loop_end,
+        });
+        program.preassign_label_to_next_insn(branch_loop_start);
+    } else {
+        let max_key_regs = seek_def
+            .size(&seek_def.start)
+            .max(seek_def.size(&seek_def.end))
+            .max(1);
+        let key_start_reg = program.alloc_registers(max_key_regs);
+        SeekEmitter::new(
+            program,
+            table_references,
+            seek_def,
+            t_ctx,
+            branch_cursor_id,
+            key_start_reg,
+            branch_loop_end,
+            branch.index.as_ref(),
+        )
+        .emit(branch_loop_start, false)?;
+    }
 
     rowsets.emit_key(program, table, branch.index.as_deref(), branch_cursor_id)?;
 
@@ -196,8 +208,15 @@ fn emit_in_seek_multi_index_branch(
     let outer_loop_start = program.allocate_label();
     program.preassign_label_to_next_insn(outer_loop_start);
     let next_value_label = program.allocate_label();
-    let seek_reg = program.alloc_register();
-    emit_in_seek_key(program, ephemeral_cursor_id, next_value_label, seek_reg);
+    let num_regs = source.key_len();
+    let seek_reg = program.alloc_registers(num_regs);
+    emit_in_seek_key(
+        program,
+        ephemeral_cursor_id,
+        next_value_label,
+        seek_reg,
+        num_regs,
+    );
 
     if let Some(branch_cursor_id) = branch_cursor_id {
         let branch_loop_start = program.allocate_label();
@@ -205,7 +224,7 @@ fn emit_in_seek_multi_index_branch(
         program.emit_insn(Insn::SeekGE {
             cursor_id: branch_cursor_id,
             start_reg: seek_reg,
-            num_regs: 1,
+            num_regs,
             target_pc: next_value_label,
             is_index: true,
             eq_only: false,
@@ -215,7 +234,7 @@ fn emit_in_seek_multi_index_branch(
         program.emit_insn(Insn::IdxGT {
             cursor_id: branch_cursor_id,
             start_reg: seek_reg,
-            num_regs: 1,
+            num_regs,
             target_pc: next_value_label,
         });
         rowsets.emit_key(program, table, branch.index.as_deref(), branch_cursor_id)?;

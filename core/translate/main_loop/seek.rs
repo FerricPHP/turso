@@ -163,7 +163,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                 let cursor_id = self
                     .in_values_cursor_id
                     .expect("a seek key with an IN column needs the cursor of the IN values");
-                emit_in_seek_key(self.program, cursor_id, self.loop_end, reg);
+                emit_in_seek_key(self.program, cursor_id, self.loop_end, reg, 1);
                 continue;
             }
             match key {

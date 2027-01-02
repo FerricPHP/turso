@@ -81,6 +81,8 @@ pub(super) struct PartOfOr {
     pub(super) index: Option<Arc<Index>>,
     /// Whether the search is for each value of an IN.
     pub(super) searches_in: bool,
+    /// Whether it goes to each value of the first columns of the index (WHERE_SKIPSCAN).
+    pub(super) skips: bool,
 }
 
 /// A table of the plan.
@@ -99,6 +101,8 @@ pub(super) struct Wanted<'a> {
     /// The number in LIMIT.
     pub(super) limit: Option<u32>,
     pub(super) is_distinct: bool,
+    /// Whether it is that of the argument of an aggregate function with DISTINCT.
+    pub(super) is_of_aggregate: bool,
     /// How many columns the result has.
     pub(super) columns: usize,
 }
@@ -895,6 +899,8 @@ fn searches_of<'c>(
             None => Left::Expression,
         }
     };
+    // (A disjunct that is only `(a, b) IN (SELECT ...)` isn't searched for.)
+    let is_only_part = where_clause.len() == 1 && !std::ptr::eq(where_clause, query.where_clause);
     // (Each with what it is made of: nothing, or the how manieth of a term.)
     let mut all: Vec<((bool, usize, usize), Search<'c>)> = Vec::new();
     for (table, list) in constraints {
@@ -934,8 +940,13 @@ fn searches_of<'c>(
                 true => (None, false),
                 false => (right, is_equivalence),
             };
+            if constraint.row.is_some() && is_only_part {
+                continue;
+            }
             let order = if of_or {
                 (true, usize::MAX, 0)
+            } else if let Some(row) = &constraint.row {
+                (true, usize::MAX - place, row.column)
             } else if term.second.is_some() {
                 (true, usize::MAX - place, usize::from(term.at != at))
             } else if (term.at != at && !of_rows)
@@ -1493,11 +1504,7 @@ impl Builder<'_, '_> {
                 let other = &self.query.tables.joined_tables()[search.table];
                 return other.table.columns()[column].collation() == key.collation;
             };
-            let has_collation = constraint
-                .collation
-                .as_ref()
-                .is_none_or(|collation| *collation == key.collation);
-            has_collation && affinity.is_none_or(|own| constraint.satisfies_index_affinity(own))
+            constraint.is_served_in_sqlite(affinity, &key.collation)
         };
         let is_key = |search: &Search<'_>| {
             let expr = search.constraint.and_then(|c| c.expr.as_ref());
@@ -1896,7 +1903,7 @@ impl Builder<'_, '_> {
                         // A scan of the rows that the columns before it find can be cheaper than
                         // a search for each value.
                         let seen = info.rows_of_key(saved.equal);
-                        let x = seen + log_of(values) + 10 - (values + log_rows);
+                        let x = seen + log_of(more) + 10 - (more + log_rows);
                         if x < 0 && times >= 2 {
                             continue;
                         }
@@ -2249,6 +2256,7 @@ impl Builder<'_, '_> {
         Ok(best.map(|scan| PartOfOr {
             index: (scan.index).and_then(|at| self.tables[table].indexes[at].index.clone()),
             searches_in: scan.is(COLUMN_IN),
+            skips: scan.is(SKIP_SCAN),
         }))
     }
 
@@ -2298,8 +2306,6 @@ impl Builder<'_, '_> {
         clause: &Clause<'_>,
         or_set: &mut Option<OrSet>,
     ) -> Result<()> {
-        let query = self.query;
-        let joined = &query.tables.joined_tables()[table];
         for term in clause.terms.iter().filter(|term| !term.parts.is_empty()) {
             if term.tables & (1 << table) == 0 {
                 continue;
@@ -2455,6 +2461,12 @@ impl Builder<'_, '_> {
                 return false;
             }
             match &term.target {
+                // (A column of an aggregate function is no longer a TK_COLUMN there.)
+                ColumnTarget::RowId | ColumnTarget::Column(_)
+                    if self.query.wanted.is_of_aggregate =>
+                {
+                    false
+                }
                 ColumnTarget::RowId => true,
                 ColumnTarget::Column(column) => {
                     (self.tables[table].has_rowid
@@ -2688,8 +2700,17 @@ impl Builder<'_, '_> {
                 let mut reversed: Option<bool> = None;
                 let mut has_distinct_column = false;
                 for (position, key) in info.columns.iter().enumerate() {
+                    // (Whether the rows come in the order of a row of several columns.)
+                    let mut is_of_row = false;
                     if position < scan.equal && position >= scan.skipped {
-                        match scan.terms[position].and_then(|used| used.op) {
+                        let used = scan.terms[position];
+                        let later = scan.terms[position + 1..scan.equal].iter().flatten();
+                        is_of_row = used.is_some_and(|used| {
+                            let mut later = later;
+                            matches!(used.op, Some(Op::In { .. }))
+                                && later.any(|other| other.term == used.term)
+                        });
+                        match used.and_then(|used| used.op) {
                             Some(Op::Equal) => continue,
                             Some(Op::Is | Op::IsNull) => {
                                 is_order_distinct = false;
@@ -2706,7 +2727,7 @@ impl Builder<'_, '_> {
                         }
                     }
                     let mut found = None;
-                    for (at, term) in terms.iter().enumerate() {
+                    for (at, term) in terms.iter().enumerate().filter(|_| !is_of_row) {
                         if done[at] {
                             continue;
                         }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::alloc::TursoIteratorExt;
 use crate::schema::ident::Ident;
 use compact_str::CompactString;
 
@@ -33,8 +34,9 @@ pub(super) fn emit_in_seek_start(
     let outer_loop_start = program.allocate_label();
     program.preassign_label_to_next_insn(outer_loop_start);
     let next_value = program.allocate_label();
-    let seek_reg = program.alloc_register();
-    emit_in_seek_key(program, source_cursor_id, next_value, seek_reg);
+    let key_len = source.key_len();
+    let seek_reg = program.alloc_registers(key_len);
+    emit_in_seek_key(program, source_cursor_id, next_value, seek_reg, key_len);
     if index.is_none() {
         program.emit_insn(Insn::SeekRowid {
             cursor_id: table_cursor_id.expect("a rowid IN search must have a table cursor"),
@@ -44,7 +46,7 @@ pub(super) fn emit_in_seek_start(
     } else {
         let index_cursor_id =
             index_cursor_id.expect("an indexed IN search must have an index cursor");
-        let (cursor_id, start_reg, num_regs) = (index_cursor_id, seek_reg, 1);
+        let (cursor_id, start_reg, num_regs) = (index_cursor_id, seek_reg, key_len);
         let (is_index, eq_only) = (true, false);
         let null_matching_mask = Default::default();
         let target_pc = next_value;
@@ -179,19 +181,22 @@ pub(in crate::translate) fn emit_in_subquery_column(
     });
 }
 
-/// Read the current `IN` value into `seek_reg` as a seek key column. A NULL
-/// value matches nothing, so it jumps to `next_value`.
+/// Read the current `IN` value, which has `key_len` columns, into the registers from `seek_reg` on
+/// as a seek key. A NULL value matches nothing, so it jumps to `next_value`.
 pub(super) fn emit_in_seek_key(
     program: &mut ProgramBuilder,
     source_cursor_id: CursorID,
     next_value: BranchOffset,
     seek_reg: usize,
+    key_len: usize,
 ) {
-    emit_in_subquery_column(program, source_cursor_id, 0, seek_reg);
-    program.emit_insn(Insn::IsNull {
-        reg: seek_reg,
-        target_pc: next_value,
-    });
+    for column in 0..key_len {
+        emit_in_subquery_column(program, source_cursor_id, column, seek_reg + column);
+        program.emit_insn(Insn::IsNull {
+            reg: seek_reg + column,
+            target_pc: next_value,
+        });
+    }
 }
 
 /// Open or reuse the ephemeral cursor that supplies RHS values for an IN-seek.
@@ -228,37 +233,7 @@ pub(super) fn open_in_seek_source_cursor(
                 .as_ref()
                 .and_then(|idx| idx.columns.get(key_pos))
                 .map_or(CollationSeq::BINARY, |c| c.collation.clone());
-            let ephemeral_index = Arc::new(Index {
-                name: Ident::internal(String::new()),
-                table_name: String::new(),
-                root_page: 0,
-                columns: crate::alloc::try_vec![IndexColumn {
-                    after_key: false,
-                    name: String::new(),
-                    order: SortOrder::Asc,
-                    nulls_order: None,
-                    pos_in_table: 0,
-                    collation,
-                    explicit_collation: None,
-                    default: None,
-                    expr: None,
-                }]?,
-                unique: true,
-                ephemeral: true,
-                has_rowid: false,
-                primary_key: Default::default(),
-                where_clause: None,
-                prefilter: None,
-                index_method: None,
-                on_conflict: None,
-                constraint: None,
-                bound: None,
-            });
-            let eph_cursor = program.alloc_cursor_id(CursorType::BTreeIndex(ephemeral_index));
-            program.emit_insn(Insn::OpenEphemeral {
-                cursor_id: eph_cursor,
-                is_table: false,
-            });
+            let eph_cursor = open_in_values(program, std::iter::once(collation))?;
             let val_reg = program.alloc_register();
             let record_reg = program.alloc_register();
             let affinity_str: CompactString = std::iter::once(affinity.aff_mask()).collect();
@@ -301,11 +276,124 @@ pub(super) fn open_in_seek_source_cursor(
             }
             Ok(eph_cursor)
         }
-        InSeekSource::Subquery { cursor_id } => {
+        InSeekSource::Subquery {
+            cursor_id,
+            columns,
+            is_whole,
+        } => {
             program.emit_run_in_subquery_before_read(*cursor_id);
-            Ok(*cursor_id)
+            // The rows are in the order of the key if it has all their columns as they are.
+            let is_own_key = match program.get_cursor_type(*cursor_id) {
+                _ if columns.len() == 1 => true,
+                Some(CursorType::BTreeIndex(rows)) => rows.ephemeral && columns.is_sorted(),
+                _ => false,
+            };
+            if *is_whole && is_own_key {
+                return Ok(*cursor_id);
+            }
+            emit_in_values_of_rows(program, index, *cursor_id, columns)
         }
     }
+}
+
+/// Collects the columns `columns` of an `IN` subquery that has more columns or has them in another
+/// order, each value once and in the order of the search key.
+fn emit_in_values_of_rows(
+    program: &mut ProgramBuilder,
+    index: Option<&Arc<Index>>,
+    rows: CursorID,
+    columns: &[usize],
+) -> Result<CursorID> {
+    let end = program.allocate_label();
+    program.emit_insn(Insn::Once {
+        target_pc_when_reentered: end,
+    });
+    let keys = index.map_or(&[][..], |index| &index.columns[..]);
+    let collations = (0..columns.len()).map(|at| {
+        keys.get(at)
+            .map_or(CollationSeq::BINARY, |key| key.collation.clone())
+    });
+    let values = open_in_values(program, collations)?;
+    program.emit_insn(Insn::Rewind {
+        cursor_id: rows,
+        pc_if_empty: end,
+    });
+    let (start, next) = (program.allocate_label(), program.allocate_label());
+    program.preassign_label_to_next_insn(start);
+    let value = program.alloc_registers(columns.len());
+    for (at, column) in columns.iter().enumerate() {
+        emit_in_subquery_column(program, rows, *column, value + at);
+        program.emit_insn(Insn::IsNull {
+            reg: value + at,
+            target_pc: next,
+        });
+    }
+    let record_reg = program.alloc_register();
+    program.emit_insn(Insn::MakeRecord {
+        start_reg: to_u32(value),
+        count: to_u32(columns.len()),
+        dest_reg: to_u32(record_reg),
+        index_name: None,
+        affinity_str: None,
+    });
+    program.emit_insn(Insn::IdxInsert {
+        cursor_id: values,
+        record_reg,
+        unpacked_start: Some(value),
+        unpacked_count: Some(to_u32(columns.len())),
+        flags: IdxInsertFlags::new().no_op_duplicate(),
+    });
+    program.preassign_label_to_next_insn(next);
+    program.emit_insn(Insn::Next {
+        cursor_id: rows,
+        pc_if_next: start,
+        fullscan: false,
+        is_index: false,
+    });
+    program.preassign_label_to_next_insn(end);
+    Ok(values)
+}
+
+/// Opens a temporary index for the values of an `IN`, with a column for each of `collations`.
+fn open_in_values(
+    program: &mut ProgramBuilder,
+    collations: impl Iterator<Item = CollationSeq>,
+) -> Result<CursorID> {
+    let columns = collations
+        .map(|collation| IndexColumn {
+            after_key: false,
+            name: String::new(),
+            order: SortOrder::Asc,
+            nulls_order: None,
+            pos_in_table: 0,
+            collation,
+            explicit_collation: None,
+            default: None,
+            expr: None,
+        })
+        .try_collect::<crate::alloc::Vec<_>>()?;
+    let ephemeral_index = Arc::new(Index {
+        name: Ident::internal(String::new()),
+        table_name: String::new(),
+        root_page: 0,
+        columns,
+        unique: true,
+        ephemeral: true,
+        has_rowid: false,
+        primary_key: Default::default(),
+        where_clause: None,
+        prefilter: None,
+        index_method: None,
+        on_conflict: None,
+        constraint: None,
+        bound: None,
+    });
+    let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(ephemeral_index));
+    program.emit_insn(Insn::OpenEphemeral {
+        cursor_id,
+        is_table: false,
+    });
+    Ok(cursor_id)
 }
 
 /// Emit the end of the two-level loop for an `IN` search.

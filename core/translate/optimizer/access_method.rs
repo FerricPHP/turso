@@ -1,7 +1,7 @@
 use crate::schema::ident::Ident;
 use crate::sync::Arc;
 use rustc_hash::FxHashMap as HashMap;
-use smallvec::SmallVec;
+use smallvec::{smallvec, SmallVec};
 use std::iter;
 
 use crate::ast::{self, SortOrder, TableInternalId};
@@ -32,7 +32,6 @@ use crate::vdbe::affinity::Affinity;
 use crate::vdbe::hash_table::DEFAULT_MEM_BUDGET;
 use crate::{
     schema::{FromClauseSubquery, Index, IndexColumn, Table},
-    stats::TableStat,
     translate::plan::{IndexMethodQuery, IterationDirection, JoinOrderMember, JoinedTable},
     vtab::VirtualTable,
     LimboError, Result,
@@ -153,6 +152,7 @@ pub(crate) enum AccessMethodParams {
         index: Option<Arc<Index>>,
         affinity: Affinity,
         where_term_idx: usize,
+        key: InSeekKey,
     },
 }
 
@@ -218,8 +218,18 @@ pub(super) struct ChosenInSeekCandidate {
     pub(super) index: Option<Arc<Index>>,
     pub(super) affinity: Affinity,
     pub(super) constraint_idx: usize,
+    pub(super) key: InSeekKey,
     pub(super) cost: Cost,
     pub(super) estimated_rows_per_outer_row: f64,
+}
+
+/// What an IN search looks for.
+#[derive(Debug, Clone)]
+pub(crate) struct InSeekKey {
+    /// The columns of the subquery, in the order of the columns of the index.
+    pub(super) columns: SmallVec<[usize; 2]>,
+    /// Whether that is all that the IN compares.
+    pub(super) is_whole: bool,
 }
 
 /// Describes what a caller needs to read from a branch-local scan.
@@ -962,6 +972,7 @@ impl AccessMethodSearch<'_, '_> {
                     index: candidate.index.clone(),
                     affinity,
                     constraint_idx: constraint.where_clause_pos.0,
+                    key: self.in_seek_key(rhs_constraints, constraint, candidate.index.as_deref()),
                     cost: in_cost,
                     estimated_rows_per_outer_row: (constraint.selectivity * base).max(1.0),
                 });
@@ -969,6 +980,45 @@ impl AccessMethodSearch<'_, '_> {
         }
 
         Ok(best_in_seek)
+    }
+
+    /// The key of a search that `first` is the constraint of the first column of: the columns of
+    /// `(a, b) IN (SELECT ...)` that come one after the other in the index, or the one of
+    /// `a IN (SELECT ...)`.
+    fn in_seek_key(
+        &self,
+        constraints: &TableConstraints,
+        first: &Constraint,
+        index: Option<&Index>,
+    ) -> InSeekKey {
+        let Some(row) = &first.row else {
+            return InSeekKey {
+                columns: smallvec![0],
+                is_whole: true,
+            };
+        };
+        let mut columns: SmallVec<[usize; 2]> = smallvec![row.column];
+        let own = self.rhs_table.table.columns();
+        for key in index.into_iter().flat_map(|index| &index.columns).skip(1) {
+            let next = constraints.constraints.iter().find_map(|constraint| {
+                let row = constraint.row.as_ref()?;
+                let is_it = constraint.where_clause_pos.0 == first.where_clause_pos.0
+                    && key.expr.is_none()
+                    && constraint.table_col_pos == Some(key.pos_in_table)
+                    && !columns.contains(&row.column)
+                    && constraint.index_column_can_serve(key)
+                    && constraint.satisfies_index_affinity(own[key.pos_in_table].affinity());
+                is_it.then_some(row.column)
+            });
+            match next {
+                Some(column) => columns.push(column),
+                None => break,
+            }
+        }
+        InSeekKey {
+            is_whole: columns.len() == row.width,
+            columns,
+        }
     }
 
     fn consider_in_seek_access_method(&self, best_cost: Cost) -> Result<Option<AccessMethod>> {
@@ -1010,8 +1060,11 @@ impl AccessMethodSearch<'_, '_> {
             Ok(AccessMethod {
                 cost: chosen.cost,
                 estimated_rows_per_outer_row: chosen.estimated_rows_per_outer_row,
-                consumed_where_terms: iter::once(chosen.constraint_idx).try_collect()?,
+                consumed_where_terms: iter::once(chosen.constraint_idx)
+                    .filter(|_| chosen.key.is_whole)
+                    .try_collect()?,
                 params: AccessMethodParams::InSeek {
+                    key: chosen.key,
                     iter_dir,
                     index: chosen.index,
                     affinity: chosen.affinity,
