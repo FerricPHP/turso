@@ -1844,6 +1844,9 @@ fn apply_select_table_plan(
         *table_plan,
     )?;
     keep_distinct_on_if_order_by_was_removed(plan, distinct_on_order_by);
+    if !resolver.typing.has_typer() {
+        flatten::omit_joins_without_effect(plan)?;
+    }
     Ok(())
 }
 

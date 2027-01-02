@@ -19,8 +19,8 @@ use crate::translate::expr_context::ExprContext;
 use crate::translate::group_by::can_return_json_subtype;
 use crate::translate::plan::{
     ColumnUsedMask, JoinOrderMember, JoinOrigin, JoinType, JoinedTable, NameSource, Operation,
-    OuterQueryReference, Plan, Scan, SelectPlan, SubqueryOrigin, SubqueryState, TableReferences,
-    WhereTerm, WhereTermOrigin,
+    OuterQueryReference, Plan, Scan, Search, SelectPlan, SubqueryOrigin, SubqueryState,
+    TableReferences, WhereTerm, WhereTermOrigin,
 };
 use crate::util::exprs_are_equivalent;
 use crate::vdbe::builder::TableRefIdCounter;
@@ -406,6 +406,153 @@ fn merge_subqueries(plan: &mut SelectPlan, is_arm: bool, resolver: &Resolver<'_>
         }
     }
     Ok(())
+}
+
+/// Removes the tables of LEFT JOINs that no result depends on (whereOmitNoopJoin()): the query
+/// reads nothing of them, and each row finds at most one in them, or the query is DISTINCT. The
+/// query has its plan already: as in SQLite, such a table counts for the order of the others.
+pub(super) fn omit_joins_without_effect(plan: &mut SelectPlan) -> Result<()> {
+    let is_hash_join = |table: &JoinedTable| {
+        matches!(
+            table.op,
+            Operation::HashJoin(_) | Operation::MultiIndexScan(_)
+        )
+    };
+    if is_aggregate(plan)
+        || plan.window.is_some()
+        || !plan.values.is_empty()
+        || plan.distinctness.is_distinct_on()
+        || plan.joined_tables().iter().any(is_hash_join)
+        || !plan.joined_tables().iter().any(is_left_joined)
+        || plan.table_references.has_right_or_full_join()
+    {
+        return Ok(());
+    }
+    let mut omitted: Vec<TableInternalId> = Vec::new();
+    for member in plan.join_order[1..].iter().rev() {
+        let table = &plan.joined_tables()[member.original_idx];
+        if is_left_joined(table)
+            && (plan.distinctness.is_distinct() || finds_one_row(table))
+            && !is_read_outside_of_join(plan, table.internal_id)
+        {
+            omitted.push(table.internal_id);
+        }
+    }
+    if omitted.is_empty() {
+        return Ok(());
+    }
+    let mut dropped = Vec::new();
+    plan.where_clause.retain(|term| {
+        let is_dropped = omitted.iter().any(|id| is_of_join(term, *id));
+        if is_dropped {
+            dropped.extend(subqueries_of(&term.expr));
+        }
+        !is_dropped
+    });
+    // (Another subquery with the same text can use the result of this one.)
+    let others = plan.non_from_clause_subqueries.iter();
+    let others = others.filter(|subquery| !dropped.contains(&subquery.internal_id));
+    let used: Vec<_> = others.filter_map(|subquery| subquery.same_query).collect();
+    plan.non_from_clause_subqueries.retain(|subquery| {
+        !dropped.contains(&subquery.internal_id) || used.contains(&subquery.internal_id)
+    });
+    for id in omitted {
+        let all = plan.table_references.joined_tables_mut();
+        let at = all.iter().position(|table| table.internal_id == id);
+        let at = at.expect("the table is in the query");
+        all.remove(at);
+        plan.join_order.retain(|member| member.original_idx != at);
+        for member in plan.join_order.iter_mut() {
+            member.original_idx -= usize::from(member.original_idx > at);
+        }
+    }
+    if !plan.non_from_clause_subqueries.is_empty() {
+        crate::translate::subquery::assign_select_subquery_eval_phases(plan)?;
+    }
+    Ok(())
+}
+
+fn is_left_joined(table: &JoinedTable) -> bool {
+    (table.join_info.as_ref()).is_some_and(|join| join.join_type == JoinType::LeftOuter)
+}
+
+/// Whether the condition is of the ON of the LEFT JOIN with this table.
+fn is_of_join(term: &WhereTerm, id: TableInternalId) -> bool {
+    matches!(term.origin, WhereTermOrigin::Join(JoinOrigin::Outer(own)) if own == id)
+}
+
+fn subqueries_of(expr: &Expr) -> Vec<TableInternalId> {
+    let mut all = Vec::new();
+    let _ = walk_expr(expr, &mut |expr| {
+        if let Expr::SubqueryResult { subquery_id, .. } = expr {
+            all.push(*subquery_id);
+        }
+        Ok(WalkControl::Continue)
+    });
+    all
+}
+
+/// Whether the query reads the table `id` outside of the conditions of its own join. (Those of
+/// another join that is omitted count too.)
+fn is_read_outside_of_join(plan: &SelectPlan, id: TableInternalId) -> bool {
+    let reads = |expr: &Expr| {
+        let uses = Uses::of_expr(expr, id);
+        uses.has_rowid || !uses.columns.is_empty()
+    };
+    let own = plan.where_clause.iter().filter(|term| is_of_join(term, id));
+    let own: Vec<_> = own.flat_map(|term| subqueries_of(&term.expr)).collect();
+    let others = plan.non_from_clause_subqueries.iter();
+    let others = others.filter(|subquery| !own.contains(&subquery.internal_id));
+    let others = others.filter_map(|subquery| match &subquery.state {
+        SubqueryState::Unevaluated { plan } => plan.as_deref(),
+        SubqueryState::Evaluated { .. } => None,
+    });
+    let from = plan.joined_tables().iter();
+    let from = from.filter_map(|table| match &table.table {
+        Table::FromClauseSubquery(sub) => Some(&*sub.plan),
+        _ => None,
+    });
+    plan.result_columns.iter().any(|column| reads(&column.expr))
+        || plan.order_by.iter().any(|(expr, ..)| reads(expr))
+        || (plan.where_clause.iter()).any(|term| !is_of_join(term, id) && reads(&term.expr))
+        || others.chain(from).any(|within| {
+            let mut uses = Uses::default();
+            uses.add_plan(within, id);
+            uses.has_rowid || uses.is_in_window || !uses.columns.is_empty()
+        })
+}
+
+/// Whether the search in `table` finds at most one row (WHERE_ONEROW): with its rowid, or with all
+/// columns of a UNIQUE index.
+fn finds_one_row(table: &JoinedTable) -> bool {
+    let (index, seek) = match &table.op {
+        Operation::Search(Search::RowidEq { .. }) => return true,
+        Operation::Search(Search::Seek { index, seek_def }) => (index, seek_def),
+        _ => return false,
+    };
+    let Some(own) = table.table.btree() else {
+        return false;
+    };
+    let is_equal = |key_len: usize| {
+        seek.prefix.len() >= key_len
+            && (0..key_len)
+                .all(|at| !seek.is_in_key_component(at) && !seek.is_null_matching_key_component(at))
+    };
+    let Some(index) = index else {
+        return own.has_rowid && is_equal(1);
+    };
+    if !own.has_rowid && index.root_page == own.root_page {
+        // (The table itself, with its PRIMARY KEY.)
+        return is_equal(own.stored_key_columns().count());
+    }
+    let key = &index.columns;
+    index.unique
+        && !index.ephemeral
+        && is_equal(key.len())
+        // (A UNIQUE of several columns can have rows with NULL twice.)
+        && (key.len() == 1
+            || (key.iter())
+                .all(|key| key.expr.is_none() && own.columns()[key.pos_in_table].notnull()))
 }
 
 /// Removes the ORDER BY of a subquery if the query sorts anew, or joins it.

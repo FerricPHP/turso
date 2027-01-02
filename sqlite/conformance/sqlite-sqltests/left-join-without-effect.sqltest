@@ -1,0 +1,64 @@
+@database :memory:
+
+setup tables {
+    CREATE TABLE u(id INTEGER PRIMARY KEY, t_id, n TEXT);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, c TEXT UNIQUE);
+    CREATE TABLE w(x INT, y INT);
+    CREATE TABLE k(a TEXT PRIMARY KEY, b) WITHOUT ROWID;
+    INSERT INTO u VALUES (1, 1, 'a'), (2, 3, 'b'), (3, NULL, 'c');
+    INSERT INTO t VALUES (1, 5, 'a'), (3, 6, 'z');
+    INSERT INTO w VALUES (1, 1), (1, 2), (2, 1);
+}
+
+# Nothing of t is read, and each row of u finds at most one row there, so t isn't read.
+@setup tables
+test left-join-of-one-row-is-omitted {
+    EXPLAIN QUERY PLAN SELECT u.n FROM u LEFT JOIN t ON t.id = u.t_id;
+    EXPLAIN QUERY PLAN SELECT u.n FROM u LEFT JOIN t ON t.c = u.n AND t.a > 3;
+    EXPLAIN QUERY PLAN SELECT u.n FROM u LEFT JOIN k ON k.a = u.n;
+    SELECT u.n FROM u LEFT JOIN t ON t.id = u.t_id;
+}
+expect {
+    1|0|0|SCAN u
+    1|0|0|SCAN u
+    1|0|0|SCAN u
+    a
+    b
+    c
+}
+
+@setup tables
+test left-join-of-several-rows-is-omitted-for-distinct {
+    SELECT u.n FROM u LEFT JOIN w ON w.x = u.id;
+    SELECT DISTINCT u.n FROM u LEFT JOIN w ON w.x = u.id;
+}
+expect {
+    a
+    a
+    b
+    c
+    a
+    b
+    c
+}
+
+@setup tables
+test left-join-that-is-read-stays {
+    SELECT u.n FROM u LEFT JOIN t ON t.id = u.t_id WHERE t.a IS NULL;
+    SELECT u.n FROM u LEFT JOIN t ON t.id = u.t_id ORDER BY t.a DESC;
+    SELECT u.n, (SELECT t.a) FROM u LEFT JOIN t ON t.id = u.t_id;
+    SELECT u.n, w.y FROM u LEFT JOIN t ON t.id = u.t_id LEFT JOIN w ON w.x = t.id;
+}
+expect {
+    c
+    b
+    a
+    c
+    a|5
+    b|6
+    c|
+    a|1
+    a|2
+    b|
+    c|
+}
