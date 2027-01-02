@@ -396,7 +396,9 @@ pub(super) fn translate_analyze(
             root_page: target_table.root_page,
             db: database_id,
         });
-        let tablename_reg = program.alloc_register();
+        // The three columns of the row of the table itself.
+        let tablename_reg = program.alloc_registers(3);
+        let (indexname_reg, stat_text_reg) = (tablename_reg + 1, tablename_reg + 2);
         program.emit_insn(Insn::String8 {
             value: mangled_table_name.clone(),
             dest: tablename_reg,
@@ -427,9 +429,16 @@ pub(super) fn translate_analyze(
         // targets a table and there are no non-partial indexes contributing stats.
         let emit_table_stat =
             !is_specific_index_target && !indexes.iter().any(|index| index.where_clause.is_none());
+        for index in indexes {
+            emit_index_stats(
+                program,
+                stat_cursor,
+                &mangled_table_name,
+                &index,
+                database_id,
+            );
+        }
         if emit_table_stat {
-            let indexname_reg = program.alloc_register();
-            let stat_text_reg = program.alloc_register();
             let record_reg = program.alloc_register();
             let count_reg = program.alloc_register();
             program.emit_insn(Insn::Count {
@@ -480,15 +489,6 @@ pub(super) fn translate_analyze(
                 table_name: "sqlite_stat1".into(),
             });
             program.preassign_label_to_next_insn(after_insert);
-        }
-        for index in indexes {
-            emit_index_stats(
-                program,
-                stat_cursor,
-                &mangled_table_name,
-                &index,
-                database_id,
-            );
         }
     }
 

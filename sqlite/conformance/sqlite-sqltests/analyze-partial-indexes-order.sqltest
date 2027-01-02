@@ -1,0 +1,14 @@
+@database :memory:
+
+# The row of the table itself comes after those of its partial indexes.
+test analyze-partial-indexes-before-the-table {
+    CREATE TABLE f(g, h);
+    CREATE INDEX fg ON f(g) WHERE g > 2;
+    INSERT INTO f VALUES (1, 1), (2, 2), (3, 3), (4, 4);
+    ANALYZE;
+    SELECT tbl, ifnull(idx, 'none'), stat FROM sqlite_stat1;
+}
+expect {
+    f|fg|2 1
+    f|none|4
+}
