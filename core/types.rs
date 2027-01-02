@@ -246,6 +246,9 @@ impl Text {
 /// else those of a record in memory: see [crate::raw_text].
 #[inline]
 pub(crate) fn text_of_bytes(bytes: &[u8], stored: bool) -> Result<Cow<'_, str>> {
+    if let Some(encoding) = raw_text::utf16().filter(|_| stored) {
+        return Ok(Cow::Owned(raw_text::from_utf16(bytes, encoding)));
+    }
     match validate_utf8(bytes) {
         Some(text) if !stored || !raw_text::enabled() || !raw_text::has_escapes(bytes) => {
             Ok(Cow::Borrowed(text))
@@ -452,7 +455,8 @@ impl Text {
         const FUSED_LIMIT: usize = 64;
         const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
         let len = bytes.len();
-        let copied_ascii = if len <= FUSED_LIMIT {
+        // (In UTF-16 all bytes of a text can be ASCII, and it isn't the text.)
+        let copied_ascii = if len <= FUSED_LIMIT && (!stored || raw_text::utf16().is_none()) {
             fill_bytes(self, bytes, HIGH_BITS)
         } else {
             None
@@ -3168,7 +3172,12 @@ where
                     rhs_first_value: key,
                 }
             }
-            ValueRef::Text(_) if *collation == CollationSeq::BINARY => RecordCompare::String,
+            // (That compares the bytes of the cell.)
+            ValueRef::Text(_)
+                if *collation == CollationSeq::BINARY && raw_text::utf16().is_none() =>
+            {
+                RecordCompare::String
+            }
             _ => RecordCompare::Generic,
         }
     } else {
@@ -3448,7 +3457,9 @@ where
                 let (lhs, size) = read_number(data, serial_type)?;
                 (lhs.cmp(&rhs), 1, size)
             }
-            ValueRef::Text(rhs) if key_info.collation == CollationSeq::BINARY => {
+            ValueRef::Text(rhs)
+                if key_info.collation == CollationSeq::BINARY && raw_text::utf16().is_none() =>
+            {
                 let (serial_type, serial_type_len) = read_short_varint(serial_types)?;
                 let lhs = validate_utf8(text_bytes(data, serial_type)?)?;
                 (lhs.cmp(rhs.as_str()), serial_type_len, lhs.len())
@@ -3794,7 +3805,10 @@ pub(crate) fn compare_damaged(
                 first = number(usize::from(byte(1)), at)?.cmp(&Numeric::Integer(*wanted));
                 skip = 1;
             }
-            ValueRef::Text(wanted) if index_info.key_info[0].collation == CollationSeq::BINARY => {
+            ValueRef::Text(wanted)
+                if index_info.key_info[0].collation == CollationSeq::BINARY
+                    && raw_text::utf16().is_none() =>
+            {
                 first = if serial < 12 {
                     Less
                 } else if serial % 2 == 0 {

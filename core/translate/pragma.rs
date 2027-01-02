@@ -6,7 +6,6 @@ use crate::ast::PragmaName;
 use crate::ast::{self, Expr, Literal};
 use crate::sync::Arc;
 use crate::turso_soft_unreachable;
-use chrono::Datelike;
 use turso_macros::{match_ignore_ascii_case, turso_debug_assert};
 
 use super::foreign_key_check::translate_foreign_key_check;
@@ -17,6 +16,7 @@ use crate::connection::CompiledSetting;
 use crate::function::Func;
 use crate::namespace::{mangle_name, NamespaceId, NamespaceRef};
 use crate::pragma::pragma_for;
+use crate::raw_text::Encoding;
 use crate::schema::{BTreeTable, Index, IndexColumn, Schema, Table, EXPR_INDEX_SENTINEL};
 use crate::storage::pager::AutoVacuumMode;
 use crate::storage::pager::Pager;
@@ -404,8 +404,18 @@ fn update_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::Encoding => {
-            let year = chrono::Local::now().year();
-            bail_parse_error!("It's {year}. UTF-8 won.");
+            let name = pragma_value_text(&value);
+            let encoding = match name.to_ascii_lowercase().as_str() {
+                "utf8" | "utf-8" => Encoding::Utf8,
+                "utf16be" | "utf-16be" => Encoding::Utf16Be,
+                "utf16le" | "utf-16le" => Encoding::Utf16Le,
+                "utf16" | "utf-16" if cfg!(target_endian = "big") => Encoding::Utf16Be,
+                "utf16" | "utf-16" => Encoding::Utf16Le,
+                _ => bail_parse_error!("unsupported encoding: {name}"),
+            };
+            connection.set_text_encoding(encoding)?;
+            connection.bump_prepare_context_generation();
+            Ok(TransactionMode::None)
         }
         PragmaName::JournalMode => {
             // For JournalMode, when setting a value, we use the opcode

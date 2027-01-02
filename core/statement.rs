@@ -575,6 +575,7 @@ impl Statement {
     /// gated behind cheap flag tests and kept out of line. A row in the middle
     /// of a scan runs only the interpreter call and the result-row bookkeeping.
     fn _step(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
+        let _encoding = self.connection.use_text_encoding();
         self.is_reset = false;
         // An MVCC commit that yielded has taken its transaction out of the
         // `Active` state and may have built its log record. Another statement

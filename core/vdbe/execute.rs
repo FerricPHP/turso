@@ -10255,7 +10255,7 @@ fn op_other_function(
                         Value::Text(text) => text.as_str(),
                         Value::Numeric(Numeric::Integer(val)) => &val.to_string(),
                         Value::Numeric(Numeric::Float(val)) => &f64::from(*val).to_string(),
-                        Value::Blob(val) => &String::from_utf8_lossy(val),
+                        Value::Blob(val) => &crate::raw_text::of_blob(val),
                         _ => "    ",
                     },
                     // If the second argument is omitted or is NULL, then indentation is four spaces per level
@@ -15604,7 +15604,7 @@ pub(super) fn op_add_imm(
         Value::Numeric(Numeric::Float(f)) => real_to_i64(f64::from(*f)),
         Value::Text(s) => crate::numeric::str_to_i64(s.as_str()).unwrap_or(0),
         Value::Blob(b) => {
-            crate::numeric::str_to_i64(String::from_utf8_lossy(b).as_ref()).unwrap_or(0)
+            crate::numeric::str_to_i64(crate::raw_text::of_blob(b).as_ref()).unwrap_or(0)
         }
         Value::Null => 0,
     };
@@ -19257,7 +19257,7 @@ pub(crate) fn extract_int_value<V: AsValueRef>(value: V) -> i64 {
         ValueRef::Numeric(Numeric::Float(f)) => real_to_i64(f64::from(f)),
         ValueRef::Text(t) => crate::numeric::str_to_i64(t.as_str()).unwrap_or(0),
         ValueRef::Blob(b) => {
-            crate::numeric::str_to_i64(String::from_utf8_lossy(b).as_ref()).unwrap_or(0)
+            crate::numeric::str_to_i64(crate::raw_text::of_blob(b).as_ref()).unwrap_or(0)
         }
         ValueRef::Null => 0,
     }
@@ -20165,6 +20165,7 @@ fn op_vacuum_into_inner(
                     output_conn.reset_page_size(MAIN_DB_ID, page_size)?;
                 }
                 output_conn.set_reserved_bytes(reserved_bytes)?;
+                output_conn.set_text_encoding(connection.text_encoding())?;
 
                 mirror_symbols(connection, &output_conn);
 

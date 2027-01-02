@@ -6,6 +6,7 @@ use crate::incremental::view::TransactionChanges;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_points::{FailureInjector, YieldInjector};
 use crate::namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
+use crate::raw_text::Encoding;
 use crate::schema::ident::Ident;
 use crate::security::roles::RoleId;
 use crate::state_machine::StateMachine;
@@ -1191,6 +1192,7 @@ impl Connection {
             )?;
             let pager = db._init(None, None)?;
             pager.set_initial_page_size(page_size)?;
+            pager.set_initial_text_encoding(self.text_encoding())?;
             return Ok(TempDatabase {
                 db,
                 pager,
@@ -1222,6 +1224,7 @@ impl Connection {
             )?;
             let pager = db._init(None, None)?;
             pager.set_initial_page_size(page_size)?;
+            pager.set_initial_text_encoding(self.text_encoding())?;
             Ok(TempDatabase {
                 db,
                 pager,
@@ -1242,6 +1245,7 @@ impl Connection {
             )?;
             let pager = db._init(None, None)?;
             pager.set_initial_page_size(page_size)?;
+            pager.set_initial_text_encoding(self.text_encoding())?;
             Ok(TempDatabase { db, pager })
         }
     }
@@ -1259,6 +1263,7 @@ impl Connection {
         )?;
         let pager = db._init(None, None)?;
         pager.set_initial_page_size(self.get_page_size())?;
+        pager.set_initial_text_encoding(self.text_encoding())?;
         Ok(TempDatabase {
             db,
             pager,
@@ -1551,6 +1556,7 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
+        let _encoding = self.use_text_encoding();
         if sql.as_ref().is_empty() {
             return Err(LimboError::InvalidArgument(
                 "The supplied SQL string contains no statements".to_string(),
@@ -1909,6 +1915,7 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
+        let _encoding = self.use_text_encoding();
         if sql.as_ref().is_empty() {
             return Err(LimboError::InvalidArgument(
                 "The supplied SQL string contains no statements".to_string(),
@@ -2176,6 +2183,21 @@ impl Connection {
         } else {
             LikeRules::AnyCase
         }
+    }
+
+    /// The encoding of the texts in the databases of this connection.
+    pub fn text_encoding(&self) -> Encoding {
+        self.pager.load().text_encoding()
+    }
+
+    /// Chooses the encoding of the main database, as long as that is empty.
+    pub fn set_text_encoding(&self, encoding: Encoding) -> Result<()> {
+        self.pager.load().set_initial_text_encoding(encoding)
+    }
+
+    #[inline]
+    pub(crate) fn use_text_encoding(&self) -> crate::raw_text::EncodingInUse {
+        crate::raw_text::use_encoding(|| self.text_encoding())
     }
 
     pub(crate) fn automatic_index(&self) -> bool {

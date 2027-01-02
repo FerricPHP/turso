@@ -2249,12 +2249,7 @@ impl Database {
                     let header: HeaderRefMut = return_if_io!(HeaderRefMut::from_pager(pager));
                     let header_mut = header.borrow_mut();
 
-                    if !header_mut.text_encoding.is_utf8() {
-                        return Err(LimboError::UnsupportedEncoding(
-                            header_mut.text_encoding.to_string(),
-                        )
-                        .into());
-                    }
+                    pager.note_text_encoding(header_mut.text_encoding);
 
                     let (read_version, write_version) =
                         { (header_mut.read_version, header_mut.write_version) };

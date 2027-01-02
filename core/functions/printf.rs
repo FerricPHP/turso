@@ -167,7 +167,7 @@ fn coerce_to_i64(value: &Value) -> i64 {
         Value::Numeric(Numeric::Float(f)) => f64::from(*f) as i64,
         Value::Text(t) => str_to_i64(t.as_str()).unwrap_or(0),
         Value::Blob(b) => {
-            let s = String::from_utf8_lossy(b);
+            let s = crate::raw_text::of_blob(b);
             str_to_i64(s.as_ref()).unwrap_or(0)
         }
         Value::Null => 0,
@@ -195,7 +195,7 @@ fn coerce_to_string(value: &Value) -> String {
         // SQLite reads a string argument as a C string, so the string ends at
         // the first NUL.
         Value::Text(t) => sqlite_text_prefix(t.as_str()).to_string(),
-        Value::Blob(b) => sqlite_text_prefix(&String::from_utf8_lossy(b)).to_string(),
+        Value::Blob(b) => sqlite_text_prefix(&crate::raw_text::of_blob(b)).to_string(),
     }
 }
 
@@ -541,7 +541,7 @@ impl FormatSpec {
         let s = match value {
             Value::Blob(b) => {
                 let end = b.iter().position(|&byte| byte == 0).unwrap_or(b.len());
-                String::from_utf8_lossy(&b[..end]).to_string()
+                crate::raw_text::of_blob(&b[..end]).to_string()
             }
             _ => coerce_to_string(value),
         };
@@ -958,7 +958,7 @@ pub fn exec_printf_values(format: &Value, args: &[&Value]) -> crate::Result<Valu
             fmt_owned.as_str()
         }
         Value::Blob(b) => {
-            fmt_owned = String::from_utf8_lossy(b).to_string();
+            fmt_owned = crate::raw_text::of_blob(b).to_string();
             fmt_owned.as_str()
         }
     };

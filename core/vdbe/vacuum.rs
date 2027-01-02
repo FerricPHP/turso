@@ -396,6 +396,7 @@ pub(crate) fn open_vacuum_temp_db(
         conn.reset_page_size(crate::MAIN_DB_ID, page_size)?;
     }
     conn.set_reserved_bytes(reserved_space)?;
+    conn.set_text_encoding(source_conn.text_encoding())?;
     conn.wal_auto_actions_disable();
 
     Ok(VacuumTempDb {

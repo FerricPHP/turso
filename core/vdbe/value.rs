@@ -271,13 +271,13 @@ impl Value {
 
     pub fn exec_octet_length(&self) -> Self {
         match self {
-            Value::Text(s) => Value::from_i64(s.as_str().len() as i64),
+            Value::Text(s) => Value::from_i64(stored_len(s.as_str())),
             Value::Blob(blob) => Value::from_i64(blob.len() as i64),
             Value::Numeric(Numeric::Integer(i)) => {
-                Value::from_i64(IntegerText::new(*i).as_str().len() as i64)
+                Value::from_i64(stored_len(IntegerText::new(*i).as_str()))
             }
             Value::Numeric(Numeric::Float(f)) => {
-                Value::from_i64(format_float(f64::from(*f)).len() as i64)
+                Value::from_i64(stored_len(&format_float(f64::from(*f))))
             }
             _ => self.to_owned(),
         }
@@ -365,7 +365,7 @@ impl Value {
             _ => {
                 let s = match self {
                     Value::Text(text) => std::borrow::Cow::Borrowed(text.as_str()),
-                    Value::Blob(blob) => String::from_utf8_lossy(blob),
+                    Value::Blob(blob) => crate::raw_text::of_blob(blob),
                     _ => unreachable!(),
                 };
 
@@ -716,7 +716,7 @@ impl Value {
 
     pub fn exec_hex(&self) -> Value {
         match self {
-            Value::Text(text) => Value::build_text(hex_upper(text.as_str().as_bytes())),
+            Value::Text(text) => Value::build_text(hex_of_text(text.as_str())),
             Value::Numeric(Numeric::Integer(i)) => {
                 Value::build_text(hex_upper(IntegerText::new(*i).as_str().as_bytes()))
             }
@@ -859,6 +859,8 @@ impl Value {
         };
         match text.chars().next() {
             None | Some('\0') => Value::Null,
+            // (sqlite3Utf8Read() has no such characters.)
+            Some('\u{FFFE}' | '\u{FFFF}') => Value::from_i64(0xFFFD),
             Some(first_char) => Value::from_i64(first_char as u32 as i64),
         }
     }
@@ -1046,11 +1048,10 @@ impl Value {
                     return Value::from_slice(blob);
                 }
                 // Convert to TEXT first, then interpret as BLOB
-                // TODO: handle encoding
                 let text = self
                     .cast_text_ref()
                     .expect("a NULL value returns before the match");
-                return Value::from_slice(text.as_bytes());
+                return Value::from_slice(&crate::raw_text::bytes_of(&text));
             }
             // TEXT To cast a BLOB value to TEXT, the sequence of bytes that make up the BLOB is interpreted as text encoded using the database encoding.
             // Casting an INTEGER or REAL value into TEXT renders the value as if via sqlite3_snprintf() except that the resulting TEXT uses the encoding of the database connection.
@@ -1065,7 +1066,7 @@ impl Value {
             }
             Affinity::Real => match self {
                 Value::Blob(b) => {
-                    let text = String::from_utf8_lossy(b);
+                    let text = crate::raw_text::of_blob(b);
                     Value::from_f64(
                         crate::numeric::str_to_f64(&text)
                             .map(f64::from)
@@ -1082,7 +1083,7 @@ impl Value {
             Affinity::Integer => match self {
                 Value::Blob(b) => {
                     // Convert BLOB to TEXT first
-                    let text = String::from_utf8_lossy(b);
+                    let text = crate::raw_text::of_blob(b);
                     Value::from_i64(crate::numeric::str_to_i64(&text).unwrap_or(0))
                 }
                 Value::Text(t) => Value::from_i64(crate::numeric::str_to_i64(t).unwrap_or(0)),
@@ -1099,7 +1100,7 @@ impl Value {
                 _ => {
                     let s = match self {
                         Value::Text(text) => text.as_str().into(),
-                        Value::Blob(blob) => String::from_utf8_lossy(blob.as_slice()),
+                        Value::Blob(blob) => crate::raw_text::of_blob(blob.as_slice()),
                         _ => unreachable!(),
                     };
                     crate::util::checked_cast_text_to_numeric(&s, false)
@@ -1740,7 +1741,7 @@ impl Value {
             match val {
                 Value::Null => continue,
                 Value::Text(s) => result.push_str(s.as_str()),
-                Value::Blob(b) => result.push_str(&String::from_utf8_lossy(b)),
+                Value::Blob(b) => result.push_str(&crate::raw_text::of_blob(b)),
                 Value::Numeric(Numeric::Integer(i)) => {
                     result.push_str(IntegerText::new(*i).as_str())
                 }
@@ -1791,7 +1792,8 @@ impl Value {
                     Value::Numeric(Numeric::Float(f)) => real_to_i64(f64::from(*f)),
                     Value::Text(t) => crate::numeric::str_to_i64(t.as_str()).unwrap_or(0),
                     Value::Blob(b) => {
-                        crate::numeric::str_to_i64(String::from_utf8_lossy(b).as_ref()).unwrap_or(0)
+                        crate::numeric::str_to_i64(crate::raw_text::of_blob(b).as_ref())
+                            .unwrap_or(0)
                     }
                     Value::Null => 0,
                 };
@@ -1838,6 +1840,16 @@ fn push_doubling_quotes(out: &mut String, text: &str) {
         }
     }
     out.push_str(&text[start..]);
+}
+
+/// (The digits of a number are UTF-8 for SQLite in any case.)
+fn hex_of_text(text: &str) -> String {
+    hex_upper(&crate::raw_text::bytes_of(text))
+}
+
+/// How many bytes a text has in the encoding of the database.
+fn stored_len(text: &str) -> i64 {
+    crate::raw_text::bytes_of(text).len() as i64
 }
 
 /// `bytes` as upper-case hex digits, two for each byte, as `hex::encode_upper`

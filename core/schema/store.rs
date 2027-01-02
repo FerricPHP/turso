@@ -110,6 +110,7 @@ impl Comparison {
 
     /// Whether the rows are the same, in a read transaction of its own.
     pub fn run(&mut self, pager: &Arc<Pager>) -> IOResultOr<bool> {
+        let _encoding = pager.use_text_encoding();
         if self.cursor.is_none() {
             pager.begin_read_tx()?;
             self.cursor = Some(BTreeCursor::new_table(Arc::clone(pager), 1, 10));

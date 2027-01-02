@@ -326,7 +326,7 @@ fn nocase_cmp_bytes(lhs: &[u8], rhs: &[u8]) -> Ordering {
 
 #[inline(always)]
 fn rtrim_cmp(lhs: &str, rhs: &str) -> Ordering {
-    raw_text::compare(lhs.trim_end_matches(' '), rhs.trim_end_matches(' '))
+    raw_text::compare_in_utf8(lhs.trim_end_matches(' '), rhs.trim_end_matches(' '))
 }
 
 impl std::fmt::Display for TextCollation {

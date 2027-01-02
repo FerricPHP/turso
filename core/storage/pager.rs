@@ -5,6 +5,7 @@ use crate::database::AuthenticatedHeader;
 use crate::io::AtomicFileSyncType;
 use crate::io::FileSyncType;
 use crate::io::WriteBatch;
+use crate::raw_text::{self, Encoding};
 use crate::storage::btree::PinGuard;
 use crate::storage::cursor_registry::CursorRegistry;
 use crate::storage::subjournal::Subjournal;
@@ -52,7 +53,7 @@ use super::btree::{
 use super::page_cache::{CacheError, CacheResizeResult, PageCache, PageCacheKey, SpillResult};
 use super::sqlite3_ondisk::{
     begin_write_btree_page, payload_overflows, read_btree_cell, read_u32, BTreeCell, CellLinks,
-    OverflowChain, FREELIST_LEAF_PTR_SIZE, FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR,
+    OverflowChain, TextEncoding, FREELIST_LEAF_PTR_SIZE, FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR,
     FREELIST_TRUNK_OFFSET_LEAF_COUNT, FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR,
 };
 use super::sqlite3_ondisk::{read_varint, read_varint_len, split_varint};
@@ -1872,6 +1873,8 @@ pub struct SharedPagerState {
     /// Encrypted sample for checking keys before the first write and on cached opens.
     encryption_verifier: Option<Box<[u8]>>,
     page_size: AtomicU32,
+    /// The text encoding of the header that was read last.
+    text_encoding: AtomicU8,
 }
 
 impl SharedPagerState {
@@ -1913,6 +1916,7 @@ impl SharedPagerState {
             encryption_cipher: cipher,
             encryption_verifier,
             page_size: AtomicU32::new(page_size),
+            text_encoding: AtomicU8::new(0),
         })
     }
 
@@ -3244,6 +3248,55 @@ impl Pager {
         self.ephemeral.store(true, Ordering::Relaxed);
     }
 
+    /// The encoding of the texts in the cells.
+    pub(crate) fn text_encoding(&self) -> Encoding {
+        match self.shared.text_encoding.load(Ordering::Relaxed) {
+            2 => Encoding::Utf16Le,
+            3 => Encoding::Utf16Be,
+            _ => Encoding::Utf8,
+        }
+    }
+
+    /// Has the thread read and write the cells of this database, until the result is dropped.
+    #[inline]
+    pub(crate) fn use_text_encoding(&self) -> raw_text::EncodingInUse {
+        raw_text::use_encoding(|| self.text_encoding())
+    }
+
+    #[inline]
+    pub(crate) fn note_text_encoding(&self, encoding: TextEncoding) {
+        let number = match encoding.in_use() {
+            TextEncoding::Utf16Le => 2,
+            TextEncoding::Utf16Be => 3,
+            _ => 1,
+        };
+        if self.shared.text_encoding.load(Ordering::Relaxed) != number {
+            self.shared.text_encoding.store(number, Ordering::Relaxed);
+            if number > 1 {
+                raw_text::note_utf16();
+            }
+        }
+    }
+
+    /// Set the text encoding of an empty database for all of its pagers. Does nothing once page 1
+    /// exists.
+    pub(crate) fn set_initial_text_encoding(&self, encoding: Encoding) -> Result<()> {
+        let _lock = self.shared.init_lock.lock();
+        if self.db_initialized() || self.text_encoding() == encoding {
+            return Ok(());
+        }
+        let IOResult::Done(mut header) = self.with_header(|header| *header)? else {
+            panic!("DB should not be initialized and should not do any IO");
+        };
+        header.text_encoding = match encoding {
+            Encoding::Utf8 => TextEncoding::Utf8,
+            Encoding::Utf16Le => TextEncoding::Utf16Le,
+            Encoding::Utf16Be => TextEncoding::Utf16Be,
+        };
+        self.install_initial_header(&header);
+        Ok(())
+    }
+
     /// Set the page size of an empty database for all of its pagers. Does nothing once page 1 exists.
     pub fn set_initial_page_size(&self, size: PageSize) -> Result<()> {
         if self.encryption_cipher() != CipherMode::None {
@@ -3273,16 +3326,23 @@ impl Pager {
             panic!("DB should not be initialized and should not do any IO");
         };
         header.page_size = size;
+        self.install_initial_header(&header);
+        Ok(())
+    }
 
+    /// Makes the first page of an empty database with this header.
+    fn install_initial_header(&self, header: &DatabaseHeader) {
+        let size = header.page_size;
         let page = Arc::new(Page::new(DatabaseHeader::PAGE_ID as i64));
         {
             let inner = page.get();
             inner.set_buffer(Arc::new(Buffer::new_temporary(size.get() as usize)));
         }
 
-        page.get_contents().write_database_header(&header);
+        page.get_contents().write_database_header(header);
         page.set_loaded();
         page.clear_wal_tag();
+        self.note_text_encoding(header.text_encoding);
 
         btree_init_page(
             &page,
@@ -3301,7 +3361,6 @@ impl Pager {
         // size, so keep the IO context aligned with the pager before the first
         // page write.
         self.reset_page_size_in_encryption_ctx(size);
-        Ok(())
     }
 
     /// Update the encryption page size in the pager IO context and its WAL copy.
@@ -6543,6 +6602,7 @@ impl Pager {
         let header = header_ref.borrow();
         // Update cached schema cookie when reading header
         self.set_schema_cookie(Some(header.schema_cookie.get()));
+        self.note_text_encoding(header.text_encoding);
         Ok(IOResult::Done(f(header)))
     }
 

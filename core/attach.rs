@@ -333,6 +333,7 @@ impl Connection {
         };
 
         attached_db_pager.set_initial_page_size(target_page_size)?;
+        attached_db_pager.set_initial_text_encoding(self.text_encoding())?;
         if let Some(reserved_space) = target_reserved_space {
             attached_db_pager.set_reserved_space_bytes(reserved_space);
         }
@@ -498,6 +499,16 @@ impl Connection {
                         init.encryption_key.as_ref(),
                         None,
                     ));
+
+                    // (The header of the attached database was read when it was opened.)
+                    let encoding = pager.text_encoding();
+                    if !init.attached_is_fresh && encoding != self.text_encoding() {
+                        return Err(LimboError::SqlError(
+                            "attached databases must use the same text encoding as main database"
+                                .to_string(),
+                        )
+                        .into());
+                    }
 
                     if !init.attached_is_fresh {
                         self.reject_initialized_attach_mismatches(&init.alias, &init.db)?;

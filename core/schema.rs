@@ -2251,6 +2251,7 @@ impl Schema {
         syms: &SymbolTable,
         dialect: &Arc<dyn crate::dialect::Dialect>,
     ) -> IOResultOr<()> {
+        let _encoding = pager.use_text_encoding();
         loop {
             tracing::debug!("make_from_btree: state.phase={:?}", state.phase);
             match &state.phase {

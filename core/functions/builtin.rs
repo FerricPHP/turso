@@ -1098,7 +1098,10 @@ fn exec_glob_converted(pattern_value: &Value, match_value: &Value) -> crate::Res
 fn like_operand_bytes(value: &Value) -> crate::Result<Cow<'_, [u8]>> {
     match value {
         Value::Text(s) => Ok(Cow::Borrowed(s.as_str().as_bytes())),
-        Value::Blob(b) => Ok(Cow::Borrowed(b.as_slice())),
+        Value::Blob(b) => Ok(match crate::raw_text::utf16() {
+            Some(_) => Cow::Owned(crate::raw_text::of_blob(b).into_owned().into_bytes()),
+            None => Cow::Borrowed(b.as_slice()),
+        }),
         v => match v.exec_cast("TEXT")? {
             Value::Text(s) => Ok(Cow::Owned(s.as_str().as_bytes().to_vec())),
             _ => unreachable!("Cast to TEXT should yield Text"),
