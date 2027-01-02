@@ -35,7 +35,7 @@ use crate::{
         page_cache::PageCache,
         page_transform::PageTransform,
         pager::{self, AutoVacuumMode, HeaderRef, HeaderRefMut, SharedPagerState},
-        sqlite3_ondisk::{DatabaseHeader, PageSize, RawVersion, TextEncoding, Version},
+        sqlite3_ondisk::{DatabaseHeader, PageSize, RawVersion, Version},
     },
     sync::{
         self,

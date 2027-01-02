@@ -24,7 +24,7 @@ use crate::{
     HashSet,
 };
 use crate::{
-    types::{KeyInfo, StrictType, ValueType},
+    types::{StrictType, ValueType},
     Result,
 };
 use compact_str::CompactString;

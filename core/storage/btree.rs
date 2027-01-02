@@ -3051,7 +3051,6 @@ impl BTreeCursor {
             .index_info
             .as_ref()
             .expect("search_index_page: index_info required");
-        let page_level = self.stack.current();
         let cells = self
             .stack
             .top_ref()

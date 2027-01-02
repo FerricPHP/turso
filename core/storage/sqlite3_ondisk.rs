@@ -267,14 +267,9 @@ impl TextEncoding {
     #![allow(non_upper_case_globals)]
     // SQLite doesn't write the text encoding bytes until the first table is written, so when
     // opening an empty SQLite file, the encoding bytes will be 0. SQLite considers this to mean UTF-8.
-    pub(crate) const Unset: Self = Self(U32BE::new(0));
     pub(crate) const Utf8: Self = Self(U32BE::new(1));
     pub(crate) const Utf16Le: Self = Self(U32BE::new(2));
     pub(crate) const Utf16Be: Self = Self(U32BE::new(3));
-
-    pub(crate) fn is_utf8(&self) -> bool {
-        matches!(self.in_use(), Self::Utf8)
-    }
 
     /// The encoding that SQLite takes the number for: it looks at two bits, and 0 is UTF-8.
     /// (`sqlite3InitOne()`)
