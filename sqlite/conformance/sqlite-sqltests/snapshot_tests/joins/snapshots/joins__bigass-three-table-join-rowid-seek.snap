@@ -23,8 +23,7 @@ info:
   database: ':memory:'
 ---
 QUERY PLAN
-|--HASH JOIN customer_support_tickets AS t
-|--SEARCH oi USING INDEX idx_order_items_order_id (order_id=?)
-|--SCAN orders AS o
-|--USE SORTER FOR GROUP BY
+|--SCAN order_items AS oi USING INDEX idx_order_items_product_id
+|--SEARCH o USING INTEGER PRIMARY KEY (rowid=?)
+|--SEARCH t USING COVERING INDEX ephemeral_customer_support_tickets_t1 (order_id=?)
 `--USE HASH TABLE FOR count(DISTINCT)

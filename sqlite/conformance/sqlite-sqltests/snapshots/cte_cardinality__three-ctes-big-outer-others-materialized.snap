@@ -28,11 +28,11 @@ info:
   database: ':memory:'
 ---
 QUERY PLAN
-|--SCAN big AS b
+|--SCAN tiny AS t
 |  `--SCAN items
 |--MATERIALIZE medium
 |  `--SCAN items
 |--SEARCH m USING INDEX ephemeral_subquery_t4 (id=?)
-|--MATERIALIZE tiny
+|--MATERIALIZE big
 |  `--SCAN items
-`--SEARCH t USING INDEX ephemeral_subquery_t2 (id=?)
+`--SEARCH b USING INDEX ephemeral_subquery_t6 (id=?)

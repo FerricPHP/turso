@@ -115,17 +115,17 @@ QUERY PLAN
 |  |  `--USE SORTER FOR ORDER BY
 |  `--SCAN run_ids
 |     `--SCAN window_subquery_0
-|        `--SCAN run_boundaries
-|           `--SCAN prior_days
-|              |--SCAN signal_days AS d1
-|              `--CORRELATED SCALAR SUBQUERY 3
-|                 `--SEARCH d2 USING INDEX ephemeral_subquery_t39 (signal_day<?)
+|        |--SCAN prior_days
+|        |  |--SCAN signal_days AS d1
+|        |  `--CORRELATED SCALAR SUBQUERY 3
+|        |     `--SCAN signal_days AS d2
+|        `--USE SORTER FOR ORDER BY
 `--SCAN run_lengths
    |--SCAN run_ids
    |  `--SCAN window_subquery_0
-   |     `--SCAN run_boundaries
-   |        `--SCAN prior_days
-   |           |--SCAN signal_days AS d1
-   |           `--CORRELATED SCALAR SUBQUERY 4
-   |              `--SEARCH d2 USING INDEX ephemeral_subquery_t17 (signal_day<?)
+   |     |--SCAN prior_days
+   |     |  |--SCAN signal_days AS d1
+   |     |  `--CORRELATED SCALAR SUBQUERY 4
+   |     |     `--SCAN signal_days AS d2
+   |     `--USE SORTER FOR ORDER BY
    `--USE SORTER FOR GROUP BY

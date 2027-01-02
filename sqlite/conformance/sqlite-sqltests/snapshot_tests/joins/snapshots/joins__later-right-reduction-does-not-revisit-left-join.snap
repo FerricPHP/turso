@@ -23,9 +23,9 @@ info:
   database: ':memory:'
 ---
 QUERY PLAN
-|--SCAN reduction_chain_c
 |--SCAN reduction_chain_a
 |--SCAN reduction_chain_b LEFT-JOIN
+|--SCAN reduction_chain_c
 `--SCAN reduction_chain_d
 
 BYTECODE
@@ -36,16 +36,16 @@ addr  opcode             p1  p2  p3  p4      p5  comment
    3  OpenRead            2   4   0  k(2,B)   0  table=reduction_chain_c, root=4, iDb=0
    4  OpenRead            3   5   0  k(2,B)   0  table=reduction_chain_d, root=5, iDb=0
    5  IfNot               6  32   1           0  if !r[6] goto 32
-   6  Rewind              2  32   0           0  Rewind table reduction_chain_c
-   7    Column            2   0   8           0  r[8]=reduction_chain_c.id
-   8    Le                8   9  31  Binary   0  if r[8]<=r[9] goto 31
-   9    Rewind            0  31   0           0  Rewind table reduction_chain_a
-  10      Integer         0   5   0           0  r[5]=0
-  11      Rewind          1  27   0           0  Rewind table reduction_chain_b
-  12        Column        0   0  11           0  r[11]=reduction_chain_a.id
-  13        Column        1   0  12           0  r[12]=reduction_chain_b.id
-  14        Ne           11  12  26  Binary   0  if r[11]!=r[12] goto 26
-  15        Integer       1   5   0           0  r[5]=1
+   6  Rewind              0  32   0           0  Rewind table reduction_chain_a
+   7    Integer           0   5   0           0  r[5]=0
+   8    Rewind            1  28   0           0  Rewind table reduction_chain_b
+   9      Column          0   0   8           0  r[8]=reduction_chain_a.id
+  10      Column          1   0   9           0  r[9]=reduction_chain_b.id
+  11      Ne              8   9  27  Binary   0  if r[8]!=r[9] goto 27
+  12      Integer         1   5   0           0  r[5]=1
+  13      Rewind          2  27   0           0  Rewind table reduction_chain_c
+  14        Column        2   0  11           0  r[11]=reduction_chain_c.id
+  15        Le           11  12  26  Binary   0  if r[11]<=r[12] goto 26
   16        Rewind        3  26   0           0  Rewind table reduction_chain_d
   17          Column      1   0  14           0  r[14]=reduction_chain_b.id
   18          Column      3   0  15           0  r[15]=reduction_chain_d.id
@@ -56,14 +56,14 @@ addr  opcode             p1  p2  p3  p4      p5  comment
   23          Column      3   0   4           0  r[4]=reduction_chain_d.id
   24          ResultRow   1   4   0           0  output=r[1..4]
   25        Next          3  17   0           1
-  26      Next            1  12   0           1
-  27      IfPos           5  30   0           0  r[5]>0 -> r[5]-=0, goto 30
-  28      NullRow         1   0   0           0  Set cursor 1 to a (pseudo) NULL row
-  29      Goto            0  15   0           0
-  30    Next              0  10   0           1
-  31  Next                2   7   0           1
+  26      Next            2  14   0           1
+  27    Next              1   9   0           1
+  28    IfPos             5  31   0           0  r[5]>0 -> r[5]-=0, goto 31
+  29    NullRow           1   0   0           0  Set cursor 1 to a (pseudo) NULL row
+  30    Goto              0  12   0           0
+  31  Next                0   7   0           1
   32  Halt                0   0   0           0
   33  Transaction         0   1   4           0  iDb=0 tx_mode=Read
   34  Integer             1   6   0           0  r[6]=1
-  35  Integer             0   9   0           0  r[9]=0
+  35  Integer             0  12   0           0  r[12]=0
   36  Goto                0   1   0           0

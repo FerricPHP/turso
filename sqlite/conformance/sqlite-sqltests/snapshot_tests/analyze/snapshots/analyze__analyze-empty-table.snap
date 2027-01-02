@@ -36,73 +36,73 @@ addr  opcode       p1  p2  p3  p4                                               
   21  Next          1  16   0                                                    0
   22  OpenRead      2   2   0  k(6,B,B,B,B,B,B)                                  0  =products, root=2, iDb=0
   23  OpenRead      3   5   0  k(2,B)                                            0  =idx_products_price, root=5, iDb=0
-  24  Integer       1  15   0                                                    0  r[15]=1
-  25  Function      0  15  14  stat_init                                         0  r[14]=func(r[15])
+  24  Integer       1  17   0                                                    0  r[17]=1
+  25  Function      0  17  16  stat_init                                         0  r[16]=func(r[17])
   26  Rewind        3  43   0                                                    0  Rewind  idx_products_price
-  27  Integer       0  15   0                                                    0  r[15]=0
+  27  Integer       0  17   0                                                    0  r[17]=0
   28  Goto          0  34   0                                                    0
-  29    Integer     0  15   0                                                    0  r[15]=0
-  30    Column      3   0  17                                                    0  r[17]=idx_products_price.price
-  31    Ne         17  16  34  Binary                                            0  if r[17]!=r[16] goto 34
-  32    Integer     1  15   0                                                    0  r[15]=1
+  29    Integer     0  17   0                                                    0  r[17]=0
+  30    Column      3   0  19                                                    0  r[19]=idx_products_price.price
+  31    Ne         19  18  34  Binary                                            0  if r[19]!=r[18] goto 34
+  32    Integer     1  17   0                                                    0  r[17]=1
   33    Goto        0  35   0                                                    0
-  34    Column      3   0  16                                                    0  r[16]=idx_products_price.price
-  35    Function    0  14  14  stat_push                                         0  r[14]=func(r[14..15])
+  34    Column      3   0  18                                                    0  r[18]=idx_products_price.price
+  35    Function    0  16  16  stat_push                                         0  r[16]=func(r[16..17])
   36  Next          3  29   0                                                    0
-  37  Function      0  14  18  stat_get                                          0  r[18]=func(r[14])
-  38  IsNull       18  43   0                                                    0  if (r[18]==NULL) goto 43
-  39  Copy         18  21   0                                                    0  r[21]=r[18]
-  40  MakeRecord   19   3  22                                                    0  r[22]=mkrec(r[19..21])
-  41  NewRowid      1  23   0                                                    0  r[23]=rowid
-  42  Insert        1  22  23  sqlite_stat1                                      0  intkey=r[23] data=r[22]
+  37  Function      0  16  20  stat_get                                          0  r[20]=func(r[16])
+  38  IsNull       20  43   0                                                    0  if (r[20]==NULL) goto 43
+  39  Copy         20  23   0                                                    0  r[23]=r[20]
+  40  MakeRecord   21   3  24                                                    0  r[24]=mkrec(r[21..23])
+  41  NewRowid      1  25   0                                                    0  r[25]=rowid
+  42  Insert        1  24  25  sqlite_stat1                                      0  intkey=r[25] data=r[24]
   43  OpenRead      4   4   0  k(2,B)                                            0  =idx_products_category, root=4, iDb=0
-  44  Integer       1  25   0                                                    0  r[25]=1
-  45  Function      0  25  24  stat_init                                         0  r[24]=func(r[25])
+  44  Integer       1  27   0                                                    0  r[27]=1
+  45  Function      0  27  26  stat_init                                         0  r[26]=func(r[27])
   46  Rewind        4  63   0                                                    0  Rewind  idx_products_category
-  47  Integer       0  25   0                                                    0  r[25]=0
+  47  Integer       0  27   0                                                    0  r[27]=0
   48  Goto          0  54   0                                                    0
-  49    Integer     0  25   0                                                    0  r[25]=0
-  50    Column      4   0  27                                                    0  r[27]=idx_products_category.category
-  51    Ne         27  26  54  Binary                                            0  if r[27]!=r[26] goto 54
-  52    Integer     1  25   0                                                    0  r[25]=1
+  49    Integer     0  27   0                                                    0  r[27]=0
+  50    Column      4   0  29                                                    0  r[29]=idx_products_category.category
+  51    Ne         29  28  54  Binary                                            0  if r[29]!=r[28] goto 54
+  52    Integer     1  27   0                                                    0  r[27]=1
   53    Goto        0  55   0                                                    0
-  54    Column      4   0  26                                                    0  r[26]=idx_products_category.category
-  55    Function    0  24  24  stat_push                                         0  r[24]=func(r[24..25])
+  54    Column      4   0  28                                                    0  r[28]=idx_products_category.category
+  55    Function    0  26  26  stat_push                                         0  r[26]=func(r[26..27])
   56  Next          4  49   0                                                    0
-  57  Function      0  24  28  stat_get                                          0  r[28]=func(r[24])
-  58  IsNull       28  63   0                                                    0  if (r[28]==NULL) goto 63
-  59  Copy         28  31   0                                                    0  r[31]=r[28]
-  60  MakeRecord   29   3  32                                                    0  r[32]=mkrec(r[29..31])
-  61  NewRowid      1  33   0                                                    0  r[33]=rowid
-  62  Insert        1  32  33  sqlite_stat1                                      0  intkey=r[33] data=r[32]
+  57  Function      0  26  30  stat_get                                          0  r[30]=func(r[26])
+  58  IsNull       30  63   0                                                    0  if (r[30]==NULL) goto 63
+  59  Copy         30  33   0                                                    0  r[33]=r[30]
+  60  MakeRecord   31   3  34                                                    0  r[34]=mkrec(r[31..33])
+  61  NewRowid      1  35   0                                                    0  r[35]=rowid
+  62  Insert        1  34  35  sqlite_stat1                                      0  intkey=r[35] data=r[34]
   63  OpenRead      5   3   0  k(2,B)                                            0  =idx_products_sku, root=3, iDb=0
-  64  Integer       1  35   0                                                    0  r[35]=1
-  65  Function      0  35  34  stat_init                                         0  r[34]=func(r[35])
+  64  Integer       1  37   0                                                    0  r[37]=1
+  65  Function      0  37  36  stat_init                                         0  r[36]=func(r[37])
   66  Rewind        5  83   0                                                    0  Rewind  idx_products_sku
-  67  Integer       0  35   0                                                    0  r[35]=0
+  67  Integer       0  37   0                                                    0  r[37]=0
   68  Goto          0  74   0                                                    0
-  69    Integer     0  35   0                                                    0  r[35]=0
-  70    Column      5   0  37                                                    0  r[37]=idx_products_sku.sku
-  71    Ne         37  36  74  Binary                                            0  if r[37]!=r[36] goto 74
-  72    Integer     1  35   0                                                    0  r[35]=1
+  69    Integer     0  37   0                                                    0  r[37]=0
+  70    Column      5   0  39                                                    0  r[39]=idx_products_sku.sku
+  71    Ne         39  38  74  Binary                                            0  if r[39]!=r[38] goto 74
+  72    Integer     1  37   0                                                    0  r[37]=1
   73    Goto        0  75   0                                                    0
-  74    Column      5   0  36                                                    0  r[36]=idx_products_sku.sku
-  75    Function    0  34  34  stat_push                                         0  r[34]=func(r[34..35])
+  74    Column      5   0  38                                                    0  r[38]=idx_products_sku.sku
+  75    Function    0  36  36  stat_push                                         0  r[36]=func(r[36..37])
   76  Next          5  69   0                                                    0
-  77  Function      0  34  38  stat_get                                          0  r[38]=func(r[34])
-  78  IsNull       38  83   0                                                    0  if (r[38]==NULL) goto 83
-  79  Copy         38  41   0                                                    0  r[41]=r[38]
-  80  MakeRecord   39   3  42                                                    0  r[42]=mkrec(r[39..41])
-  81  NewRowid      1  43   0                                                    0  r[43]=rowid
-  82  Insert        1  42  43  sqlite_stat1                                      0  intkey=r[43] data=r[42]
+  77  Function      0  36  40  stat_get                                          0  r[40]=func(r[36])
+  78  IsNull       40  83   0                                                    0  if (r[40]==NULL) goto 83
+  79  Copy         40  43   0                                                    0  r[43]=r[40]
+  80  MakeRecord   41   3  44                                                    0  r[44]=mkrec(r[41..43])
+  81  NewRowid      1  45   0                                                    0  r[45]=rowid
+  82  Insert        1  44  45  sqlite_stat1                                      0  intkey=r[45] data=r[44]
   83  Halt          0   0   0                                                    0
   84  Transaction   0   2   9                                                    0  iDb=0 tx_mode=Write
   85  String8       0  11   0  products                                          0  r[11]='products'
   86  String8       0  13   0  products                                          0  r[13]='products'
-  87  String8       0  19   0  products                                          0  r[19]='products'
-  88  String8       0  20   0  idx_products_price                                0  r[20]='idx_products_price'
-  89  String8       0  29   0  products                                          0  r[29]='products'
-  90  String8       0  30   0  idx_products_category                             0  r[30]='idx_products_category'
-  91  String8       0  39   0  products                                          0  r[39]='products'
-  92  String8       0  40   0  idx_products_sku                                  0  r[40]='idx_products_sku'
+  87  String8       0  21   0  products                                          0  r[21]='products'
+  88  String8       0  22   0  idx_products_price                                0  r[22]='idx_products_price'
+  89  String8       0  31   0  products                                          0  r[31]='products'
+  90  String8       0  32   0  idx_products_category                             0  r[32]='idx_products_category'
+  91  String8       0  41   0  products                                          0  r[41]='products'
+  92  String8       0  42   0  idx_products_sku                                  0  r[42]='idx_products_sku'
   93  Goto          0   1   0                                                    0

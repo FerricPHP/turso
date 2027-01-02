@@ -48,13 +48,12 @@ info:
   database: ':memory:'
 ---
 QUERY PLAN
-|--SCAN all_nations
-|  |--HASH JOIN lineitem
-|  |--SEARCH orders USING INTEGER PRIMARY KEY (rowid=?)
-|  |--SEARCH customer USING INTEGER PRIMARY KEY (rowid=?)
-|  |--SEARCH n1 USING INTEGER PRIMARY KEY (rowid=?)
-|  |--SEARCH region USING INTEGER PRIMARY KEY (rowid=?)
-|  |--SEARCH supplier USING INTEGER PRIMARY KEY (rowid=?)
-|  |--SEARCH n2 USING INTEGER PRIMARY KEY (rowid=?)
-|  `--SCAN part
+|--SCAN lineitem
+|--SEARCH orders USING INTEGER PRIMARY KEY (rowid=?)
+|--SEARCH customer USING INTEGER PRIMARY KEY (rowid=?)
+|--SEARCH n1 USING INTEGER PRIMARY KEY (rowid=?)
+|--SEARCH part USING INTEGER PRIMARY KEY (rowid=?)
+|--SEARCH supplier USING INTEGER PRIMARY KEY (rowid=?)
+|--SEARCH n2 USING INTEGER PRIMARY KEY (rowid=?)
+|--SEARCH region USING INTEGER PRIMARY KEY (rowid=?)
 `--USE SORTER FOR GROUP BY

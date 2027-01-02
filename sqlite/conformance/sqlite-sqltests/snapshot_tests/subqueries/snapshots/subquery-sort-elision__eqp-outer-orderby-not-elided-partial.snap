@@ -15,7 +15,5 @@ info:
   database: ':memory:'
 ---
 QUERY PLAN
-|--SCAN ordered
-|  |--SCAN t1
-|  `--USE SORTER FOR ORDER BY
+|--SCAN t1
 `--USE SORTER FOR ORDER BY

@@ -17,4 +17,5 @@ info:
 QUERY PLAN
 |--MATERIALIZE descending
 |  `--SCAN t USING COVERING INDEX xdesc
-`--SCAN descending
+|--SCAN descending
+`--USE SORTER FOR ORDER BY

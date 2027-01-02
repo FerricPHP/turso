@@ -11,127 +11,238 @@ QUERY PLAN
 
 
 BYTECODE
-addr  opcode        p1   p2   p3  p4                                   p5  comment
-   0  Init           0  119    0                                        0  Start at 119
-   1  Integer       99    2    0                                        0  r[2]=99
-   2  Integer        0    3    0                                        0  r[3]=0
-   3  IntegrityCk  100    0    0                                        0  db=0 roots=[2, 5, 4, 3, 1] dropped_roots=[] message_register=4
-   4  IsNull         4   11    0                                        0  if (r[4]==NULL) goto 11
-   5  String8        0    5    0  *** in database main ***
-             0  r[5]='*** in database main ***
+addr  opcode       p1   p2   p3  p4                                              p5  comment
+   0  Init          0  230    0                                                   0  Start at 230
+   1  Integer      99    2    0                                                   0  r[2]=99
+   2  Integer       0    3    0                                                   0  r[3]=0
+   3  IntegrityCk   0    0    0                                                   0  db=0 roots=[2, 5, 4, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] dropped_roots=[] message_register=4
+   4  IsNull        4   11    0                                                   0  if (r[4]==NULL) goto 11
+   5  String8       0    5    0  *** in database main ***
+                        0  r[5]='*** in database main ***
 '
-   6  Concat         4    5    4                                        0  r[4]=r[5] + r[4]
-   7  Integer        1    3    0                                        0  r[3]=1
-   8  ResultRow      4    1    0                                        0  output=r[4]
-   9  IfPos          2   11    1                                        0  r[2]>0 -> r[2]-=1, goto 11
-  10  Halt           0    0    0                                        0
-  11  OpenRead       0    2    0  k(4,B,B,B,B)                          0  table=t, root=2, iDb=0
-  12  OpenRead       1    5    0  k(2,B)                                0  =idx_t_expr_partial, root=5, iDb=0
-  13  Integer        0    6    0                                        0  r[6]=0
-  14  OpenRead       2    4    0  k(2,B)                                0  =idx_t_c, root=4, iDb=0
-  15  Integer        0    7    0                                        0  r[7]=0
-  16  OpenRead       3    3    0  k(2,B)                                0  =idx_t_b, root=3, iDb=0
-  17  Integer        0    8    0                                        0  r[8]=0
-  18  Integer        0    9    0                                        0  r[9]=0
-  19  Rewind         0   91    0                                        0  Rewind table t
-  20    AddImm       9    1    0                                        0  r[9]=r[9]+1
-  21    Column       0    1   10                                        0  r[10]=t.b
-  22    NotNull     10   28    0                                        0  r[10]!=NULL -> goto 28
-  23    String8      0    4    0  NULL value in t.b                     0  r[4]='NULL value in t.b'
-  24    Integer      1    3    0                                        0  r[3]=1
-  25    ResultRow    4    1    0                                        0  output=r[4]
-  26    IfPos        2   28    1                                        0  r[2]>0 -> r[2]-=1, goto 28
-  27    Halt         0    0    0                                        0
-  28    Column       0    2   12                                        0  r[12]=t.c
-  29    Integer      0   13    0                                        0  r[13]=0
-  30    Gt          12   13   36  Binary                                0  if r[12]>r[13] goto 36
-  31    String8      0    4    0  CHECK constraint failed in t          0  r[4]='CHECK constraint failed in t'
-  32    Integer      1    3    0                                        0  r[3]=1
-  33    ResultRow    4    1    0                                        0  output=r[4]
-  34    IfPos        2   36    1                                        0  r[2]>0 -> r[2]-=1, goto 36
-  35    Halt         0    0    0                                        0
-  36    Column       0    3   14                                        0  r[14]=t.d
-  37    IsNull      14   53    0                                        0  if (r[14]==NULL) goto 53
-  38    AddImm       6    1    0                                        0  r[6]=r[6]+1
-  39    Column       0    3   17                                        0  r[17]=t.d
-  40    Function     0   17   15  lower                                 0  r[15]=func(r[17])
-  41    RowId        0   16    0                                        0  r[16]=t.rowid
-  42    Found        1   53   15                                        0  if found goto 53
-  43    String8      0    4    0  row                                   0  r[4]='row '
-  44    Concat       9    4    4                                        0  r[4]=r[4] + r[9]
-  45    String8      0    5    0   missing from index                   0  r[5]=' missing from index '
-  46    Concat       5    4    4                                        0  r[4]=r[4] + r[5]
-  47    String8      0    5    0  idx_t_expr_partial                    0  r[5]='idx_t_expr_partial'
-  48    Concat       5    4    4                                        0  r[4]=r[4] + r[5]
-  49    Integer      1    3    0                                        0  r[3]=1
-  50    ResultRow    4    1    0                                        0  output=r[4]
-  51    IfPos        2   53    1                                        0  r[2]>0 -> r[2]-=1, goto 53
-  52    Halt         0    0    0                                        0
-  53    AddImm       7    1    0                                        0  r[7]=r[7]+1
-  54    Column       0    2   18                                        0  r[18]=t.c
-  55    RowId        0   19    0                                        0  r[19]=t.rowid
-  56    Found        2   67   18                                        0  if found goto 67
-  57    String8      0    4    0  row                                   0  r[4]='row '
-  58    Concat       9    4    4                                        0  r[4]=r[4] + r[9]
-  59    String8      0    5    0   missing from index                   0  r[5]=' missing from index '
-  60    Concat       5    4    4                                        0  r[4]=r[4] + r[5]
-  61    String8      0    5    0  idx_t_c                               0  r[5]='idx_t_c'
-  62    Concat       5    4    4                                        0  r[4]=r[4] + r[5]
-  63    Integer      1    3    0                                        0  r[3]=1
-  64    ResultRow    4    1    0                                        0  output=r[4]
-  65    IfPos        2   67    1                                        0  r[2]>0 -> r[2]-=1, goto 67
-  66    Halt         0    0    0                                        0
-  67    IsNull      18   76    0                                        0  if (r[18]==NULL) goto 76
-  68    Next         2   70    0                                        0
-  69    Goto         0   76    0                                        0
-  70    IdxGT        2   76   18                                        0  key=[18..18]
-  71    String8      0    4    0  non-unique entry in index idx_t_c     0  r[4]='non-unique entry in index idx_t_c'
-  72    Integer      1    3    0                                        0  r[3]=1
-  73    ResultRow    4    1    0                                        0  output=r[4]
-  74    IfPos        2   76    1                                        0  r[2]>0 -> r[2]-=1, goto 76
-  75    Halt         0    0    0                                        0
-  76    AddImm       8    1    0                                        0  r[8]=r[8]+1
-  77    Column       0    1   20                                        0  r[20]=t.b
-  78    RowId        0   21    0                                        0  r[21]=t.rowid
-  79    Found        3   90   20                                        0  if found goto 90
-  80    String8      0    4    0  row                                   0  r[4]='row '
-  81    Concat       9    4    4                                        0  r[4]=r[4] + r[9]
-  82    String8      0    5    0   missing from index                   0  r[5]=' missing from index '
-  83    Concat       5    4    4                                        0  r[4]=r[4] + r[5]
-  84    String8      0    5    0  idx_t_b                               0  r[5]='idx_t_b'
-  85    Concat       5    4    4                                        0  r[4]=r[4] + r[5]
-  86    Integer      1    3    0                                        0  r[3]=1
-  87    ResultRow    4    1    0                                        0  output=r[4]
-  88    IfPos        2   90    1                                        0  r[2]>0 -> r[2]-=1, goto 90
-  89    Halt         0    0    0                                        0
-  90  Next           0   20    0                                        0
-  91  Close          1    0    0                                        0
-  92  Count          2   22    0                                        0
-  93  Eq            22    7   99  Binary                                0  if r[22]==r[7] goto 99
-  94  String8        0    4    0  wrong # of entries in index idx_t_c   0  r[4]='wrong # of entries in index idx_t_c'
-  95  Integer        1    3    0                                        0  r[3]=1
-  96  ResultRow      4    1    0                                        0  output=r[4]
-  97  IfPos          2   99    1                                        0  r[2]>0 -> r[2]-=1, goto 99
-  98  Halt           0    0    0                                        0
-  99  Close          2    0    0                                        0
- 100  Count          3   23    0                                        0
- 101  Eq            23    8  107  Binary                                0  if r[23]==r[8] goto 107
- 102  String8        0    4    0  wrong # of entries in index idx_t_b   0  r[4]='wrong # of entries in index idx_t_b'
- 103  Integer        1    3    0                                        0  r[3]=1
- 104  ResultRow      4    1    0                                        0  output=r[4]
- 105  IfPos          2  107    1                                        0  r[2]>0 -> r[2]-=1, goto 107
- 106  Halt           0    0    0                                        0
- 107  Close          3    0    0                                        0
- 108  Close          0    0    0                                        0
- 109  OpenRead       4    1    0  k(6,B,B,B,B,B)                        0  table=sqlite_schema, root=1, iDb=0
- 110  Integer        0   24    0                                        0  r[24]=0
- 111  Rewind         4  114    0                                        0  Rewind table sqlite_schema
- 112    AddImm      24    1    0                                        0  r[24]=r[24]+1
- 113  Next           4  112    0                                        0
- 114  Close          4    0    0                                        0
- 115  If             3  118    0                                        0  if r[3] goto 118
- 116  String8        0    4    0  ok                                    0  r[4]='ok'
- 117  ResultRow      4    1    0                                        0  output=r[4]
- 118  Halt           0    0    0                                        0
- 119  Transaction    0    1    4                                        0  iDb=0 tx_mode=Read
- 120  Goto           0    1    0                                        0
+   6  Concat        4    5    4                                                   0  r[4]=r[5] + r[4]
+   7  Integer       1    3    0                                                   0  r[3]=1
+   8  ResultRow     4    1    0                                                   0  output=r[4]
+   9  IfPos         2   11    1                                                   0  r[2]>0 -> r[2]-=1, goto 11
+  10  Halt          0    0    0                                                   0
+  11  OpenRead      0    2    0  k(4,B,B,B,B)                                     0  table=t, root=2, iDb=0
+  12  OpenRead      1    5    0  k(2,B)                                           0  =idx_t_expr_partial, root=5, iDb=0
+  13  Integer       0    6    0                                                   0  r[6]=0
+  14  OpenRead      2    4    0  k(2,B)                                           0  =idx_t_c, root=4, iDb=0
+  15  Integer       0    7    0                                                   0  r[7]=0
+  16  OpenRead      3    3    0  k(2,B)                                           0  =idx_t_b, root=3, iDb=0
+  17  Integer       0    8    0                                                   0  r[8]=0
+  18  Integer       0    9    0                                                   0  r[9]=0
+  19  Rewind        0  156    0                                                   0  Rewind table t
+  20    AddImm      9    1    0                                                   0  r[9]=r[9]+1
+  21    IsType      0   22    3                                                   0
+  22    Null        0   10    0                                                   0  r[10]=NULL
+  23    IsType      0   32    1                                                  13
+  24    Column      0    1   10                                                   0  r[10]=t.b
+  25    NotNull    10   32    0                                                   0  r[10]!=NULL -> goto 32
+  26    String8     0    4    0  NULL value in t.b                                0  r[4]='NULL value in t.b'
+  27    Integer     1    3    0                                                   0  r[3]=1
+  28    ResultRow   4    1    0                                                   0  output=r[4]
+  29    IfPos       2   31    1                                                   0  r[2]>0 -> r[2]-=1, goto 31
+  30    Halt        0    0    0                                                   0
+  31    Goto        0   38    0                                                   0
+  32    IsType      0   38    1                                                  28
+  33    String8     0    4    0  NUMERIC value in t.b                             0  r[4]='NUMERIC value in t.b'
+  34    Integer     1    3    0                                                   0  r[3]=1
+  35    ResultRow   4    1    0                                                   0  output=r[4]
+  36    IfPos       2   38    1                                                   0  r[2]>0 -> r[2]-=1, goto 38
+  37    Halt        0    0    0                                                   0
+  38    Null        0   11    0                                                   0  r[11]=NULL
+  39    IsType      0   48    2                                                  27
+  40    Column      0    2   11                                                   0  r[11]=t.c
+  41    Affinity   11    1    0                                                   0  r[11..12] = C
+  42    IsType     -1   48   11                                                  28
+  43    String8     0    4    0  TEXT value in t.c                                0  r[4]='TEXT value in t.c'
+  44    Integer     1    3    0                                                   0  r[3]=1
+  45    ResultRow   4    1    0                                                   0  output=r[4]
+  46    IfPos       2   48    1                                                   0  r[2]>0 -> r[2]-=1, goto 48
+  47    Halt        0    0    0                                                   0
+  48    Null        0   12    0                                                   0  r[12]=NULL
+  49    IsType      0   55    3                                                  28
+  50    String8     0    4    0  NUMERIC value in t.d                             0  r[4]='NUMERIC value in t.d'
+  51    Integer     1    3    0                                                   0  r[3]=1
+  52    ResultRow   4    1    0                                                   0  output=r[4]
+  53    IfPos       2   55    1                                                   0  r[2]>0 -> r[2]-=1, goto 55
+  54    Halt        0    0    0                                                   0
+  55    Column      0    2   14                                                   0  r[14]=t.c
+  56    Integer     0   15    0                                                   0  r[15]=0
+  57    Gt         14   15   59  Binary                                           0  if r[14]>r[15] goto 59
+  58    Goto        0   60    0                                                   0
+  59    Goto        0   65    0                                                   0
+  60    String8     0    4    0  CHECK constraint failed in t                     0  r[4]='CHECK constraint failed in t'
+  61    Integer     1    3    0                                                   0  r[3]=1
+  62    ResultRow   4    1    0                                                   0  output=r[4]
+  63    IfPos       2   65    1                                                   0  r[2]>0 -> r[2]-=1, goto 65
+  64    Halt        0    0    0                                                   0
+  65    Column      0    3   16                                                   0  r[16]=t.d
+  66    IsNull     16   94    0                                                   0  if (r[16]==NULL) goto 94
+  67    AddImm      6    1    0                                                   0  r[6]=r[6]+1
+  68    Column      0    3   19                                                   0  r[19]=t.d
+  69    Function    0   19   17  lower                                            0  r[17]=func(r[19])
+  70    RowId       0   18    0                                                   0  r[18]=t.rowid
+  71    Found       1   82   17                                                   0  if found goto 82
+  72    String8     0    4    0  row                                              0  r[4]='row '
+  73    Concat      9    4    4                                                   0  r[4]=r[4] + r[9]
+  74    String8     0    5    0   missing from index                              0  r[5]=' missing from index '
+  75    Concat      5    4    4                                                   0  r[4]=r[4] + r[5]
+  76    String8     0    5    0  idx_t_expr_partial                               0  r[5]='idx_t_expr_partial'
+  77    Concat      5    4    4                                                   0  r[4]=r[4] + r[5]
+  78    Integer     1    3    0                                                   0  r[3]=1
+  79    ResultRow   4    1    0                                                   0  output=r[4]
+  80    IfPos       2   94    1                                                   0  r[2]>0 -> r[2]-=1, goto 94
+  81    Halt        0    0    0                                                   0
+  82    IdxRowId    1    5    0                                                   0  r[5]=cursor 1.rowid
+  83    Eq          5   18   94  Binary                                           0  if r[5]==r[18] goto 94
+  84    String8     0    4    0  rowid not at end-of-record for row               0  r[4]='rowid not at end-of-record for row '
+  85    Concat      9    4    4                                                   0  r[4]=r[4] + r[9]
+  86    String8     0    5    0   of index                                        0  r[5]=' of index '
+  87    Concat      5    4    4                                                   0  r[4]=r[4] + r[5]
+  88    String8     0    5    0  idx_t_expr_partial                               0  r[5]='idx_t_expr_partial'
+  89    Concat      5    4    4                                                   0  r[4]=r[4] + r[5]
+  90    Integer     1    3    0                                                   0  r[3]=1
+  91    ResultRow   4    1    0                                                   0  output=r[4]
+  92    IfPos       2   94    1                                                   0  r[2]>0 -> r[2]-=1, goto 94
+  93    Halt        0    0    0                                                   0
+  94    AddImm      7    1    0                                                   0  r[7]=r[7]+1
+  95    Column      0    2   20                                                   0  r[20]=t.c
+  96    RowId       0   21    0                                                   0  r[21]=t.rowid
+  97    Found       2  108   20                                                   0  if found goto 108
+  98    String8     0    4    0  row                                              0  r[4]='row '
+  99    Concat      9    4    4                                                   0  r[4]=r[4] + r[9]
+ 100    String8     0    5    0   missing from index                              0  r[5]=' missing from index '
+ 101    Concat      5    4    4                                                   0  r[4]=r[4] + r[5]
+ 102    String8     0    5    0  idx_t_c                                          0  r[5]='idx_t_c'
+ 103    Concat      5    4    4                                                   0  r[4]=r[4] + r[5]
+ 104    Integer     1    3    0                                                   0  r[3]=1
+ 105    ResultRow   4    1    0                                                   0  output=r[4]
+ 106    IfPos       2  129    1                                                   0  r[2]>0 -> r[2]-=1, goto 129
+ 107    Halt        0    0    0                                                   0
+ 108    IdxRowId    2    5    0                                                   0  r[5]=cursor 2.rowid
+ 109    Eq          5   21  120  Binary                                           0  if r[5]==r[21] goto 120
+ 110    String8     0    4    0  rowid not at end-of-record for row               0  r[4]='rowid not at end-of-record for row '
+ 111    Concat      9    4    4                                                   0  r[4]=r[4] + r[9]
+ 112    String8     0    5    0   of index                                        0  r[5]=' of index '
+ 113    Concat      5    4    4                                                   0  r[4]=r[4] + r[5]
+ 114    String8     0    5    0  idx_t_c                                          0  r[5]='idx_t_c'
+ 115    Concat      5    4    4                                                   0  r[4]=r[4] + r[5]
+ 116    Integer     1    3    0                                                   0  r[3]=1
+ 117    ResultRow   4    1    0                                                   0  output=r[4]
+ 118    IfPos       2  129    1                                                   0  r[2]>0 -> r[2]-=1, goto 129
+ 119    Halt        0    0    0                                                   0
+ 120    IsNull     20  129    0                                                   0  if (r[20]==NULL) goto 129
+ 121    Next        2  123    0                                                   0
+ 122    Goto        0  129    0                                                   0
+ 123    IdxGT       2  129   20                                                   0  key=[20..20]
+ 124    String8     0    4    0  non-unique entry in index idx_t_c                0  r[4]='non-unique entry in index idx_t_c'
+ 125    Integer     1    3    0                                                   0  r[3]=1
+ 126    ResultRow   4    1    0                                                   0  output=r[4]
+ 127    IfPos       2  129    1                                                   0  r[2]>0 -> r[2]-=1, goto 129
+ 128    Halt        0    0    0                                                   0
+ 129    AddImm      8    1    0                                                   0  r[8]=r[8]+1
+ 130    Column      0    1   22                                                   0  r[22]=t.b
+ 131    RowId       0   23    0                                                   0  r[23]=t.rowid
+ 132    Found       3  143   22                                                   0  if found goto 143
+ 133    String8     0    4    0  row                                              0  r[4]='row '
+ 134    Concat      9    4    4                                                   0  r[4]=r[4] + r[9]
+ 135    String8     0    5    0   missing from index                              0  r[5]=' missing from index '
+ 136    Concat      5    4    4                                                   0  r[4]=r[4] + r[5]
+ 137    String8     0    5    0  idx_t_b                                          0  r[5]='idx_t_b'
+ 138    Concat      5    4    4                                                   0  r[4]=r[4] + r[5]
+ 139    Integer     1    3    0                                                   0  r[3]=1
+ 140    ResultRow   4    1    0                                                   0  output=r[4]
+ 141    IfPos       2  155    1                                                   0  r[2]>0 -> r[2]-=1, goto 155
+ 142    Halt        0    0    0                                                   0
+ 143    IdxRowId    3    5    0                                                   0  r[5]=cursor 3.rowid
+ 144    Eq          5   23  155  Binary                                           0  if r[5]==r[23] goto 155
+ 145    String8     0    4    0  rowid not at end-of-record for row               0  r[4]='rowid not at end-of-record for row '
+ 146    Concat      9    4    4                                                   0  r[4]=r[4] + r[9]
+ 147    String8     0    5    0   of index                                        0  r[5]=' of index '
+ 148    Concat      5    4    4                                                   0  r[4]=r[4] + r[5]
+ 149    String8     0    5    0  idx_t_b                                          0  r[5]='idx_t_b'
+ 150    Concat      5    4    4                                                   0  r[4]=r[4] + r[5]
+ 151    Integer     1    3    0                                                   0  r[3]=1
+ 152    ResultRow   4    1    0                                                   0  output=r[4]
+ 153    IfPos       2  155    1                                                   0  r[2]>0 -> r[2]-=1, goto 155
+ 154    Halt        0    0    0                                                   0
+ 155  Next          0   20    0                                                   0
+ 156  Count         1   24    0                                                   0
+ 157  Eq           24    6  163  Binary                                           0  if r[24]==r[6] goto 163
+ 158  String8       0    4    0  wrong # of entries in index idx_t_expr_partial   0  r[4]='wrong # of entries in index idx_t_expr_partial'
+ 159  Integer       1    3    0                                                   0  r[3]=1
+ 160  ResultRow     4    1    0                                                   0  output=r[4]
+ 161  IfPos         2  163    1                                                   0  r[2]>0 -> r[2]-=1, goto 163
+ 162  Halt          0    0    0                                                   0
+ 163  Close         1    0    0                                                   0
+ 164  Count         2   25    0                                                   0
+ 165  Eq           25    7  171  Binary                                           0  if r[25]==r[7] goto 171
+ 166  String8       0    4    0  wrong # of entries in index idx_t_c              0  r[4]='wrong # of entries in index idx_t_c'
+ 167  Integer       1    3    0                                                   0  r[3]=1
+ 168  ResultRow     4    1    0                                                   0  output=r[4]
+ 169  IfPos         2  171    1                                                   0  r[2]>0 -> r[2]-=1, goto 171
+ 170  Halt          0    0    0                                                   0
+ 171  Close         2    0    0                                                   0
+ 172  Count         3   26    0                                                   0
+ 173  Eq           26    8  179  Binary                                           0  if r[26]==r[8] goto 179
+ 174  String8       0    4    0  wrong # of entries in index idx_t_b              0  r[4]='wrong # of entries in index idx_t_b'
+ 175  Integer       1    3    0                                                   0  r[3]=1
+ 176  ResultRow     4    1    0                                                   0  output=r[4]
+ 177  IfPos         2  179    1                                                   0  r[2]>0 -> r[2]-=1, goto 179
+ 178  Halt          0    0    0                                                   0
+ 179  Close         3    0    0                                                   0
+ 180  Close         0    0    0                                                   0
+ 181  OpenRead      4    1    0  k(6,B,B,B,B,B)                                   0  table=sqlite_schema, root=1, iDb=0
+ 182  Integer       0   27    0                                                   0  r[27]=0
+ 183  Rewind        4  225    0                                                   0  Rewind table sqlite_schema
+ 184    AddImm     27    1    0                                                   0  r[27]=r[27]+1
+ 185    IsType      4  186    4                                                   0
+ 186    Null        0   28    0                                                   0  r[28]=NULL
+ 187    IsType      4  193    0                                                  28
+ 188    String8     0    4    0  NUMERIC value in sqlite_schema.type              0  r[4]='NUMERIC value in sqlite_schema.type'
+ 189    Integer     1    3    0                                                   0  r[3]=1
+ 190    ResultRow   4    1    0                                                   0  output=r[4]
+ 191    IfPos       2  193    1                                                   0  r[2]>0 -> r[2]-=1, goto 193
+ 192    Halt        0    0    0                                                   0
+ 193    Null        0   29    0                                                   0  r[29]=NULL
+ 194    IsType      4  200    1                                                  28
+ 195    String8     0    4    0  NUMERIC value in sqlite_schema.name              0  r[4]='NUMERIC value in sqlite_schema.name'
+ 196    Integer     1    3    0                                                   0  r[3]=1
+ 197    ResultRow   4    1    0                                                   0  output=r[4]
+ 198    IfPos       2  200    1                                                   0  r[2]>0 -> r[2]-=1, goto 200
+ 199    Halt        0    0    0                                                   0
+ 200    Null        0   30    0                                                   0  r[30]=NULL
+ 201    IsType      4  207    2                                                  28
+ 202    String8     0    4    0  NUMERIC value in sqlite_schema.tbl_name          0  r[4]='NUMERIC value in sqlite_schema.tbl_name'
+ 203    Integer     1    3    0                                                   0  r[3]=1
+ 204    ResultRow   4    1    0                                                   0  output=r[4]
+ 205    IfPos       2  207    1                                                   0  r[2]>0 -> r[2]-=1, goto 207
+ 206    Halt        0    0    0                                                   0
+ 207    Null        0   31    0                                                   0  r[31]=NULL
+ 208    IsType      4  217    3                                                  27
+ 209    Column      4    3   31                                                   0  r[31]=sqlite_schema.rootpage
+ 210    Affinity   31    1    0                                                   0  r[31..32] = C
+ 211    IsType     -1  217   31                                                  28
+ 212    String8     0    4    0  TEXT value in sqlite_schema.rootpage             0  r[4]='TEXT value in sqlite_schema.rootpage'
+ 213    Integer     1    3    0                                                   0  r[3]=1
+ 214    ResultRow   4    1    0                                                   0  output=r[4]
+ 215    IfPos       2  217    1                                                   0  r[2]>0 -> r[2]-=1, goto 217
+ 216    Halt        0    0    0                                                   0
+ 217    Null        0   32    0                                                   0  r[32]=NULL
+ 218    IsType      4  224    4                                                  28
+ 219    String8     0    4    0  NUMERIC value in sqlite_schema.sql               0  r[4]='NUMERIC value in sqlite_schema.sql'
+ 220    Integer     1    3    0                                                   0  r[3]=1
+ 221    ResultRow   4    1    0                                                   0  output=r[4]
+ 222    IfPos       2  224    1                                                   0  r[2]>0 -> r[2]-=1, goto 224
+ 223    Halt        0    0    0                                                   0
+ 224  Next          4  184    0                                                   0
+ 225  Close         4    0    0                                                   0
+ 226  If            3  229    0                                                   0  if r[3] goto 229
+ 227  String8       0    4    0  ok                                               0  r[4]='ok'
+ 228  ResultRow     4    1    0                                                   0  output=r[4]
+ 229  Halt          0    0    0                                                   0
+ 230  Transaction   0    1    4                                                   0  iDb=0 tx_mode=Read
+ 231  Goto          0    1    0                                                   0

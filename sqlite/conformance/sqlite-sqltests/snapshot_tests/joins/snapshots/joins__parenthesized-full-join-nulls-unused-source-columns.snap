@@ -17,85 +17,82 @@ info:
   database: ':memory:'
 ---
 QUERY PLAN
-|--SCAN (join-1)
+|--SCAN nested_prune_outer
+|--MATERIALIZE (join-1)
 |  |--SCAN nested_prune_left
 |  |--SCAN nested_prune_right LEFT-JOIN
 |  `--RIGHT-JOIN nested_prune_right
 |     `--SCAN nested_prune_right
-`--SEARCH nested_prune_outer USING COVERING INDEX ephemeral_nested_prune_outer_t1 (id=?)
+`--SEARCH (join-1) USING INDEX ephemeral_subquery_t4 (id=?)
 
 BYTECODE
-addr  opcode            p1  p2  p3  p4        p5  comment
-   0  Init               0  71   0             0  Start at 71
-   1  InitCoroutine      1  45   2             0
-   2  OpenRead           0   3   0  k(3,B,B)   0  table=nested_prune_left, root=3, iDb=0
-   3  OpenRead           2   4   0  k(3,B,B)   0  table=nested_prune_right, root=4, iDb=0
-   4  Null               0  11   0             0  r[11]=NULL
-   5  OpenEphemeral      1   0   0             0  cursor=1 is_table=false
-   6  Rewind             0  36   0             0  Rewind table nested_prune_left
-   7    Integer          0   9   0             0  r[9]=0
-   8    Rewind           2  31   0             0  Rewind table nested_prune_right
-   9      Column         0   0  13             0  r[13]=nested_prune_left.id
-  10      Column         2   0  14             0  r[14]=nested_prune_right.id
-  11      Ne            13  14  29  Binary     0  if r[13]!=r[14] goto 29
-  12      RowId          2  10   0             0  r[10]=nested_prune_right.rowid
-  13      Found          1  17  10             0  if found goto 17
-  14      MakeRecord    10   1  15             0  r[15]=mkrec(r[10..10])
-  15      IdxInsert      1  15  10             0  key=r[15]
-  16      FilterAdd      1  10   1             0  bloom_filter_add(r[10..11])
-  17      Integer        1   9   0             0  r[9]=1
-  18      BeginSubrtn   11   0   0             0  r[11]=NULL
-  19      Column         0   0   2             0  r[2]=nested_prune_left.id
-  20      NotNull        2  22   0             0  r[2]!=NULL -> goto 22
-  21      Column         2   0   2             0  r[2]=nested_prune_right.id
-  22      Null           0   3   0             0  r[3]=NULL
-  23      Column         0   1   4             0  r[4]=nested_prune_left.value
-  24      Null           0   5   0             0  r[5]=NULL
-  25      Null           0   6   0             0  r[6]=NULL
-  26      Column         2   1   7             0  r[7]=nested_prune_right.value
-  27      Null           0   8   0             0  r[8]=NULL
-  28      Yield          1   0   0             0
-  29      Return        11   0   1             0
-  30    Next             2   9   0             1
-  31    Return          11   0   1             0
-  32    IfPos            9  35   0             0  r[9]>0 -> r[9]-=0, goto 35
-  33    NullRow          2   0   0             0  Set cursor 2 to a (pseudo) NULL row
-  34    Goto             0  17   0             0
-  35  Next               0   7   0             1
-  36  NullRow            0   0   0             0  Set cursor 0 to a (pseudo) NULL row
-  37  OpenRead           2   4   0  k(3,B,B)   0  table=nested_prune_right, root=4, iDb=0
-  38  Rewind             2  44   0             0  Rewind table nested_prune_right
-  39    RowId            2  10   0             0  r[10]=nested_prune_right.rowid
-  40    Filter           1  42  10             1  if !bloom_filter(r[10..11]) goto 42
-  41    Found            1  43  10             0  if found goto 43
-  42    Gosub           11  19   0             0
-  43  Next               2  39   0             1
-  44  EndCoroutine       1   0   0             0
-  45  OpenRead           3   2   0  k(3,B,B)   0  table=nested_prune_outer, root=2, iDb=0
-  46  InitCoroutine      1   0   2             0
-  47    Yield            1  70   0             0
-  48    Once            57   0   0             0  goto 57
-  49    OpenAutoindex    4   0   0             0  cursor=4
-  50    Rewind           3  57   0             0  Rewind table nested_prune_outer
-  51      ColumnRange    3   0  20  2          0  r[20..21]=nested_prune_outer.id..value
-  52      RowId          3  22   0             0  r[22]=nested_prune_outer.rowid
-  53      MakeRecord    20   3  23             0  r[23]=mkrec(r[20..22]); for ephemeral_nested_prune_outer_t1
-  54      FilterAdd      4  20   1             0  bloom_filter_add(r[20..21])
-  55      IdxInsert      4  23  20             0  key=r[23]
-  56    Next             3  51   0             0
-  57    Copy             2  24   0             0  r[24]=r[2]
-  58    IsNull          24  69   0             0  if (r[24]==NULL) goto 69
-  59    Affinity        24   1   0             0  r[24..25] = C
-  60    Filter           4  69  24             1  if !bloom_filter(r[24..25]) goto 69
-  61    SeekGE           4  69  24             0  key=[24..24]
-  62      IdxGT          4  69  24             0  key=[24..24]
-  63      DeferredSeek   4   3   0             0
-  64      ColumnRange    4   0  16  2          0  r[16..17]=ephemeral(ephemeral_nested_prune_outer_t1).id..value
-  65      Copy           4  18   0             0  r[18]=r[4]
-  66      Copy           7  19   0             0  r[19]=r[7]
-  67      ResultRow     16   4   0             0  output=r[16..19]
-  68    Next             4  62   0             0
-  69  Goto               0  47   0             0
-  70  Halt               0   0   0             0
-  71  Transaction        0   1   3             0  iDb=0 tx_mode=Read
-  72  Goto               0   1   0             0
+addr  opcode           p1  p2  p3  p4        p5  comment
+   0  Init              0  67   0             0  Start at 67
+   1  Once             54   0   0             0  goto 54
+   2  OpenEphemeral     0   0   0             0  cursor=0 is_table=false
+   3  OpenRead          1   3   0  k(3,B,B)   0  table=nested_prune_left, root=3, iDb=0
+   4  OpenRead          3   4   0  k(3,B,B)   0  table=nested_prune_right, root=4, iDb=0
+   5  Null              0  10   0             0  r[10]=NULL
+   6  OpenEphemeral     2   0   0             0  cursor=2 is_table=false
+   7  Rewind            1  46   0             0  Rewind table nested_prune_left
+   8    Integer         0   8   0             0  r[8]=0
+   9    Rewind          3  41   0             0  Rewind table nested_prune_right
+  10      Column        1   0  12             0  r[12]=nested_prune_left.id
+  11      Column        3   0  13             0  r[13]=nested_prune_right.id
+  12      Ne           12  13  39  Binary     0  if r[12]!=r[13] goto 39
+  13      RowId         3   9   0             0  r[9]=nested_prune_right.rowid
+  14      Found         2  18   9             0  if found goto 18
+  15      MakeRecord    9   1  14             0  r[14]=mkrec(r[9..9])
+  16      IdxInsert     2  14   9             0  key=r[14]
+  17      FilterAdd     2   9   1             0  bloom_filter_add(r[9..10])
+  18      Integer       1   8   0             0  r[8]=1
+  19      BeginSubrtn  10   0   0             0  r[10]=NULL
+  20      Column        1   0   1             0  r[1]=nested_prune_left.id
+  21      NotNull       1  23   0             0  r[1]!=NULL -> goto 23
+  22      Column        3   0   1             0  r[1]=nested_prune_right.id
+  23      Null          0   2   0             0  r[2]=NULL
+  24      Column        1   1   3             0  r[3]=nested_prune_left.value
+  25      Null          0   4   0             0  r[4]=NULL
+  26      Null          0   5   0             0  r[5]=NULL
+  27      Column        3   1   6             0  r[6]=nested_prune_right.value
+  28      Null          0   7   0             0  r[7]=NULL
+  29      Copy          1  16   0             0  r[16]=r[1]
+  30      Copy          3  17   0             0  r[17]=r[3]
+  31      Copy          6  18   0             0  r[18]=r[6]
+  32      Copy          2  19   0             0  r[19]=r[2]
+  33      Copy          4  20   0             0  r[20]=r[4]
+  34      Copy          5  21   0             0  r[21]=r[5]
+  35      Copy          7  22   0             0  r[22]=r[7]
+  36      Sequence      0  23   0             0
+  37      MakeRecord   16   8  15             0  r[15]=mkrec(r[16..23]); for ephemeral_subquery_t4
+  38      IdxInsert     0  15   0             8  key=r[15]
+  39      Return       10   0   1             0
+  40    Next            3  10   0             1
+  41    Return         10   0   1             0
+  42    IfPos           8  45   0             0  r[8]>0 -> r[8]-=0, goto 45
+  43    NullRow         3   0   0             0  Set cursor 3 to a (pseudo) NULL row
+  44    Goto            0  18   0             0
+  45  Next              1   8   0             1
+  46  NullRow           1   0   0             0  Set cursor 1 to a (pseudo) NULL row
+  47  OpenRead          3   4   0  k(3,B,B)   0  table=nested_prune_right, root=4, iDb=0
+  48  Rewind            3  54   0             0  Rewind table nested_prune_right
+  49    RowId           3   9   0             0  r[9]=nested_prune_right.rowid
+  50    Filter          2  52   9             1  if !bloom_filter(r[9..10]) goto 52
+  51    Found           2  53   9             0  if found goto 53
+  52    Gosub          10  20   0             0
+  53  Next              3  49   0             1
+  54  OpenRead          4   2   0  k(3,B,B)   0  table=nested_prune_outer, root=2, iDb=0
+  55  Rewind            4  66   0             0  Rewind table nested_prune_outer
+  56    Column          4   0  28             0  r[28]=nested_prune_outer.id
+  57    IsNull         28  65   0             0  if (r[28]==NULL) goto 65
+  58    Affinity       28   1   0             0  r[28..29] = C
+  59    SeekGE          0  65  28             0  key=[28..28]
+  60      IdxGT         0  65  28             0  key=[28..28]
+  61      ColumnRange   4   0  24  2          0  r[24..25]=nested_prune_outer.id..value
+  62      ColumnRange   0   1  26  2          0  r[26..27]=ephemeral(ephemeral_subquery_t4).value..value:1
+  63      ResultRow    24   4   0             0  output=r[24..27]
+  64    Next            0  60   0             0
+  65  Next              4  56   0             1
+  66  Halt              0   0   0             0
+  67  Transaction       0   1   3             0  iDb=0 tx_mode=Read
+  68  Goto              0   1   0             0

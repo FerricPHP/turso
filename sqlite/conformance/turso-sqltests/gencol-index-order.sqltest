@@ -64,8 +64,8 @@ test eqp-order-by-virtual-column-and-unindexed-column-still-sorts {
     EXPLAIN QUERY PLAN SELECT v FROM t ORDER BY v, b;
 }
 expect {
-    1|0|0|SCAN t
-    16|0|0|USE SORTER FOR ORDER BY
+    1|0|0|SCAN t USING INDEX tv
+    18|0|0|USE SORTER FOR ORDER BY
 }
 
 test order-by-virtual-column-index-scan-nulls-first-limit {

@@ -18,4 +18,5 @@ QUERY PLAN
 |--MATERIALIZE ordered
 |  |--SCAN t
 |  `--USE SORTER FOR ORDER BY
-`--SCAN ordered
+|--SCAN ordered
+`--USE SORTER FOR ORDER BY

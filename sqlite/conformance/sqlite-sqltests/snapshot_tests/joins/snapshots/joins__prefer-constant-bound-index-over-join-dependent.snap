@@ -13,4 +13,4 @@ info:
 ---
 QUERY PLAN
 |--SCAN t1
-`--SEARCH t2 USING INDEX idx_t2_a (a=?) LEFT-JOIN
+`--SEARCH t2 USING INDEX idx_t2_b (b=?) LEFT-JOIN

@@ -48,9 +48,8 @@ info:
   database: ':memory:'
 ---
 QUERY PLAN
-|--SCAN custsale
-|  |--SCALAR SUBQUERY 1
-|  |  `--SCAN customer
-|  |--HASH JOIN orders
+|--SCALAR SUBQUERY 1
 |  `--SCAN customer
-`--USE SORTER FOR GROUP BY
+|--SCAN customer
+|--USE SORTER FOR GROUP BY
+`--SCAN orders

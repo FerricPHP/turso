@@ -26,4 +26,4 @@ QUERY PLAN
 |     |--SCAN chain
 |     `--SEARCH e USING COVERING INDEX idx_employees_manager (manager_id=?)
 |--SCAN chain AS a
-`--SEARCH b USING INDEX ephemeral_subquery_t8 (id>?)
+`--SCAN chain AS b

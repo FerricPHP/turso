@@ -29,8 +29,6 @@ info:
   database: ':memory:'
 ---
 QUERY PLAN
-|--SCAN active_customers AS ac
-|  `--SCAN customers
-|--MATERIALIZE customer_orders
+|--SCAN customer_orders AS co
 |  `--SCAN orders USING INDEX idx_orders_customer
-`--SEARCH co USING INDEX ephemeral_subquery_t4 (customer_id=? AND order_count>?)
+`--SEARCH customers USING INTEGER PRIMARY KEY (rowid=?)

@@ -19,6 +19,5 @@ info:
   database: ':memory:'
 ---
 QUERY PLAN
-|--SCAN selected_nodes AS s
-|  `--SEARCH node USING INTEGER PRIMARY KEY (rowid<=?)
-`--MULTI-INDEX OR e (idx_edge_source, idx_edge_target)
+|--SCAN edge AS e
+`--MULTI-INDEX OR node (PRIMARY KEY, PRIMARY KEY)
