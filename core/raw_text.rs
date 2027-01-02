@@ -254,6 +254,16 @@ pub(crate) fn to_utf16(text: &str, encoding: Encoding) -> Vec<u8> {
     bytes
 }
 
+/// `lhs` followed by `rhs`, if bytes at the end of the one and at the start of the other, which are
+/// no character, can be one together.
+#[inline]
+pub(crate) fn join(lhs: &str, rhs: &str) -> Option<String> {
+    if !enabled() || !has_escapes(lhs.as_bytes()) || !has_escapes(rhs.as_bytes()) {
+        return None;
+    }
+    Some(encode(&[decode(lhs), decode(rhs)].concat()).into_owned())
+}
+
 /// What is left of `text` in a database in this encoding.
 pub fn in_encoding(text: &str, encoding: Encoding) -> Cow<'_, str> {
     if encoding == Encoding::Utf8 || text.is_ascii() {
@@ -527,6 +537,29 @@ pub(crate) mod tests {
                 let (long_a, long_b) = ([b"x \xe9", a].concat(), [b"x \xe9", b].concat());
                 let order = compare(&encode(&long_a), &encode(&long_b));
                 assert_eq!(order, long_a.cmp(&long_b), "{long_a:x?} {long_b:x?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_blob_in_a_text_keeps_its_bytes() {
+        ENABLED_HERE.set(true);
+        for a in TEXTS {
+            let blob =
+                |bytes: &[u8]| Value::Blob(crate::types::value_blob_from_slice(bytes).unwrap());
+            assert_eq!(blob(a).exec_cast("TEXT").unwrap(), text(a), "{a:x?}");
+            for b in TEXTS {
+                let both = text(&[a, b].concat());
+                assert_eq!(
+                    text(a).exec_concat(&text(b)).unwrap(),
+                    both,
+                    "{a:x?} {b:x?}"
+                );
+                assert_eq!(
+                    blob(a).exec_concat(&blob(b)).unwrap(),
+                    both,
+                    "{a:x?} {b:x?}"
+                );
             }
         }
     }

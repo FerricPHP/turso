@@ -1030,6 +1030,7 @@ impl Value {
         match self {
             Value::Numeric(Numeric::Integer(i)) => IntegerText::new(*i).as_str().to_owned(),
             Value::Numeric(Numeric::Float(f)) => format_float(f64::from(*f)),
+            Value::Blob(blob) => crate::raw_text::of_blob(blob).into_owned(),
             other => other.to_string(),
         }
     }

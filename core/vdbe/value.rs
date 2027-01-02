@@ -1314,7 +1314,9 @@ impl Value {
 
     #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::Concat)]
     pub fn exec_concat(&self, rhs: &Value) -> Result<Value> {
-        if let (Value::Blob(lhs), Value::Blob(rhs)) = (self, rhs) {
+        // (Where a text can have any bytes, two BLOBs are one, as in SQLite 3.45.)
+        if let (Value::Blob(lhs), Value::Blob(rhs), false) = (self, rhs, crate::raw_text::enabled())
+        {
             if lhs.len() + rhs.len() > Self::MAX_BLOB_LENGTH as usize {
                 return Err(LimboError::TooBig);
             }
@@ -1354,6 +1356,10 @@ impl Value {
             return Ok(false);
         };
         check_concat_length(&lhs, &rhs)?;
+        if let Some(text) = crate::raw_text::join(&lhs, &rhs) {
+            *dest = Text::new(text);
+            return Ok(true);
+        }
         dest.replace_with_concat(&lhs, &rhs)?;
         Ok(true)
     }
@@ -1370,7 +1376,7 @@ impl Value {
         lhs_integer: &'a mut Option<IntegerText>,
         rhs_integer: &'a mut Option<IntegerText>,
     ) -> Option<(Cow<'a, str>, Cow<'a, str>)> {
-        if let (Value::Blob(_), Value::Blob(_)) = (self, rhs) {
+        if let (Value::Blob(_), Value::Blob(_), false) = (self, rhs, crate::raw_text::enabled()) {
             return None;
         }
         let lhs = text_of_operand(self, lhs_integer)?;
@@ -1715,6 +1721,11 @@ impl Value {
                 acc.try_reserve(text.as_str().len())?;
                 acc.push_str(text.as_str());
             }
+            Value::Blob(blob) => {
+                let text = crate::raw_text::of_blob(blob);
+                acc.try_reserve(text.len())?;
+                acc.push_str(&text);
+            }
             other => {
                 let rendered = other.to_string();
                 acc.try_reserve(rendered.len())?;
@@ -1989,6 +2000,9 @@ const FIRST_NUL_SHORT_BYTES: usize = 64;
 #[inline]
 fn join_text(lhs: &str, rhs: &str) -> Result<Value> {
     check_concat_length(lhs, rhs)?;
+    if let Some(text) = crate::raw_text::join(lhs, rhs) {
+        return Ok(Value::build_text(text));
+    }
     let mut joined = String::with_capacity(lhs.len() + rhs.len());
     joined.push_str(lhs);
     joined.push_str(rhs);
